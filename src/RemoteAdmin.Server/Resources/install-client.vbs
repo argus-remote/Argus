@@ -1,0 +1,98 @@
+' Installe RemoteAdmin Client et l'ajoute au demarrage de session.
+' Genere par le Client Builder de RemoteAdmin.
+Option Explicit
+
+Dim shell, fso, folder, target, startup, wscriptExe, keepAlive, lnk, attempt
+Set shell = CreateObject("WScript.Shell")
+Set fso = CreateObject("Scripting.FileSystemObject")
+
+folder = fso.GetParentFolderName(WScript.ScriptFullName)
+target = shell.ExpandEnvironmentStrings("@@BASEVAR@@") & "\@@SUBDIR@@"
+startup = shell.SpecialFolders("Startup")
+wscriptExe = shell.ExpandEnvironmentStrings("%SystemRoot%") & "\System32\wscript.exe"
+keepAlive = target & "\keepalive.vbs"
+
+If NeedsElevation(target) Then
+    If Not IsElevated() Then
+        CreateObject("Shell.Application").ShellExecute "wscript.exe", """" & WScript.ScriptFullName & """", "", "runas", 1
+        WScript.Quit
+    End If
+End If
+
+StopKeepAlive
+shell.Run "taskkill /IM @@EXE@@ /F", 0, True
+WScript.Sleep 1000
+
+If LCase(folder) <> LCase(target) Then
+    For attempt = 1 To 5
+        On Error Resume Next
+        CopyContents folder, target
+        If Err.Number = 0 Then
+            Exit For
+        End If
+        Err.Clear
+        WScript.Sleep 1000
+    Next
+    On Error GoTo 0
+End If
+
+If Not fso.FileExists(target & "\RemoteAdmin.Client.exe") Then
+    WScript.Echo "Echec de la copie du client vers " & target
+    WScript.Quit 1
+End If
+
+If LCase("@@EXE@@") <> LCase("RemoteAdmin.Client.exe") Then
+    On Error Resume Next
+    fso.GetFile(target & "\RemoteAdmin.Client.exe").Name = "@@EXE@@"
+    On Error GoTo 0
+End If
+
+@@HIDE_EXTRA@@Set lnk = shell.CreateShortcut(startup & "\@@SHORTCUT@@")
+lnk.TargetPath = wscriptExe
+lnk.Arguments = """" & keepAlive & """"
+lnk.WorkingDirectory = target
+lnk.WindowStyle = 7
+lnk.Description = "RemoteAdmin Client"
+lnk.Save
+
+shell.Run """" & wscriptExe & """" & " " & """" & keepAlive & """", 0, False
+
+WScript.Echo "RemoteAdmin Client installe dans : " & target & vbCrLf & "Il demarre automatiquement a chaque ouverture de session."
+
+Sub CopyContents(source, destination)
+    Dim item, subFolder
+    If Not fso.FolderExists(destination) Then
+        fso.CreateFolder destination
+    End If
+    For Each item In fso.GetFolder(source).Files
+        item.Copy destination & "\" & item.Name, True
+    Next
+    For Each subFolder In fso.GetFolder(source).SubFolders
+        CopyContents subFolder.Path, destination & "\" & subFolder.Name
+    Next
+End Sub
+
+Sub StopKeepAlive()
+    Dim wmi, processes, process
+    Set wmi = GetObject("winmgmts:\\.\root\cimv2")
+    Set processes = wmi.ExecQuery("SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name = 'wscript.exe'")
+    For Each process In processes
+        If Not IsNull(process.CommandLine) Then
+            If InStr(LCase(process.CommandLine), "keepalive.vbs") > 0 Then
+                process.Terminate
+            End If
+        End If
+    Next
+End Sub
+
+Function NeedsElevation(folderPath)
+    Dim systemRoot, programFiles, lowered
+    systemRoot = LCase(shell.ExpandEnvironmentStrings("%SystemRoot%"))
+    programFiles = LCase(shell.ExpandEnvironmentStrings("%ProgramFiles%"))
+    lowered = LCase(folderPath)
+    NeedsElevation = (Left(lowered, Len(programFiles)) = programFiles) Or (Left(lowered, Len(systemRoot)) = systemRoot)
+End Function
+
+Function IsElevated()
+    IsElevated = (shell.Run("net session", 0, True) = 0)
+End Function

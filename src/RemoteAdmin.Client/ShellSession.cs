@@ -1,0 +1,73 @@
+using System.Diagnostics;
+using System.Text;
+
+namespace RemoteAdmin.Client;
+
+/// <summary>Interactive cmd.exe or PowerShell session whose output is streamed back to the server.</summary>
+internal sealed class ShellSession : IDisposable
+{
+    private static readonly Encoding Utf8NoBom = new UTF8Encoding(false);
+
+    private readonly Process _process;
+
+    public ShellSession(int id, ClientConnection connection, string shellType)
+    {
+        var isPowerShell = string.Equals(shellType, "powershell", StringComparison.OrdinalIgnoreCase);
+        var startInfo = isPowerShell
+            ? new ProcessStartInfo("powershell.exe", "-NoLogo -NoExit -Command \"[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $OutputEncoding=[System.Text.Encoding]::UTF8\"")
+            : new ProcessStartInfo("cmd.exe", "/Q /K chcp 65001>nul");
+
+        startInfo.UseShellExecute = false;
+        startInfo.RedirectStandardInput = true;
+        startInfo.RedirectStandardOutput = true;
+        startInfo.RedirectStandardError = true;
+        startInfo.CreateNoWindow = true;
+        startInfo.StandardInputEncoding = Utf8NoBom;
+        startInfo.StandardOutputEncoding = Utf8NoBom;
+        startInfo.StandardErrorEncoding = Utf8NoBom;
+
+        _process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
+        _process.OutputDataReceived += (_, eventArgs) =>
+        {
+            if (eventArgs.Data is not null)
+            {
+                _ = connection.SendShellOutputAsync(id, eventArgs.Data + "\r\n", false);
+            }
+        };
+        _process.ErrorDataReceived += (_, eventArgs) =>
+        {
+            if (eventArgs.Data is not null)
+            {
+                _ = connection.SendShellOutputAsync(id, eventArgs.Data + "\r\n", true);
+            }
+        };
+        _process.Exited += (_, _) => _ = connection.SendShellExitAsync(id);
+
+        _process.Start();
+        _process.BeginOutputReadLine();
+        _process.BeginErrorReadLine();
+    }
+
+    public void Write(string line)
+    {
+        _process.StandardInput.WriteLine(line);
+        _process.StandardInput.Flush();
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            if (!_process.HasExited)
+            {
+                _process.Kill(true);
+            }
+        }
+        catch
+        {
+            // Already exited.
+        }
+
+        _process.Dispose();
+    }
+}

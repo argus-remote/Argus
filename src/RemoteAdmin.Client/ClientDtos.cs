@@ -1,0 +1,64 @@
+namespace RemoteAdmin.Client;
+
+// Payload shapes for commands sent by the server. Property names match the
+// camelCase JSON produced by the shared protocol serializer.
+
+internal sealed record MouseInputRequest(string Action, double X, double Y, string? Button, int Delta);
+
+internal sealed record KeyInputRequest(int Vk, bool Down);
+
+internal sealed record TextInputRequest(string Text);
+
+internal sealed record PathRequest(string Path);
+
+internal sealed record RenameRequest(string Path, string NewPath);
+
+internal sealed record CopyRequest(string Path, string NewPath, bool Overwrite);
+
+internal sealed record SearchRequest(string Path, string Pattern, int MaxResults);
+
+internal sealed record KillRequest(int Pid, bool Tree);
+
+internal sealed record PriorityRequest(int Pid, string Priority);
+
+internal sealed record PidRequest(int Pid);
+
+internal sealed record ShellStartRequest(string ShellType);
+
+internal sealed record ShellWriteRequest(int ShellId, string Line);
+
+internal sealed record ShellStopRequest(int ShellId);
+
+internal sealed record ScreenStartRequest(int Monitor, int MaxWidth, int Quality, int Fps);
+
+internal sealed record RegistryRequest(string Hive, string Path);
+
+internal sealed record RegistryWriteRequest(string Hive, string Path, string Name, string Type, string Data);
+
+internal sealed record RegistryValueRequest(string Hive, string Path, string Name);
+
+internal sealed record DownloadRequest(string Path, int Channel);
+
+internal sealed record ReadTextRequest(string Path, int MaxBytes);
+
+internal sealed record WriteTextRequest(string Path, string Text);
+
+internal sealed record UploadRequest(string Path, int Channel, long Size);
+
+internal sealed record PowerRequest(string Action, int DelaySeconds);
+
+internal sealed record ServiceControlRequest(string Name, string Action, string? StartupType);
+
+internal sealed record ServiceDetailsRequest(string Name);
+
+internal sealed record StartupDeleteRequest(string Location, string Name, string Command);
+
+internal sealed record PingRequest(string Host, int Count);
+
+internal sealed record HostRequest(string Host);
+
+internal sealed record TestPortRequest(string Host, int Port, int TimeoutMs);
+
+internal sealed record MessageRequest(string? Title, string? Text);
+
+internal sealed record ClipboardSetRequest(string? Text);
