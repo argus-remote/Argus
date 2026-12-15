@@ -1,7 +1,9 @@
 using System.Diagnostics;
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using NAudio.Wave;
@@ -68,7 +70,7 @@ internal static class Program
         {
             connection = await connected.Task.WaitAsync(TimeSpan.FromSeconds(20));
             Console.WriteLine($"Connected: {connection.Hello?.Name} from {connection.RemoteAddress}");
-            await RunChecksAsync(connection, root, port);
+            await RunChecksAsync(connection, root, port, certificate);
             await CheckMtlsAsync(root, clientExe, certificate);
             await CheckWebSocketAsync(clientExe, certificate);
             await CheckSelfUpdateAsync(root, clientExe, certificate);
@@ -121,7 +123,7 @@ internal static class Program
         return 1;
     }
 
-    private static async Task RunChecksAsync(AgentConnection connection, string root, int port)
+    private static async Task RunChecksAsync(AgentConnection connection, string root, int port, X509Certificate2 serverCertificate)
     {
         await CheckAsync("sys.info", async () =>
         {
@@ -753,12 +755,17 @@ internal static class Program
             {
                 var jpeg = new byte[] { 0xFF, 0xD8, 0xFF, 0xD9 };
                 recorder.WriteFrame(jpeg);
+                recorder.WriteAudio(new byte[640], 1);
                 recorder.WriteFrame(jpeg);
+                recorder.WriteAudio(new byte[1280], 2);
             }
 
             var bytes = File.ReadAllBytes(path);
             Assert(bytes.Length > 200, "avi too small");
             Assert(bytes[0] == (byte)'R' && bytes[1] == (byte)'I' && bytes[2] == (byte)'F' && bytes[3] == (byte)'F', "not a RIFF file");
+            var text = System.Text.Encoding.ASCII.GetString(bytes);
+            Assert(text.Contains("auds"), "audio stream missing");
+            Assert(text.Contains("01wb"), "audio chunk missing");
             return Task.CompletedTask;
         });
 
@@ -857,6 +864,121 @@ internal static class Program
 
             var content = await http.GetStringAsync("/hello.txt");
             Assert(content == "webdav-content", $"get returned '{content}'");
+        });
+
+        await CheckAsync("frame codec roundtrip", async () =>
+        {
+            using var memory = new MemoryStream();
+            var channel = new FrameChannel(memory);
+            await channel.WriteJsonAsync(Messages.Request("id1", Commands.SystemInfo));
+            await channel.WriteJsonAsync(Messages.Request("id2", Commands.SystemInfo, new { text = new string('x', 4000) }));
+            await channel.WriteBinaryAsync(7, new byte[] { 1, 2, 3, 4 });
+            memory.Position = 0;
+
+            var first = await channel.ReadAsync();
+            Assert(first?.Json?.Id == "id1" && first.Json.Command == Commands.SystemInfo, "json frame mismatch");
+            var second = await channel.ReadAsync();
+            Assert(second?.Json?.Id == "id2" && second.Json.Payload?.GetRawText().Length > 4000, "compressed json frame mismatch");
+            var binary = await channel.ReadAsync();
+            Assert(binary?.Channel == 7 && binary.Data!.SequenceEqual(new byte[] { 1, 2, 3, 4 }), "binary frame mismatch");
+        });
+
+        await CheckAsync("frame codec fuzz", async () =>
+        {
+            var random = new Random(42);
+            for (var i = 0; i < 200; i++)
+            {
+                var data = new byte[random.Next(0, 300)];
+                random.NextBytes(data);
+                using var memory = new MemoryStream(data);
+                var channel = new FrameChannel(memory);
+                try
+                {
+                    await channel.ReadAsync();
+                }
+                catch (Exception exception) when (exception is InvalidDataException or System.Text.Json.JsonException or EndOfStreamException or IOException)
+                {
+                    // Expected for garbage input.
+                }
+            }
+        });
+
+        await CheckAsync("tls regression (TLS 1.1 refused)", async () =>
+        {
+            var tlsPort = GetFreePort();
+            await using var tlsListener = new AgentListener(serverCertificate, _ => true);
+            tlsListener.Start(tlsPort);
+            using var tcp = new TcpClient();
+            await tcp.ConnectAsync(IPAddress.Loopback, tlsPort);
+            using var ssl = new SslStream(tcp.GetStream(), false, (_, _, _, _) => true);
+            var rejected = false;
+            try
+            {
+                await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+                {
+                    TargetHost = "RemoteAdmin",
+                    EnabledSslProtocols = SslProtocols.Tls11,
+                    RemoteCertificateValidationCallback = (_, _, _, _) => true
+                });
+            }
+            catch (Exception)
+            {
+                rejected = true;
+            }
+
+            Assert(rejected, "TLS 1.1 was accepted");
+        });
+
+        await CheckAsync("load (20 agents)", async () =>
+        {
+            var loadPort = GetFreePort();
+            await using var loadListener = new AgentListener(serverCertificate, _ => true);
+            var connectedCount = 0;
+            loadListener.AgentConnected += _ => Interlocked.Increment(ref connectedCount);
+            loadListener.Start(loadPort);
+
+            var tasks = Enumerable.Range(0, 20).Select(async index =>
+            {
+                using var tcp = new TcpClient();
+                await tcp.ConnectAsync(IPAddress.Loopback, loadPort);
+                using var ssl = new SslStream(tcp.GetStream(), false);
+                await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+                {
+                    TargetHost = "RemoteAdmin",
+                    RemoteCertificateValidationCallback = (_, _, _, _) => true
+                });
+                await using var channel = new FrameChannel(ssl);
+                await channel.WriteJsonAsync(Messages.Request(
+                    Guid.NewGuid().ToString("N"),
+                    Commands.Hello,
+                    new { name = $"load{index}", user = "test", os = "test", arch = "x64", version = Versions.Agent }));
+                var response = await channel.ReadAsync();
+                Assert(response?.Json?.Kind == "response", $"agent {index} got no response");
+            }).ToArray();
+            await Task.WhenAll(tasks);
+            Assert(Volatile.Read(ref connectedCount) >= 20, $"only {connectedCount} connections accepted");
+        });
+
+        await CheckAsync("benchmark (transfer throughput)", async () =>
+        {
+            var payload = new byte[10 * 1024 * 1024];
+            Random.Shared.NextBytes(payload);
+            var target = Path.Combine(root, "benchmark.bin");
+            var channel = connection.AllocateChannel();
+            var watch = Stopwatch.StartNew();
+            await connection.RequestAsync(Commands.FileUpload, new { path = target, channel, size = (long)payload.Length, compress = false });
+            await connection.SendBinaryAsync(channel, payload);
+            await connection.SendBinaryAsync(channel, ReadOnlyMemory<byte>.Empty);
+            var deadline = DateTime.UtcNow.AddSeconds(60);
+            while (DateTime.UtcNow < deadline && (!File.Exists(target) || new FileInfo(target).Length < payload.Length))
+            {
+                await Task.Delay(50);
+            }
+
+            watch.Stop();
+            Assert(File.Exists(target) && new FileInfo(target).Length == payload.Length, "benchmark file incomplete");
+            var megabytesPerSecond = payload.Length / 1024.0 / 1024.0 / watch.Elapsed.TotalSeconds;
+            Console.WriteLine($"      10 MB uploaded in {watch.ElapsedMilliseconds} ms ({megabytesPerSecond:0.0} MB/s)");
         });
 
         await CheckAsync("startup shortcut", () =>

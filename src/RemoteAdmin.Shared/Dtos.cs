@@ -346,6 +346,8 @@ public sealed record JobIdRequest(int Id);
 
 public sealed record SocksConnectRequest(int Channel, string Host, int Port);
 
+public sealed record CursorDto(int X, int Y);
+
 public sealed record UpdateRequest(int Channel, long Size, string Hash = "");
 
 public sealed record UpdateDto(string Title, long SizeBytes, bool Downloaded);

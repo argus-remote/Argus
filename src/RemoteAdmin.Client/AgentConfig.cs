@@ -39,6 +39,9 @@ internal sealed class AgentConfig
     /// <summary>Try the server addresses in random order instead of the configured order.</summary>
     public bool ShuffleHosts { get; set; }
 
+    /// <summary>Optional memory limit of the agent process in MB (job object, 0 = none).</summary>
+    public int MaxMemoryMb { get; set; }
+
     /// <summary>Optional outbound HTTP proxy (http://host:port, optional user:password).</summary>
     public string? Proxy { get; set; }
 

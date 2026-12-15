@@ -907,6 +907,42 @@ internal static class AdminTools
 
     private static readonly List<IntPtr> JobHandles = new();
 
+    /// <summary>Limits the agent process itself through a job object (0 = no limit).</summary>
+    public static void LimitSelf(int memoryLimitMb)
+    {
+        if (memoryLimitMb <= 0)
+        {
+            return;
+        }
+
+        var job = CreateJobObject(IntPtr.Zero, null);
+        if (job == IntPtr.Zero)
+        {
+            return;
+        }
+
+        var limit = new JobObjectExtendedLimitInformation();
+        limit.BasicLimitInformation.LimitFlags = JobObjectLimitProcessMemory;
+        limit.ProcessMemoryLimit = (UIntPtr)((long)memoryLimitMb * 1024 * 1024);
+        var length = Marshal.SizeOf<JobObjectExtendedLimitInformation>();
+        var buffer = Marshal.AllocHGlobal(length);
+        try
+        {
+            Marshal.StructureToPtr(limit, buffer, false);
+            if (!SetInformationJobObject(job, JobObjectExtendedLimitInformationClass, buffer, (uint)length))
+            {
+                return;
+            }
+
+            using var self = Process.GetCurrentProcess();
+            AssignProcessToJobObject(job, self.Handle);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+        }
+    }
+
     /// <summary>Starts a program inside a job object with a memory limit.</summary>
     public static ProcessRunDto RunInJob(JobRunRequest request)
     {

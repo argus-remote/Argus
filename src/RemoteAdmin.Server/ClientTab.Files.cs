@@ -42,7 +42,7 @@ public sealed partial class ClientTab
     private TabPage CreateFilesTab()
     {
         var page = new TabPage("Files");
-        var toolbar = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 64, WrapContents = true };
+        var toolbar = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = true };
 
         _filePath.Width = 300;
         _filePath.KeyDown += async (_, e) =>
@@ -658,7 +658,10 @@ public sealed partial class ClientTab
     }
 
     /// <summary>Fills the Size column of folders once the agent has computed their recursive size.</summary>
-    private static string FavoritesPath => Path.Combine(AppContext.BaseDirectory, "favorite-folders.txt");
+    private string FavoritesPath => Path.Combine(
+        AppContext.BaseDirectory,
+        "favorites",
+        (_connection.Hello?.Name ?? "unknown").Replace('\\', '_').Replace('/', '_') + ".txt");
 
     private void LoadFavoriteFolders()
     {
@@ -695,7 +698,8 @@ public sealed partial class ClientTab
             items.Add(fullPath);
             try
             {
-                File.WriteAllLines(FavoritesPath, items);
+                Directory.CreateDirectory(Path.GetDirectoryName(FavoritesPath)!);
+            File.WriteAllLines(FavoritesPath, items);
                 LoadFavoriteFolders();
                 _filesStatus.Text = $"Bookmarked: {fullPath}";
             }
@@ -722,6 +726,7 @@ public sealed partial class ClientTab
 
         try
         {
+            Directory.CreateDirectory(Path.GetDirectoryName(FavoritesPath)!);
             File.WriteAllLines(FavoritesPath, items);
         }
         catch
@@ -1120,6 +1125,9 @@ public sealed partial class ClientTab
         var compress = _compressTransfers.Checked;
         await RequestAsync(Commands.FileUpload, new { path = remotePath, channel, size, offset, compress }, 60);
 
+        var transfer = AddTransferItem(name, "upload");
+        transfer.SubItems[2].Text = FormatSize(size);
+        transfer.SubItems[3].Text = offset > 0 ? $"resuming at {FormatSize(offset)}" : "uploading";
         var limitBytes = (long)_uploadLimit.Value * 1024;
         var throttleWatch = System.Diagnostics.Stopwatch.StartNew();
         _filesStatus.Text = offset > 0 ? $"Resuming {name} at {FormatSize(offset)}…" : $"Uploading {name}…";
@@ -1151,6 +1159,7 @@ public sealed partial class ClientTab
 
         await _connection.SendBinaryAsync(channel, ReadOnlyMemory<byte>.Empty);
         _filesStatus.Text = $"Uploaded {name} ({FormatSize(size)})";
+        transfer.SubItems[3].Text = "done";
         RecordOperation($"Upload {name} -> {remotePath} ({FormatSize(size)})");
     }
 

@@ -233,7 +233,15 @@ public sealed class ClientBuilderForm : Form
         _mutexEnabled.Text = "Enforce a single instance";
         _mutexEnabled.Location = new Point(14, 174);
         _mutexEnabled.AutoSize = true;
-        _mutexEnabled.CheckedChanged += (_, _) => _mutex.Enabled = _mutexEnabled.Checked;
+        _mutexEnabled.CheckedChanged += (_, _) =>
+        {
+            if (_mutexEnabled.Checked && _mutex.Text.Trim().Length == 0)
+            {
+                _mutex.Text = Guid.NewGuid().ToString();
+            }
+
+            _mutex.Enabled = _mutexEnabled.Checked;
+        };
         page.Controls.Add(_mutexEnabled);
 
         _mutex.Location = new Point(14, 200);
@@ -1148,6 +1156,29 @@ public sealed class ClientBuilderForm : Form
         if (_psk.Text.Trim().Length == 0)
         {
             yield return "No PSK set: anyone reaching the listener can try to connect.";
+        }
+
+        if (_mutexEnabled.Checked && _mutex.Text.Trim().Length > 0)
+        {
+            var mutexName = _mutex.Text.Trim();
+            var alreadyExists = false;
+            try
+            {
+                if (Mutex.TryOpenExisting(mutexName, out var existing))
+                {
+                    existing.Dispose();
+                    alreadyExists = true;
+                }
+            }
+            catch
+            {
+                // Invalid or inaccessible mutex name: not checked here.
+            }
+
+            if (alreadyExists)
+            {
+                yield return $"A mutex named '{mutexName}' already exists on this machine (another agent may use it).";
+            }
         }
     }
 

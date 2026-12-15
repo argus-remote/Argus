@@ -714,6 +714,7 @@ public sealed partial class ClientTab
         bar.Controls.Add(AdminButton("Pagefile…", () => _ = ShowPageFileAsync()));
         bar.Controls.Add(AdminButton("Set pagefile…", () => _ = SetPageFileAsync(), true));
         bar.Controls.Add(AdminButton("Restore point…", () => _ = CreateRestorePointAsync(), true));
+        bar.Controls.Add(AdminButton("Restore points…", () => _ = ShowRestorePointsAsync()));
 
         tab.Controls.Add(_adminDisks);
         tab.Controls.Add(bar);
@@ -838,6 +839,29 @@ public sealed partial class ClientTab
         {
             await RequestAsync(Commands.AdminPageFileSet, new { path, initialMb, maxMb }, 60);
             MessageBox.Show(FindForm(), "Pagefile updated (a restart is needed).", "Pagefile", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private async Task ShowRestorePointsAsync()
+    {
+        try
+        {
+            var response = await RequestAsync(
+                Commands.AdminShell,
+                new { command = "Get-ComputerRestorePoint | Select-Object SequenceNumber, CreationTime, Description | ConvertTo-Csv -NoTypeInformation" },
+                120);
+            var result = response.As<AdminShellResultDto>();
+            var rows = (result?.Output ?? "")
+                .Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                .Skip(1)
+                .Select(line => line.Trim().Trim('"').Split("\",\""))
+                .ToArray();
+            using var dialog = new TextListForm("Restore points", new[] { "Sequence", "Creation time", "Description" }, rows);
+            dialog.ShowDialog(FindForm());
         }
         catch (Exception exception)
         {

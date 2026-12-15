@@ -46,7 +46,7 @@ internal sealed class ShellView : UserControl
     private void BuildUi()
     {
         Dock = DockStyle.Fill;
-        var toolbar = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 64, WrapContents = true };
+        var toolbar = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = true };
 
         _shellType.DropDownStyle = ComboBoxStyle.DropDownList;
         _shellType.Items.AddRange(new object[] { "Command prompt", "PowerShell" });
@@ -662,32 +662,83 @@ internal sealed class ShellView : UserControl
     /// <summary>Applies SGR codes (30-37, 90-97, reset) on top of the current color.</summary>
     private static Color ApplyAnsiCodes(Color current, Color defaultColor, string codes)
     {
-        foreach (var code in codes.Split(';', StringSplitOptions.RemoveEmptyEntries))
+        var parts = codes.Split(';');
+        for (var index = 0; index < parts.Length; index++)
         {
+            if (!int.TryParse(parts[index], out var code))
+            {
+                continue;
+            }
+
+            // 256-color foreground: ESC[38;5;N m
+            if (code == 38 && index + 2 < parts.Length && parts[index + 1] == "5" && int.TryParse(parts[index + 2], out var palette))
+            {
+                current = Color256(palette);
+                index += 2;
+                continue;
+            }
+
             current = code switch
             {
-                "0" => defaultColor,
-                "30" => Color.Black,
-                "31" => Color.IndianRed,
-                "32" => Color.LightGreen,
-                "33" => Color.Khaki,
-                "34" => Color.CornflowerBlue,
-                "35" => Color.MediumOrchid,
-                "36" => Color.CadetBlue,
-                "37" => Color.Gainsboro,
-                "90" => Color.Gray,
-                "91" => Color.Salmon,
-                "92" => Color.LimeGreen,
-                "93" => Color.Yellow,
-                "94" => Color.DodgerBlue,
-                "95" => Color.Violet,
-                "96" => Color.Cyan,
-                "97" => Color.White,
+                0 => defaultColor,
+                30 => Color.Black,
+                31 => Color.IndianRed,
+                32 => Color.LightGreen,
+                33 => Color.Khaki,
+                34 => Color.CornflowerBlue,
+                35 => Color.MediumOrchid,
+                36 => Color.CadetBlue,
+                37 => Color.Gainsboro,
+                90 => Color.Gray,
+                91 => Color.Salmon,
+                92 => Color.LimeGreen,
+                93 => Color.Yellow,
+                94 => Color.DodgerBlue,
+                95 => Color.Violet,
+                96 => Color.Cyan,
+                97 => Color.White,
                 _ => current
             };
         }
 
         return current;
+    }
+
+    /// <summary>xterm 256-color palette (16 base + 216 cube + 24 grays).</summary>
+    private static Color Color256(int index)
+    {
+        index = Math.Clamp(index, 0, 255);
+        if (index < 16)
+        {
+            return index switch
+            {
+                0 => Color.Black,
+                1 => Color.DarkRed,
+                2 => Color.DarkGreen,
+                3 => Color.Olive,
+                4 => Color.Navy,
+                5 => Color.Purple,
+                6 => Color.Teal,
+                7 => Color.Silver,
+                8 => Color.Gray,
+                9 => Color.Red,
+                10 => Color.Lime,
+                11 => Color.Yellow,
+                12 => Color.Blue,
+                13 => Color.Fuchsia,
+                14 => Color.Aqua,
+                _ => Color.White
+            };
+        }
+
+        if (index < 232)
+        {
+            var value = index - 16;
+            return Color.FromArgb(value / 36 * 51, value / 6 % 6 * 51, value % 6 * 51);
+        }
+
+        var level = 8 + (index - 232) * 10;
+        return Color.FromArgb(level, level, level);
     }
 
     private void Cleanup()

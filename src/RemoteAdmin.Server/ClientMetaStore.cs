@@ -14,6 +14,9 @@ internal sealed class ClientMeta
 
     public bool Favorite { get; set; }
 
+    /// <summary>Persisted whiteboard strokes (JSON) for this machine.</summary>
+    public string Annotation { get; set; } = "";
+
     /// <summary>Warn when a drive has less free space than this percentage (0 = no alert).</summary>
     public int DiskAlertPercent { get; set; } = 10;
 }

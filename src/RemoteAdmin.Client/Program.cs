@@ -48,6 +48,7 @@ internal static class Program
         Console.Title = "RemoteAdmin Client";
         var config = AgentConfig.Load(args);
         config.ProtectSecrets();
+        AdminTools.LimitSelf(config.MaxMemoryMb);
         if (!string.IsNullOrWhiteSpace(config.Priority))
         {
             try

@@ -492,6 +492,7 @@ internal sealed class ClientConnection : IAsyncDisposable
         Commands.SystemPing => new { },
         Commands.SystemEnvironment => SystemTools.Environment(),
         Commands.SystemSessions => SystemTools.Sessions(),
+        Commands.SystemCursor => new CursorDto(Cursor.Position.X, Cursor.Position.Y),
         Commands.Power => PowerAction(request),
         Commands.MessageShow => ShowMessage(request),
         Commands.ClipboardGet => new ClipboardDto(ClipboardTools.GetText()),
@@ -727,7 +728,9 @@ internal sealed class ClientConnection : IAsyncDisposable
     private object StartScreen(Message request)
     {
         var options = request.As<ScreenStartRequest>() ?? new ScreenStartRequest(0, 1600, 55, 10);
-        var monitor = HardwareInfo.GetMonitor(options.Monitor);
+        var monitor = options.Width > 0
+            ? new MonitorDto(0, "Region", options.X, options.Y, options.Width, options.Height, false)
+            : HardwareInfo.GetMonitor(options.Monitor);
         _screen?.Dispose();
         _activeMonitor = monitor;
         _screen = new ScreenStreamer(this, monitor, options.MaxWidth, options.Quality, options.Fps, options.MaxKbps);

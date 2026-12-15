@@ -15,6 +15,7 @@ public static class Commands
     public const string SystemPing = "sys.ping";
     public const string SystemEnvironment = "sys.environment";
     public const string SystemSessions = "sys.sessions";
+    public const string SystemCursor = "sys.cursor";
     public const string Power = "power";
     public const string MessageShow = "message.show";
     public const string ClipboardGet = "clipboard.get";

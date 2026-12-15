@@ -593,19 +593,15 @@ public sealed class MainForm : Form
                     ? entries.OrderBy(entry => ValueOf(entry.Item), StringComparer.OrdinalIgnoreCase)
                     : entries.OrderByDescending(entry => ValueOf(entry.Item), StringComparer.OrdinalIgnoreCase);
             }
-            foreach (var (_, item) in entries)
+            foreach (var (connection, item) in entries)
             {
                 if (_favoritesOnly.Checked
-                    && item.Tag is AgentConnection connection
                     && !ClientMetaStore.Get(connection.Hello?.Name ?? "").Favorite)
                 {
                     continue;
                 }
 
-                if (text.Length == 0
-                    || item.Text.Contains(text, StringComparison.OrdinalIgnoreCase)
-                    || item.SubItems.Cast<ListViewItem.ListViewSubItem>()
-                        .Any(subItem => subItem.Text.Contains(text, StringComparison.OrdinalIgnoreCase)))
+                if (MatchesFilter(item, connection, text))
                 {
                     _clients.Items.Add(item);
                 }
@@ -661,6 +657,52 @@ public sealed class MainForm : Form
         {
             // Presets are best effort.
         }
+    }
+
+    /// <summary>
+    /// Filter text, with optional operators: tag:web, admin:yes, fav:yes.
+    /// Plain words match any column.
+    /// </summary>
+    private static bool MatchesFilter(ListViewItem item, AgentConnection connection, string text)
+    {
+        if (text.Length == 0)
+        {
+            return true;
+        }
+
+        var meta = ClientMetaStore.Get(connection.Hello?.Name ?? "");
+        foreach (var token in text.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (token.StartsWith("tag:", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!meta.Tag.Contains(token[4..], StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+            }
+            else if (token.StartsWith("admin:", StringComparison.OrdinalIgnoreCase))
+            {
+                if ((connection.Hello?.Elevated == true) != token[6..].Equals("yes", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+            }
+            else if (token.StartsWith("fav:", StringComparison.OrdinalIgnoreCase))
+            {
+                if (meta.Favorite != token[4..].Equals("yes", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+            }
+            else if (!item.Text.Contains(token, StringComparison.OrdinalIgnoreCase)
+                     && !item.SubItems.Cast<ListViewItem.ListViewSubItem>()
+                         .Any(subItem => subItem.Text.Contains(token, StringComparison.OrdinalIgnoreCase)))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private void UpdateClientCount() =>
@@ -1609,7 +1651,8 @@ public sealed class MainForm : Form
             Note = dialog.Note,
             Color = dialog.Color,
             Favorite = dialog.Favorite,
-            DiskAlertPercent = dialog.DiskAlertPercent
+            DiskAlertPercent = dialog.DiskAlertPercent,
+            Annotation = meta.Annotation
         });
         var item = _clients.SelectedItems[0];
         item.SubItems[7].Text = dialog.TagText;
@@ -1676,6 +1719,7 @@ public sealed class MainForm : Form
             ("Export activity log", ExportServerLog),
             ("Server settings", OpenSettings),
             ("Open audit log", OpenAuditLog),
+            ("View audit log…", ShowAuditLog),
             ("Verify audit log", VerifyAuditLog),
             ("Export audit log (encrypted + signed)…", ExportAuditLog),
             ("Export audit as CSV…", ExportAuditCsv),
@@ -1683,6 +1727,7 @@ public sealed class MainForm : Form
             ("Keyboard shortcuts", ShowShortcuts),
             ("Edit shortcuts…", EditShortcuts),
             ("Security compliance report", ShowComplianceReport),
+            ("Today's summary", ShowTodaySummary),
             ("Verify a file signature…", VerifyFileSignature),
             ("Lock dashboard", LockDashboard),
             ("Export settings…", ExportSettings),
@@ -1885,6 +1930,32 @@ public sealed class MainForm : Form
     }
 
     /// <summary>Quick security posture summary of the current settings.</summary>
+    /// <summary>Counts today's audit entries per action.</summary>
+    private void ShowTodaySummary()
+    {
+        try
+        {
+            var today = DateTime.UtcNow.Date;
+            var rows = File.Exists(AuditLog.FilePath)
+                ? File.ReadLines(AuditLog.FilePath)
+                    .Select(line => line.Split('\t'))
+                    .Where(parts => parts.Length >= 2
+                                    && DateTimeOffset.TryParse(parts[0], out var time)
+                                    && time.UtcDateTime.Date == today)
+                    .GroupBy(parts => parts[1])
+                    .OrderByDescending(group => group.Count())
+                    .Select(group => new[] { group.Key, group.Count().ToString() })
+                    .ToArray()
+                : Array.Empty<string[]>();
+            using var dialog = new TextListForm("Today's activity", new[] { "Action", "Count" }, rows);
+            dialog.ShowDialog(this);
+        }
+        catch (Exception exception)
+        {
+            MessageBox.Show(this, exception.Message, "Summary", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+
     private void ShowComplianceReport()
     {
         var lines = new List<string>
@@ -2061,6 +2132,36 @@ public sealed class MainForm : Form
         }));
         File.WriteAllLines(dialog.FileName, lines);
         AppendLog($"Audit exported as CSV: {Path.GetFileName(dialog.FileName)}");
+    }
+
+    private void ShowAuditLog()
+    {
+        try
+        {
+            if (!File.Exists(AuditLog.FilePath))
+            {
+                MessageBox.Show(this, "No audit entry yet.", "Audit", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            var rows = File.ReadLines(AuditLog.FilePath)
+                .Reverse()
+                .Take(500)
+                .Select(line =>
+                {
+                    var parts = line.Split('\t');
+                    return parts.Length >= 3
+                        ? new[] { parts[0], parts[1], parts[2] }
+                        : new[] { line, "", "" };
+                })
+                .ToArray();
+            using var dialog = new TextListForm("Audit log (last 500 entries)", new[] { "Time", "Action", "Details" }, rows);
+            dialog.ShowDialog(this);
+        }
+        catch (Exception exception)
+        {
+            MessageBox.Show(this, exception.Message, "Audit", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
     }
 
     private void VerifyAuditLog()

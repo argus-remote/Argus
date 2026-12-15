@@ -66,7 +66,7 @@ public sealed partial class ClientTab
     private readonly Button _desktopSave = new();    private readonly Button _desktopSendKeys = new();
     private readonly Label _desktopStatus = new();
     private readonly ComboBox _desktopMonitor = new();
-    private readonly ComboBox _desktopQuality = new();
+    private readonly TrackBar _desktopQuality = new();
     private readonly ComboBox _desktopWidth = new();
     private readonly ComboBox _desktopMode = new();
     private readonly ComboBox _desktopLimit = new();
@@ -95,11 +95,83 @@ public sealed partial class ClientTab
     private readonly ComboBox _pttKey = new();
     private readonly CheckBox _desktopTouch = new();
     private readonly CheckBox _annotate = new();
+    private readonly CheckBox _captureArea = new();
+    private readonly CheckBox _followCursor = new();
+    private readonly Button _freeze = new();
+    private Image? _frozenImage;
+    private Form? _fullscreenForm;
+    private Control? _desktopHome;
+    private readonly System.Windows.Forms.Timer _followTimer = new() { Interval = 2000 };
+    private bool _followBusy;
+    private Point? _areaStart;
+    private Point? _areaCurrent;
+    private readonly NumericUpDown _annotationWidth = new();
+    private Color _annotationColor = Color.Red;
+    private readonly Button _recordPause = new();
+    private readonly Button _autoCapture = new();
+    private readonly System.Windows.Forms.Timer _recordBlink = new() { Interval = 500 };
+    private readonly NumericUpDown _segmentMinutes = new();
+    private string _recordingPath = "";
+    private long _segmentStart;
+    private int _segmentIndex;
+    private readonly System.Windows.Forms.Timer _autoCaptureTimer = new() { Interval = 5000 };
+    private string _autoCaptureFolder = "";
     private readonly CheckBox _normalize = new();
     private int _systemDeviceIndex = -1;
     private int _micDeviceIndex = -1;
     private readonly Button _audioRecord = new();
-    private readonly List<(Point From, Point To)> _strokes = new();
+    private readonly List<(Point From, Point To, string Tool)> _strokes = new();
+    private readonly ComboBox _annotationTool = new();
+    private readonly List<(Point From, Point To, long Timestamp)> _laserStrokes = new();
+    private readonly System.Windows.Forms.Timer _laserTimer = new() { Interval = 200 };
+
+    private sealed record StoredStroke(int X1, int Y1, int X2, int Y2, string Tool);
+
+    private string AnnotationOwner => _connection.Hello?.Name ?? "";
+
+    private void LoadAnnotation()
+    {
+        try
+        {
+            var meta = ClientMetaStore.Get(AnnotationOwner);
+            if (string.IsNullOrEmpty(meta.Annotation))
+            {
+                return;
+            }
+
+            var stored = System.Text.Json.JsonSerializer.Deserialize<List<StoredStroke>>(meta.Annotation);
+            if (stored is null)
+            {
+                return;
+            }
+
+            foreach (var stroke in stored)
+            {
+                _strokes.Add((new Point(stroke.X1, stroke.Y1), new Point(stroke.X2, stroke.Y2), stroke.Tool));
+            }
+        }
+        catch
+        {
+            // A malformed annotation is ignored.
+        }
+    }
+
+    private void SaveAnnotation()
+    {
+        try
+        {
+            var meta = ClientMetaStore.Get(AnnotationOwner);
+            meta.Annotation = _strokes.Count == 0
+                ? ""
+                : System.Text.Json.JsonSerializer.Serialize(
+                    _strokes.Select(stroke => new StoredStroke(stroke.From.X, stroke.From.Y, stroke.To.X, stroke.To.Y, stroke.Tool)));
+            ClientMetaStore.Set(AnnotationOwner, meta);
+        }
+        catch
+        {
+            // Best effort.
+        }
+    }
     private Point? _strokeStart;
     private WaveFileWriter? _audioRecorder;
     private string? _audioRecordingPath;
@@ -129,7 +201,9 @@ public sealed partial class ClientTab
     private bool _controlActive;
     private bool _autoPaused;
     private float _zoom = 1f;
-    private object? _lastScreenOptions;
+    private sealed record StreamOptions(int Monitor, int MaxWidth, int Quality, int Fps, int MaxKbps, int X = 0, int Y = 0, int Width = 0, int Height = 0);
+
+    private StreamOptions? _lastScreenOptions;
     private DateTime _lastMouseSend;
 
     /// <summary>PictureBox that receives arrow keys and Tab instead of using them for navigation.</summary>
@@ -141,7 +215,7 @@ public sealed partial class ClientTab
     private TabPage CreateDesktopTab()
     {
         var page = new TabPage("Desktop");
-        var toolbar = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 64, WrapContents = true };
+        var toolbar = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = true };
 
         _desktopStart.Text = "Start";
         _desktopStart.Width = 64;
@@ -153,6 +227,7 @@ public sealed partial class ClientTab
         _desktopStop.Click += DesktopStop;
 
         _desktopPause.Text = "Pause";
+        _followTimer.Stop();
         _desktopPause.Width = 64;
         _desktopPause.Enabled = false;
         _desktopPause.Click += DesktopPause;
@@ -160,10 +235,11 @@ public sealed partial class ClientTab
         _desktopMonitor.DropDownStyle = ComboBoxStyle.DropDownList;
         _desktopMonitor.Width = 150;
 
-        _desktopQuality.DropDownStyle = ComboBoxStyle.DropDownList;
-        _desktopQuality.Items.AddRange(new object[] { "Low (35)", "Medium (55)", "High (75)" });
-        _desktopQuality.SelectedIndex = 1;
-        _desktopQuality.Width = 100;
+        _desktopQuality.Minimum = 20;
+        _desktopQuality.Maximum = 90;
+        _desktopQuality.Value = 55;
+        _desktopQuality.TickFrequency = 10;
+        _desktopQuality.Width = 120;
 
         _desktopFps.Minimum = 1;
         _desktopFps.Maximum = 30;
@@ -244,6 +320,71 @@ public sealed partial class ClientTab
         _desktopRecord.Width = 80;
         _desktopRecord.Enabled = false;
         _desktopRecord.Click += (_, _) => ToggleRecording();
+
+        _recordPause.Text = "⏸ Pause";
+        _recordPause.Width = 80;
+        _recordPause.Enabled = false;
+        _recordPause.Click += (_, _) =>
+        {
+            if (_recordTimer.Enabled)
+            {
+                _recordTimer.Stop();
+                _recordPause.Text = "▶ Resume";
+            }
+            else
+            {
+                _recordTimer.Start();
+                _recordPause.Text = "⏸ Pause";
+            }
+        };
+
+        _segmentMinutes.Minimum = 0;
+        _segmentMinutes.Maximum = 120;
+        _segmentMinutes.Value = 0;
+        _segmentMinutes.Increment = 5;
+        _segmentMinutes.Width = 45;
+        _segmentMinutes.Margin = new Padding(8, 3, 0, 0);
+
+        _autoCapture.Text = "Auto capture";
+        _autoCapture.Width = 100;
+        _autoCapture.Click += (_, _) =>
+        {
+            if (_autoCaptureTimer.Enabled)
+            {
+                _autoCaptureTimer.Stop();
+                _autoCapture.Text = "Auto capture";
+                _desktopStatus.Text = "Automatic capture stopped.";
+                return;
+            }
+
+            using var dialog = new FolderBrowserDialog { Description = "Folder for the periodic screenshots" };
+            if (dialog.ShowDialog(FindForm()) != DialogResult.OK)
+            {
+                return;
+            }
+
+            _autoCaptureFolder = dialog.SelectedPath;
+            _autoCaptureTimer.Start();
+            _autoCapture.Text = "Stop capture";
+            _desktopStatus.Text = $"Capturing every 5 s into {_autoCaptureFolder}";
+        };
+        _autoCaptureTimer.Tick += (_, _) =>
+        {
+            if (_canvas is null || _autoCaptureFolder.Length == 0)
+            {
+                return;
+            }
+
+            try
+            {
+                var path = Path.Combine(_autoCaptureFolder, $"capture-{DateTime.Now:yyyyMMdd-HHmmss}.png");
+                _canvas.Save(path, System.Drawing.Imaging.ImageFormat.Png);
+            }
+            catch
+            {
+                // A missed capture is not worth interrupting the session.
+            }
+        };
 
         _desktopStatus.Text = "Not streaming";
         _desktopStatus.AutoSize = true;
@@ -364,6 +505,80 @@ public sealed partial class ClientTab
         _annotate.AutoSize = true;
         _annotate.Padding = new Padding(8, 7, 0, 0);
 
+        _captureArea.Text = "Area";
+        _captureArea.AutoSize = true;
+        _captureArea.Padding = new Padding(8, 7, 0, 0);
+        _captureArea.CheckedChanged += (_, _) =>
+        {
+            _areaStart = null;
+            _areaCurrent = null;
+            _desktop.Invalidate();
+        };
+
+        _followCursor.Text = "Follow cursor";
+        _followCursor.AutoSize = true;
+        _followCursor.Padding = new Padding(8, 7, 0, 0);
+        _followCursor.CheckedChanged += (_, _) =>
+        {
+            if (_followCursor.Checked)
+            {
+                _followTimer.Start();
+            }
+            else
+            {
+                _followTimer.Stop();
+            }
+        };
+        _followTimer.Tick += async (_, _) => await FollowCursorTickAsync();
+
+        _freeze.Text = "Freeze";
+        _freeze.Width = 70;
+        _freeze.Click += (_, _) =>
+        {
+            if (_frozenImage is not null)
+            {
+                _frozenImage.Dispose();
+                _frozenImage = null;
+                _desktop.Image = _canvas;
+                _desktop.Invalidate();
+                _freeze.Text = "Freeze";
+                _desktopStatus.Text = "Live view.";
+                return;
+            }
+
+            if (_canvas is null)
+            {
+                return;
+            }
+
+            _frozenImage = new Bitmap(_canvas);
+            _desktop.Image = _frozenImage;
+            _desktop.Invalidate();
+            _freeze.Text = "Unfreeze";
+            _desktopStatus.Text = "Frozen image - the session keeps running underneath.";
+        };
+
+        var annotationColor = new Button { Text = "Color", Width = 55, BackColor = Color.Red };
+        annotationColor.Click += (_, _) =>
+        {
+            using var dialog = new ColorDialog { Color = _annotationColor, FullOpen = true };
+            if (dialog.ShowDialog(FindForm()) == DialogResult.OK)
+            {
+                _annotationColor = dialog.Color;
+                annotationColor.BackColor = dialog.Color;
+            }
+        };
+
+        _annotationWidth.Minimum = 1;
+        _annotationWidth.Maximum = 10;
+        _annotationWidth.Value = 2;
+        _annotationWidth.Width = 45;
+
+        _annotationTool.DropDownStyle = ComboBoxStyle.DropDownList;
+        _annotationTool.Items.AddRange(new object[] { "Line", "Rectangle", "Arrow", "Laser" });
+        _annotationTool.SelectedIndex = 0;
+        _annotationTool.Width = 85;
+
         _normalize.Text = "Normalize";
         _normalize.AutoSize = true;
         _normalize.Padding = new Padding(8, 7, 0, 0);
@@ -381,8 +596,8 @@ public sealed partial class ClientTab
             new Label { Text = "Width", AutoSize = true, Padding = new Padding(8, 7, 2, 0) }, _desktopWidth,
             new Label { Text = "View", AutoSize = true, Padding = new Padding(8, 7, 2, 0) }, _desktopMode,
             new Label { Text = "Limit", AutoSize = true, Padding = new Padding(8, 7, 2, 0) }, _desktopLimit,
-            _desktopControl, _keyCombo, _desktopSendKeys, _desktopSave, _desktopRecord,
-            _audioSystem, _audioMicrophone, audioDevices, audioTest, _systemVolume, _systemGain, _micVolume, _micGain, _audioBuffer, _bassBoost, _gate, _desktopClipboard, _desktopPtt, _pttKey, _desktopTouch, _annotate, _normalize, _audioRecord, _vuMeter, _streamQuality, _desktopStatus
+            _desktopControl, _keyCombo, _desktopSendKeys, _desktopSave, _desktopRecord, _recordPause, _segmentMinutes, _autoCapture,
+            _audioSystem, _audioMicrophone, audioDevices, audioTest, _systemVolume, _systemGain, _micVolume, _micGain, _audioBuffer, _bassBoost, _gate, _desktopClipboard, _desktopPtt, _pttKey, _desktopTouch, _annotate, _captureArea, _followCursor, _freeze, annotationColor, _annotationWidth, _annotationTool, _normalize, _audioRecord, _vuMeter, _streamQuality, _desktopStatus
         });
 
         _desktopHost.Dock = DockStyle.Fill;
@@ -422,6 +637,21 @@ public sealed partial class ClientTab
         _desktopHost.Controls.Add(_watermark);
         _watermark.BringToFront();
         _recordTimer.Tick += (_, _) => CaptureRecordingFrame();
+        _laserTimer.Tick += (_, _) =>
+        {
+            var removed = _laserStrokes.RemoveAll(stroke => Environment.TickCount64 - stroke.Timestamp > 2000);
+            if (removed > 0)
+            {
+                _desktop.Invalidate();
+            }
+        };
+        _laserTimer.Start();
+        _recordBlink.Tick += (_, _) =>
+        {
+            _desktopRecord.ForeColor = _desktopRecord.ForeColor == Color.Red ? Theme.TextColor : Color.Red;
+        };
+
+        LoadAnnotation();
 
         // A checkbox that keeps the focus would swallow the PTT key (Space toggles it):
         // give the focus back to the desktop view after every toggle.
@@ -549,14 +779,12 @@ public sealed partial class ClientTab
     {
         try
         {
-            var options = new
-            {
-                monitor = _desktopMonitor.SelectedIndex <= 0 ? -1 : _desktopMonitor.SelectedIndex - 1,
-                maxWidth = int.TryParse(_desktopWidth.SelectedItem?.ToString(), out var width) ? width : 1600,
-                quality = _desktopQuality.SelectedIndex switch { 0 => 35, 2 => 75, _ => 55 },
-                fps = (int)_desktopFps.Value,
-                maxKbps = _desktopLimit.SelectedIndex switch { 1 => 512, 2 => 1024, 3 => 2048, 4 => 5120, _ => 0 }
-            };
+            var options = new StreamOptions(
+                _desktopMonitor.SelectedIndex <= 0 ? -1 : _desktopMonitor.SelectedIndex - 1,
+                int.TryParse(_desktopWidth.SelectedItem?.ToString(), out var width) ? width : 1600,
+                _desktopQuality.Value,
+                (int)_desktopFps.Value,
+                _desktopLimit.SelectedIndex switch { 1 => 512, 2 => 1024, 3 => 2048, 4 => 5120, _ => 0 });
             _lastScreenOptions = options;
             await StartStreamAsync(options);
         }
@@ -566,9 +794,20 @@ public sealed partial class ClientTab
         }
     }
 
-    private async Task StartStreamAsync(object options)
+    private async Task StartStreamAsync(StreamOptions options)
     {
-        var response = await RequestAsync(Commands.ScreenStart, options);
+        var response = await RequestAsync(Commands.ScreenStart, new
+        {
+            monitor = options.Monitor,
+            maxWidth = options.MaxWidth,
+            quality = options.Quality,
+            fps = options.Fps,
+            maxKbps = options.MaxKbps,
+            x = options.X,
+            y = options.Y,
+            width = options.Width,
+            height = options.Height
+        });
         var info = response.As<ScreenInfoDto>() ?? throw new InvalidDataException("Invalid screen info");
         _remoteScreen = new Size(info.Width, info.Height);
         _streaming = true;
@@ -578,6 +817,7 @@ public sealed partial class ClientTab
         _desktopStop.Enabled = true;
         _desktopPause.Enabled = true;
         _desktopPause.Text = "Pause";
+        _followTimer.Stop();
         _desktopSave.Enabled = true;
         _desktopRecord.Enabled = true;
         _desktopControl.Enabled = true;
@@ -631,6 +871,7 @@ public sealed partial class ClientTab
         _desktopStop.Enabled = false;
         _desktopPause.Enabled = false;
         _desktopPause.Text = "Pause";
+        _followTimer.Stop();
         _desktopSave.Enabled = false;
         _desktopRecord.Enabled = false;
         StopRecording();
@@ -691,18 +932,130 @@ public sealed partial class ClientTab
         }
     }
 
+    /// <summary>Switches the captured monitor to the one under the target's cursor.</summary>
+    private async Task FollowCursorTickAsync()
+    {
+        if (_followBusy
+            || !_streaming
+            || _paused
+            || _desktopMonitor.SelectedIndex <= 0 // not in "All monitors" mode
+            || _lastScreenOptions is not { } options
+            || _monitors.Length == 0)
+        {
+            return;
+        }
+
+        _followBusy = true;
+        try
+        {
+            var response = await _connection.RequestAsync(Commands.SystemCursor, null, TimeSpan.FromSeconds(5));
+            var cursor = response.As<CursorDto>();
+            if (cursor is null)
+            {
+                return;
+            }
+
+            var index = Array.FindIndex(_monitors, monitor =>
+                new Rectangle(monitor.X, monitor.Y, monitor.Width, monitor.Height).Contains(cursor.X, cursor.Y));
+            if (index < 0 || index == options.Monitor)
+            {
+                return;
+            }
+
+            var updated = options with { Monitor = index, X = 0, Y = 0, Width = 0, Height = 0 };
+            _lastScreenOptions = updated;
+            await RequestAsync(Commands.ScreenStop);
+            await StartStreamAsync(updated);
+            _desktopStatus.Text = $"Following the cursor to monitor {index}.";
+        }
+        catch
+        {
+            // Following is best effort.
+        }
+        finally
+        {
+            _followBusy = false;
+        }
+    }
+
+    private async Task RestartWithRegionAsync(StreamOptions region)
+    {
+        try
+        {
+            await RequestAsync(Commands.ScreenStop);
+            await StartStreamAsync(region);
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
     private void DesktopPaint(object? sender, PaintEventArgs e)
     {
+        if (_areaStart is { } areaFrom && _areaCurrent is { } areaTo)
+        {
+            using var areaPen = new Pen(Color.Yellow, 1f) { DashStyle = System.Drawing.Drawing2D.DashStyle.Dash };
+            e.Graphics.DrawRectangle(
+                areaPen,
+                Rectangle.FromLTRB(
+                    Math.Min(areaFrom.X, areaTo.X),
+                    Math.Min(areaFrom.Y, areaTo.Y),
+                    Math.Max(areaFrom.X, areaTo.X),
+                    Math.Max(areaFrom.Y, areaTo.Y)));
+        }
+
+        foreach (var (from, to, timestamp) in _laserStrokes)
+        {
+            var age = Environment.TickCount64 - timestamp;
+            var alpha = (int)Math.Clamp(255 * (1 - age / 2000.0), 0, 255);
+            using var laserPen = new Pen(Color.FromArgb(alpha, Color.Red), 4f);
+            e.Graphics.DrawLine(laserPen, from, to);
+        }
+
         if (_strokes.Count == 0)
         {
             return;
         }
 
-        using var pen = new Pen(Color.Red, 2f);
-        foreach (var (from, to) in _strokes)
+        using var pen = new Pen(_annotationColor, (float)_annotationWidth.Value);
+        foreach (var (from, to, tool) in _strokes)
         {
-            e.Graphics.DrawLine(pen, from, to);
+            switch (tool)
+            {
+                case "Rectangle":
+                    e.Graphics.DrawRectangle(
+                        pen,
+                        Rectangle.FromLTRB(
+                            Math.Min(from.X, to.X),
+                            Math.Min(from.Y, to.Y),
+                            Math.Max(from.X, to.X),
+                            Math.Max(from.Y, to.Y)));
+                    break;
+
+                case "Arrow":
+                    e.Graphics.DrawLine(pen, from, to);
+                    DrawArrowHead(e.Graphics, pen, from, to);
+                    break;
+
+                default:
+                    e.Graphics.DrawLine(pen, from, to);
+                    break;
+            }
         }
+    }
+
+    private static void DrawArrowHead(Graphics graphics, Pen pen, Point from, Point to)
+    {
+        var angle = Math.Atan2(to.Y - from.Y, to.X - from.X);
+        const double spread = Math.PI / 7;
+        const int length = 14;
+        graphics.DrawLine(pen, to, new Point(
+            to.X - (int)(length * Math.Cos(angle - spread)),
+            to.Y - (int)(length * Math.Sin(angle - spread))));
+        graphics.DrawLine(pen, to, new Point(
+            to.X - (int)(length * Math.Cos(angle + spread)),
+            to.Y - (int)(length * Math.Sin(angle + spread))));
     }
 
     private void ToggleAudioRecording()
@@ -736,6 +1089,27 @@ public sealed partial class ClientTab
         if (_recorder is null || _canvas is null)
         {
             return;
+        }
+
+        // Split into segments of N minutes when configured.
+        if (_segmentMinutes.Value > 0
+            && Environment.TickCount64 - _segmentStart > (long)_segmentMinutes.Value * 60_000)
+        {
+            try
+            {
+                _recorder.Dispose();
+                _segmentIndex++;
+                _recordingPath = Path.Combine(
+                    Path.GetDirectoryName(_recordingPath) ?? ".",
+                    $"{Path.GetFileNameWithoutExtension(_recordingPath)}-{_segmentIndex:000}{Path.GetExtension(_recordingPath)}");
+                _recorder = new AviRecorder(_recordingPath, (int)_desktopFps.Value, _remoteScreen.Width, _remoteScreen.Height);
+                _segmentStart = Environment.TickCount64;
+                _desktopStatus.Text = $"Recording segment {_segmentIndex} - {Path.GetFileName(_recordingPath)}";
+            }
+            catch
+            {
+                // Keep the old file if the new segment cannot be opened.
+            }
         }
 
         try
@@ -835,8 +1209,7 @@ public sealed partial class ClientTab
         }
     }
 
-    private void ToggleRecording()
-    {
+    private void ToggleRecording()    {
         if (_recorder is not null)
         {
             StopRecording();
@@ -861,7 +1234,13 @@ public sealed partial class ClientTab
         try
         {
             _recorder = new AviRecorder(dialog.FileName, (int)_desktopFps.Value, _remoteScreen.Width, _remoteScreen.Height);
+            _recordingPath = dialog.FileName;
+            _segmentStart = Environment.TickCount64;
+            _segmentIndex = 0;
             _recordTimer.Start();
+            _recordPause.Enabled = true;
+            _recordPause.Text = "⏸ Pause";
+            _recordBlink.Start();
             _desktopRecord.Text = "■ Stop";
             _desktopStatus.Text = $"Recording to {Path.GetFileName(dialog.FileName)}…";
         }
@@ -880,6 +1259,9 @@ public sealed partial class ClientTab
 
         var frames = _recorder.FrameCount;
         _recordTimer.Stop();
+        _recordPause.Enabled = false;
+        _recordBlink.Stop();
+        _desktopRecord.ForeColor = Theme.TextColor;
         _audioRecorder?.Dispose();
         _audioRecorder = null;
         _recorder.Dispose();
@@ -910,7 +1292,7 @@ public sealed partial class ClientTab
     }
 
     /// <summary>Feeds a received audio frame to the playback buffer, decoding it when needed.</summary>
-    private static int AddAudioSamples(BufferedWaveProvider? buffer, IOpusDecoder? decoder, byte[] data, float gain = 1f, WaveFileWriter? recorder = null, bool normalize = false, EqState? equalizer = null, float bassGain = 0f)
+    private static int AddAudioSamples(BufferedWaveProvider? buffer, IOpusDecoder? decoder, byte[] data, float gain = 1f, WaveFileWriter? recorder = null, bool normalize = false, EqState? equalizer = null, float bassGain = 0f, AviRecorder? aviRecorder = null, int aviChannels = 1)
     {
         if (buffer is null)
         {
@@ -987,6 +1369,7 @@ public sealed partial class ClientTab
             }
         }
 
+        aviRecorder?.WriteAudio(pcm, aviChannels);
         recorder?.Write(pcm, 0, pcm.Length);
         buffer.AddSamples(pcm, 0, pcm.Length);
 
@@ -1025,7 +1408,7 @@ public sealed partial class ClientTab
     {
         if (channel == Commands.AudioSystemChannel)
         {
-            UpdateVu(AddAudioSamples(_systemBuffer, _systemDecoder, data, (float)_systemGain.Value / 100f, _audioRecorder, _normalize.Checked, _systemEq, (float)_bassBoost.Value / 100f));
+            UpdateVu(AddAudioSamples(_systemBuffer, _systemDecoder, data, (float)_systemGain.Value / 100f, _audioRecorder, _normalize.Checked, _systemEq, (float)_bassBoost.Value / 100f, _recorder, _systemBuffer?.WaveFormat.Channels ?? 1));
             return;
         }
 
@@ -1101,10 +1484,16 @@ public sealed partial class ClientTab
                 _canvas = new Bitmap(image);
                 image.Dispose();
                 previous?.Dispose();
-                _desktop.Image = _canvas;
+                if (_frozenImage is null)
+                {
+                    _desktop.Image = _canvas;
+                }
             }
 
-            _desktop.Invalidate();
+            if (_frozenImage is null)
+            {
+                _desktop.Invalidate();
+            }
             if (_desktopMode.SelectedIndex == 1 && _desktop.Image is { } displayed && _desktop.Size != displayed.Size)
             {
                 _desktop.Size = displayed.Size;
@@ -1171,13 +1560,63 @@ public sealed partial class ClientTab
         _ => "left"
     };
 
+    /// <summary>Moves the desktop view into a borderless full-screen window (F11 / Esc to leave).</summary>
+    private void ToggleFullscreen()
+    {
+        if (_fullscreenForm is not null)
+        {
+            _fullscreenForm.Close();
+            return;
+        }
+
+        _desktopHome = _desktopHost.Parent;
+        _desktopHost.Parent?.Controls.Remove(_desktopHost);
+        var form = new Form
+        {
+            FormBorderStyle = FormBorderStyle.None,
+            WindowState = FormWindowState.Maximized,
+            TopMost = true,
+            BackColor = Color.Black,
+            Text = "Remote desktop"
+        };
+        form.KeyPreview = true;
+        form.KeyDown += (_, eventArgs) =>
+        {
+            if (eventArgs.KeyCode is Keys.F11 or Keys.Escape)
+            {
+                eventArgs.SuppressKeyPress = true;
+                ToggleFullscreen();
+            }
+        };
+        form.FormClosed += (_, _) =>
+        {
+            form.Controls.Remove(_desktopHost);
+            _desktopHome?.Controls.Add(_desktopHost);
+            _desktopHost.Dock = DockStyle.Fill;
+            _fullscreenForm = null;
+        };
+        _desktopHost.Dock = DockStyle.Fill;
+        form.Controls.Add(_desktopHost);
+        _fullscreenForm = form;
+        form.Show();
+        _desktop.Focus();
+    }
+
     private void DesktopMouseDown(object? sender, MouseEventArgs e)
     {
+        if (_captureArea.Checked)
+        {
+            _areaStart = e.Location;
+            _areaCurrent = e.Location;
+            return;
+        }
+
         if (_annotate.Checked)
         {
             if (e.Button == MouseButtons.Right)
             {
                 _strokes.Clear();
+                SaveAnnotation();
                 _desktop.Invalidate();
             }
             else
@@ -1217,9 +1656,46 @@ public sealed partial class ClientTab
 
     private void DesktopMouseUp(object? sender, MouseEventArgs e)
     {
+        if (_captureArea.Checked)
+        {
+            var start = _areaStart;
+            var end = e.Location;
+            _areaStart = null;
+            _areaCurrent = null;
+            _captureArea.Checked = false;
+            _desktop.Invalidate();
+            if (start is { } from && _lastScreenOptions is { } options)
+            {
+                var first = MapPoint(new Point(Math.Min(from.X, end.X), Math.Min(from.Y, end.Y)));
+                var second = MapPoint(new Point(Math.Max(from.X, end.X), Math.Max(from.Y, end.Y)));
+                if (first is not null && second is not null)
+                {
+                    var x = (int)(first.Value.X * _remoteScreen.Width);
+                    var y = (int)(first.Value.Y * _remoteScreen.Height);
+                    var width = (int)((second.Value.X - first.Value.X) * _remoteScreen.Width);
+                    var height = (int)((second.Value.Y - first.Value.Y) * _remoteScreen.Height);
+                    if (width >= 32 && height >= 32)
+                    {
+                        var region = options with { Monitor = 0, X = x, Y = y, Width = width, Height = height };
+                        _lastScreenOptions = region;
+                        _ = RestartWithRegionAsync(region);
+                    }
+                }
+            }
+
+            return;
+        }
+
         if (_annotate.Checked)
         {
+            if (_strokeStart is { } start && _annotationTool.SelectedIndex > 0)
+            {
+                _strokes.Add((start, e.Location, _annotationTool.SelectedItem?.ToString() ?? "Line"));
+            }
+
             _strokeStart = null;
+            SaveAnnotation();
+            _desktop.Invalidate();
             return;
         }        if (!_streaming || !_controlActive)
         {
@@ -1251,11 +1727,30 @@ public sealed partial class ClientTab
 
     private void DesktopMouseMove(object? sender, MouseEventArgs e)
     {
+        if (_captureArea.Checked)
+        {
+            if (_areaStart is not null)
+            {
+                _areaCurrent = e.Location;
+                _desktop.Invalidate();
+            }
+
+            return;
+        }
+
         if (_annotate.Checked)
         {
             if (_strokeStart is { } from)
             {
-                _strokes.Add((from, e.Location));
+                if (_annotationTool.SelectedItem?.ToString() == "Laser")
+                {
+                    _laserStrokes.Add((from, e.Location, Environment.TickCount64));
+                    _strokeStart = e.Location;
+                    _desktop.Invalidate();
+                    return;
+                }
+
+                _strokes.Add((from, e.Location, "Line"));
                 _strokeStart = e.Location;
                 _desktop.Invalidate();
             }
@@ -1381,6 +1876,13 @@ public sealed partial class ClientTab
 
     private void DesktopKeyDown(object? sender, KeyEventArgs e)
     {
+        if (e.KeyCode == Keys.F11)
+        {
+            e.SuppressKeyPress = true;
+            ToggleFullscreen();
+            return;
+        }
+
         if (!_streaming || !_controlActive)
         {
             return;
@@ -1688,6 +2190,8 @@ public sealed partial class ClientTab
         _desktop.Image = null;
         _canvas?.Dispose();
         _canvas = null;
+        _frozenImage?.Dispose();
+        _frozenImage = null;
         SetAudioChecks(false, false);
         StopAudioPlayback();
 
