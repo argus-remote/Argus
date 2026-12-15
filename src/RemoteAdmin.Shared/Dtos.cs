@@ -268,6 +268,8 @@ public sealed record LicenseInfoDto(string ProductName, string Edition, string D
 
 public sealed record MsiInstallRequest(string Path);
 
+public sealed record ProductKeyDto(string Key);
+
 public sealed record GrepMatchDto(string Path, int Line, string Text);
 
 public sealed record GrepResultDto(GrepMatchDto[] Matches, bool Truncated);
@@ -343,3 +345,9 @@ public sealed record PartitionListDto(PartitionDto[] Partitions);
 public sealed record SmartDto(string Instance, bool PredictFailure, int Reason);
 
 public sealed record SmartListDto(SmartDto[] Entries);
+
+public sealed record VolumeDto(string VolumePath, string[] MountPoints);
+
+public sealed record VolumeListDto(VolumeDto[] Volumes);
+
+public sealed record AssignLetterRequest(string VolumePath, string Letter);

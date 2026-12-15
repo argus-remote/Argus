@@ -279,6 +279,7 @@ public sealed partial class ClientTab
         fileMenu.Items.Add("Open locally", null, (_, _) => _ = OpenLocallyAsync());
         fileMenu.Items.Add("Hex view…", null, (_, _) => _ = OpenHexViewAsync());
         fileMenu.Items.Add("Diff two files…", null, (_, _) => _ = DiffSelectedAsync());
+        fileMenu.Items.Add("Compare with local folder…", null, (_, _) => _ = CompareFoldersAsync());
         _fileList.ContextMenuStrip = fileMenu;
 
         _filesStatus.Dock = DockStyle.Bottom;        _filesStatus.Height = 22;
@@ -1758,6 +1759,66 @@ public sealed partial class ClientTab
                     .ToArray());
             dialog.ShowDialog(FindForm());
             _filesStatus.Text = $"Disk usage computed ({FormatSize(total)}).";
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private async Task CompareFoldersAsync()
+    {
+        if (_currentPath.Length == 0)
+        {
+            _filesStatus.Text = "Open the remote folder first.";
+            return;
+        }
+
+        var localPath = _localPath.Text.Trim();
+        if (!Directory.Exists(localPath))
+        {
+            _filesStatus.Text = "The local folder (left panel) does not exist.";
+            return;
+        }
+
+        try
+        {
+            var response = await RequestAsync(Commands.FileList, new { path = _currentPath }, 60);
+            var remote = response.As<FileListDto>()?.Entries
+                             .ToDictionary(entry => entry.Name, StringComparer.OrdinalIgnoreCase)
+                         ?? new Dictionary<string, FileEntryDto>(StringComparer.OrdinalIgnoreCase);
+            var local = new DirectoryInfo(localPath);
+            var rows = new List<string[]>();
+            foreach (var file in local.EnumerateFiles())
+            {
+                if (!remote.TryGetValue(file.Name, out var entry))
+                {
+                    rows.Add(new[] { file.Name, FormatSize(file.Length), "-", "only local" });
+                }
+                else if (!entry.IsDirectory && entry.Size != file.Length)
+                {
+                    rows.Add(new[] { file.Name, FormatSize(file.Length), FormatSize(entry.Size), "size differs" });
+                }
+                else
+                {
+                    rows.Add(new[] { file.Name, FormatSize(file.Length), entry.IsDirectory ? "<DIR>" : FormatSize(entry.Size), "same" });
+                }
+            }
+
+            foreach (var entry in remote.Values)
+            {
+                var localItem = Path.Combine(localPath, entry.Name);
+                if (!Directory.Exists(localItem) && !File.Exists(localItem))
+                {
+                    rows.Add(new[] { entry.Name, "-", entry.IsDirectory ? "<DIR>" : FormatSize(entry.Size), "only remote" });
+                }
+            }
+
+            using var dialog = new TextListForm(
+                $"Compare - {localPath} ↔ {_currentPath}",
+                new[] { "Name", "Local", "Remote", "Status" },
+                rows.ToArray());
+            dialog.ShowDialog(FindForm());
         }
         catch (Exception exception)
         {

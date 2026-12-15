@@ -51,6 +51,8 @@ public sealed partial class ClientTab
     }
     private readonly Panel _cpuGraph = new() { Dock = DockStyle.Bottom, Height = 70 };
     private readonly List<float> _cpuHistory = new();
+    private long _lastCpuAlert;
+    private long _totalRamBytes;
     private bool _processBusy;
 
     private TabPage CreateProcessesTab()
@@ -218,6 +220,11 @@ public sealed partial class ClientTab
                 _ = RefreshProcessesAsync();
             }
 
+            if (_totalRamBytes == 0 && !_connection.IsClosed)
+            {
+                _ = LoadTotalRamAsync();
+            }
+
             if (_processAutoRefresh.Checked)
             {
                 _processTimer.Start();
@@ -280,6 +287,42 @@ public sealed partial class ClientTab
         });
     }
 
+    private async Task LoadTotalRamAsync()
+    {
+        try
+        {
+            var response = await RequestAsync(Commands.SystemHardware, timeoutSeconds: 60);
+            _totalRamBytes = response.As<HardwareInfoDto>()?.RamTotalBytes ?? 0;
+        }
+        catch
+        {
+            // Memory alerts stay off when the total is unknown.
+        }
+    }
+
+    /// <summary>Warns once every 5 minutes when CPU stays above 90 % or memory use exceeds 90 % of the RAM.</summary>
+    private void CheckResourceAlerts(ProcessEntryDto[] processes)
+    {
+        if (_connection.IsClosed || Environment.TickCount64 - _lastCpuAlert < 300_000)
+        {
+            return;
+        }
+
+        var cpu = _cpuHistory.Count >= 3 ? _cpuHistory.TakeLast(3).Average() : 0;
+        var memory = processes.Sum(process => process.WorkingSetBytes);
+        var memoryRatio = _totalRamBytes > 0 ? (double)memory / _totalRamBytes : 0;
+        if (cpu <= 90 && memoryRatio <= 0.9)
+        {
+            return;
+        }
+
+        _lastCpuAlert = Environment.TickCount64;
+        var detail = cpu > 90
+            ? $"CPU at {cpu:0} % for 3 samples"
+            : $"memory at {memoryRatio:P0} ({FormatSize(memory)} / {FormatSize(_totalRamBytes)})";
+        _processDetails.Text = $"⚠ Resource alert: {detail}";
+    }
+
     private async Task RefreshProcessesAsync()
     {
         if (_processBusy)
@@ -330,6 +373,7 @@ public sealed partial class ClientTab
             }
 
             _cpuGraph.Invalidate();
+            CheckResourceAlerts(list.Processes);
             ApplyAutoPriority(list.Processes);
         }
         catch (Exception exception)

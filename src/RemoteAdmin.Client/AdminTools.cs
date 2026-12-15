@@ -1276,6 +1276,55 @@ internal static class AdminTools
         return new { };
     }
 
+    /// <summary>
+    /// Decodes the Windows product key from the registry. The result is checked against
+    /// the partial key reported by licensing WMI and refused if it does not match.
+    /// </summary>
+    public static ProductKeyDto ProductKey()
+    {
+        using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion")
+                        ?? throw new InvalidOperationException("Windows version key not found");
+        if (key.GetValue("DigitalProductId") is not byte[] digitalProductId)
+        {
+            throw new InvalidOperationException("No DigitalProductId in the registry.");
+        }
+
+        var data = (byte[])digitalProductId.Clone();
+        const string alphabet = "BCDFGHJKMPQRTVWXY2346789";
+        var last = 0;
+        var chars = new char[25];
+        for (var i = 24; i >= 0; i--)
+        {
+            var current = 0;
+            for (var j = 14; j >= 0; j--)
+            {
+                current = (current << 8) + data[j + 52];
+                data[j + 52] = (byte)(current / 24);
+                current %= 24;
+            }
+
+            chars[i] = alphabet[current];
+            last = current;
+        }
+
+        var decoded = new string(chars);
+        var partial = LicenseInfo().PartialKey;
+        if (partial.Length > 0 && !decoded.EndsWith(partial, StringComparison.OrdinalIgnoreCase))
+        {
+            // Windows 8+ keys carry the first group at the end: rotate it.
+            var rotated = decoded[last] + decoded.Remove(last, 1);
+            if (partial.Length > 0 && !rotated.EndsWith(partial, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException("The product key could not be decoded reliably.");
+            }
+
+            decoded = rotated;
+        }
+
+        var formatted = string.Join("-", Enumerable.Range(0, 5).Select(i => decoded.Substring(i * 5, 5)));
+        return new ProductKeyDto(formatted);
+    }
+
     // ---------------------------------------------------------------- sessions / license / msi
 
     public static object LogoffSession(SessionIdRequest request)
@@ -1526,6 +1575,63 @@ internal static class AdminTools
         }
 
         return new SmartListDto(entries.ToArray());
+    }
+
+    // ---------------------------------------------------------------- volumes
+
+    /// <summary>Volumes (GUID paths) with their current mount points, from mountvol.</summary>
+    public static VolumeListDto ListVolumes()
+    {
+        var volumes = new List<VolumeDto>();
+        var output = RunCapture("mountvol.exe", "").Output;
+        string? current = null;
+        var mountPoints = new List<string>();
+        foreach (var rawLine in output.Split('\n'))
+        {
+            var line = rawLine.Trim();
+            if (line.StartsWith(@"\\?\Volume{", StringComparison.Ordinal))
+            {
+                if (current is not null)
+                {
+                    volumes.Add(new VolumeDto(current, mountPoints.ToArray()));
+                }
+
+                current = line;
+                mountPoints = new List<string>();
+            }
+            else if (current is not null
+                     && line.Length >= 3
+                     && char.IsLetter(line[0])
+                     && line[1] == ':')
+            {
+                mountPoints.Add(line);
+            }
+        }
+
+        if (current is not null)
+        {
+            volumes.Add(new VolumeDto(current, mountPoints.ToArray()));
+        }
+
+        return new VolumeListDto(volumes.ToArray());
+    }
+
+    /// <summary>Assigns a drive letter to a volume that has none (mountvol).</summary>
+    public static object AssignDriveLetter(AssignLetterRequest request)
+    {
+        RequireElevated();
+        if (request.Letter.Length != 1 || !char.IsLetter(request.Letter[0]))
+        {
+            throw new ArgumentException("The letter must be a single letter A-Z.");
+        }
+
+        if (!request.VolumePath.StartsWith(@"\\?\Volume{", StringComparison.Ordinal))
+        {
+            throw new ArgumentException("Invalid volume path.");
+        }
+
+        Run("mountvol.exe", $"{char.ToUpperInvariant(request.Letter[0])}: {request.VolumePath}");
+        return new { };
     }
 
     // ---------------------------------------------------------------- admin shell

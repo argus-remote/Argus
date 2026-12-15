@@ -60,6 +60,9 @@ public sealed partial class ClientTab
         var license = new Button { Text = "License", Width = 70 };
         license.Click += (_, _) => _ = ShowLicenseAsync();
 
+        var productKey = new Button { Text = "Key", Width = 45 };
+        productKey.Click += (_, _) => _ = RevealProductKeyAsync();
+
         var passwordPolicy = new Button { Text = "Password policy…", Width = 120 };
         passwordPolicy.Click += (_, _) => _ = ShowPasswordPolicyAsync();
 
@@ -386,6 +389,30 @@ public sealed partial class ClientTab
                 new[] { "Output" },
                 new[] { new[] { result?.Output ?? "" } });
             dialog.ShowDialog(FindForm());
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private async Task RevealProductKeyAsync()
+    {
+        if (MessageBox.Show(
+                FindForm(),
+                "Show the Windows product key of the target?",
+                "Product key",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        try
+        {
+            var response = await RequestAsync(Commands.AdminProductKey, null, 15);
+            var key = response.As<ProductKeyDto>();
+            MessageBox.Show(FindForm(), key?.Key ?? "", "Product key", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
         catch (Exception exception)
         {

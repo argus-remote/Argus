@@ -709,6 +709,8 @@ public sealed partial class ClientTab
         bar.Controls.Add(AdminButton("Partitions…", () => _ = ShowPartitionsAsync()));
         bar.Controls.Add(AdminButton("Usage graph", () => _ = ShowDiskUsageGraphAsync()));
         bar.Controls.Add(AdminButton("SMART…", () => _ = ShowSmartAsync()));
+        bar.Controls.Add(AdminButton("Volumes…", () => _ = ShowVolumesAsync()));
+        bar.Controls.Add(AdminButton("Assign letter…", () => _ = AssignLetterAsync(), true));
         bar.Controls.Add(AdminButton("Pagefile…", () => _ = ShowPageFileAsync()));
         bar.Controls.Add(AdminButton("Set pagefile…", () => _ = SetPageFileAsync(), true));
         bar.Controls.Add(AdminButton("Restore point…", () => _ = CreateRestorePointAsync(), true));
@@ -871,6 +873,53 @@ public sealed partial class ClientTab
             var drives = response.As<DriveListDto>()?.Drives ?? Array.Empty<DriveInfoDto>();
             using var dialog = new DiskUsageForm(drives);
             dialog.ShowDialog(FindForm());
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private async Task ShowVolumesAsync()
+    {
+        try
+        {
+            var response = await RequestAsync(Commands.AdminVolumesList, timeoutSeconds: 60);
+            var list = response.As<VolumeListDto>() ?? new VolumeListDto(Array.Empty<VolumeDto>());
+            using var dialog = new TextListForm(
+                "Volumes",
+                new[] { "Volume", "Mount points" },
+                list.Volumes.Select(volume => new[]
+                {
+                    volume.VolumePath,
+                    string.Join(" ", volume.MountPoints)
+                }).ToArray());
+            dialog.ShowDialog(FindForm());
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private async Task AssignLetterAsync()
+    {
+        var volume = PromptForm.Show(FindForm(), "Assign a drive letter", @"Volume path (\?\Volume{...}\):");
+        if (string.IsNullOrWhiteSpace(volume))
+        {
+            return;
+        }
+
+        var letter = PromptForm.Show(FindForm(), "Assign a drive letter", "Letter (A-Z):", "");
+        if (string.IsNullOrWhiteSpace(letter))
+        {
+            return;
+        }
+
+        try
+        {
+            await RequestAsync(Commands.AdminVolumeAssign, new { volumePath = volume.Trim(), letter = letter.Trim() }, 30);
+            MessageBox.Show(FindForm(), "Drive letter assigned.", "Volumes", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
         catch (Exception exception)
         {

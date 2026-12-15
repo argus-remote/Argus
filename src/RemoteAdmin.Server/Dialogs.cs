@@ -138,6 +138,7 @@ internal sealed class SettingsForm : Form
     private readonly CheckBox _removeTotp = new();
     private readonly CheckBox _followSystemTheme = new();
     private readonly CheckBox _tls13Only = new();
+    private readonly CheckBox _compactUi = new();
     private readonly ComboBox _tabPosition = new();
     private readonly TextBox _syslogServer = new();
     private List<string> _backupCodeHashes;
@@ -395,6 +396,11 @@ internal sealed class SettingsForm : Form
         _tls13Only.AutoSize = true;
         _tls13Only.Checked = config.Tls13Only;
 
+        _compactUi.Text = "Compact UI";
+        _compactUi.Location = new Point(300, 622);
+        _compactUi.AutoSize = true;
+        _compactUi.Checked = config.CompactUi;
+
         Controls.Add(new Label { Text = "Tabs", Location = new Point(12, 658), AutoSize = true });
         _tabPosition.Location = new Point(60, 655);
         _tabPosition.Width = 80;
@@ -407,7 +413,7 @@ internal sealed class SettingsForm : Form
         _syslogServer.Width = 180;
         _syslogServer.Text = config.SyslogServer ?? "";
         _syslogServer.PlaceholderText = "host or host:514";
-        Controls.AddRange(new Control[] { portLabel, _port, httpPortLabel, _httpPort, languageLabel, _language, honeypotLabel, _honeypotPort, _accentButton, pskLabel, _psk, generatePsk, _autoStart, _openOnConnect, _startWithWindows, _strictVersions, _readOnly, certificateGroup, clientsGroup, passwordLabel, _newPassword, _removePassword, totpLabel, _totpSecret, generateTotp, _removeTotp, backupCodes, _followSystemTheme, _tls13Only, _tabPosition, _syslogServer, ok, cancel });
+        Controls.AddRange(new Control[] { portLabel, _port, httpPortLabel, _httpPort, languageLabel, _language, honeypotLabel, _honeypotPort, _accentButton, pskLabel, _psk, generatePsk, _autoStart, _openOnConnect, _startWithWindows, _strictVersions, _readOnly, certificateGroup, clientsGroup, passwordLabel, _newPassword, _removePassword, totpLabel, _totpSecret, generateTotp, _removeTotp, backupCodes, _followSystemTheme, _tls13Only, _compactUi, _tabPosition, _syslogServer, ok, cancel });
         AcceptButton = ok;
         CancelButton = cancel;
         Theme.Apply(this);
@@ -449,6 +455,8 @@ internal sealed class SettingsForm : Form
     public bool FollowSystemTheme => _followSystemTheme.Checked;
 
     public bool Tls13Only => _tls13Only.Checked;
+
+    public bool CompactUi => _compactUi.Checked;
 
     public int TabPosition => _tabPosition.SelectedIndex;
 

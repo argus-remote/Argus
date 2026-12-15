@@ -136,11 +136,14 @@ public static class Commands
     public const string AdminDisksList = "admin.disks.list";
     public const string AdminPartitionsList = "admin.disks.partitions";
     public const string AdminSmartList = "admin.disks.smart";
+    public const string AdminVolumesList = "admin.volumes.list";
+    public const string AdminVolumeAssign = "admin.volumes.assign";
     public const string AdminDevicesList = "admin.devices.list";
     public const string AdminDriverSet = "admin.driver.set";
     public const string AdminCleanup = "admin.cleanup";
     public const string AdminSessionLogoff = "admin.session.logoff";
     public const string AdminLicense = "admin.license";
+    public const string AdminProductKey = "admin.productKey";
     public const string AdminMsiInstall = "admin.msi.install";
     public const string AdminEnvSet = "admin.env.set";
     public const string AdminEnvDelete = "admin.env.delete";

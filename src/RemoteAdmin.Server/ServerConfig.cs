@@ -56,6 +56,9 @@ internal sealed class ServerConfig
     /// <summary>Tab strip position: 0 top, 1 bottom, 2 left, 3 right.</summary>
     public int TabPosition { get; set; }
 
+    /// <summary>Compact density (smaller paddings and fonts), applied after a restart.</summary>
+    public bool CompactUi { get; set; }
+
     /// <summary>Optional syslog collector (host or host:port); audit entries are also sent there.</summary>
     public string? SyslogServer { get; set; }
 

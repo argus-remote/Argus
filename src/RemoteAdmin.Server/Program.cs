@@ -14,6 +14,7 @@ internal static class Program
         Localization.Language = config.Language ?? "en";
         RoleContext.ReadOnly = config.ReadOnly;
         UiSettings.TabAlignment = (TabAlignment)Math.Clamp(config.TabPosition, 0, 3);
+        UiSettings.Compact = config.CompactUi;
         AuditLog.SyslogServer = config.SyslogServer;
         if (!string.IsNullOrWhiteSpace(config.AccentColor))
         {

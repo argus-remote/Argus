@@ -65,6 +65,10 @@ public sealed class MainForm : Form
         BuildUi();
         Theme.Apply(this);
         Localization.Translate(this);
+        if (UiSettings.Compact)
+        {
+            UiSettings.ApplyCompact(this);
+        }
         AppendLog($"Server certificate expires on {_certificate.NotAfter:yyyy-MM-dd}.");
 
         // Auto-lock after 10 idle minutes when a dashboard password is set.
@@ -735,6 +739,8 @@ public sealed class MainForm : Form
         _config.AccentColor = dialog.AccentColor;
         _config.FollowSystemTheme = dialog.FollowSystemTheme;
         _config.Tls13Only = dialog.Tls13Only;
+        _config.CompactUi = dialog.CompactUi;
+        UiSettings.Compact = _config.CompactUi;
         _config.TabPosition = dialog.TabPosition;
         _config.SyslogServer = dialog.SyslogServer;
         UiSettings.TabAlignment = (TabAlignment)_config.TabPosition;

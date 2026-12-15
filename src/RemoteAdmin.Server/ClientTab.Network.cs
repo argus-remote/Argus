@@ -42,8 +42,22 @@ public sealed partial class ClientTab
         var trace = new Button { Text = "Trace", Width = 60 };
         trace.Click += TraceHostButton;
 
-        var renewNetwork = new Button { Text = "Renew DHCP / DNS", Width = 135 };
-        renewNetwork.Click += async (_, _) =>
+        var showIpConfig = new Button { Text = "IP config", Width = 80 };
+        showIpConfig.Click += async (_, _) =>
+        {
+            try
+            {
+                var response = await RequestAsync(Commands.AdminShell, new { command = "ipconfig /all" }, 60);
+                var result = response.As<AdminShellResultDto>();
+                _networkOutput.AppendText((result?.Output ?? "") + Environment.NewLine);
+            }
+            catch (Exception exception)
+            {
+                ShowError(exception);
+            }
+        };
+
+        var renewNetwork = new Button { Text = "Renew DHCP / DNS", Width = 135 };        renewNetwork.Click += async (_, _) =>
         {
             try
             {
@@ -73,7 +87,7 @@ public sealed partial class ClientTab
 
         toolbar.Controls.AddRange(new Control[]
         {
-            refresh, _networkHost, _networkPort, ping, resolve, testPort, trace, renewNetwork, clear,
+            refresh, _networkHost, _networkPort, ping, resolve, testPort, trace, showIpConfig, renewNetwork, clear,
             _socksPort, _socksButton, _socksStatus
         });
 
