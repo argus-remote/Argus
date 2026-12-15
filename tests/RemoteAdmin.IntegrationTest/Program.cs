@@ -512,10 +512,10 @@ internal static class Program
             var finished = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             connection.RegisterChannel(
                 channel,
-                data => memory.Write(data, 0, data.Length),
+                data => { var chunk = TransferCompression.Decompress(data); memory.Write(chunk, 0, chunk.Length); },
                 () => finished.TrySetResult(true));
 
-            var response = await connection.RequestAsync(Commands.FileDownload, new { path = source, channel });
+            var response = await connection.RequestAsync(Commands.FileDownload, new { path = source, channel, compress = true });
             _ = response.As<FileStreamDto>() ?? throw new InvalidOperationException("no payload");
             await finished.Task.WaitAsync(TimeSpan.FromSeconds(10));
             Assert(Encoding.UTF8.GetString(memory.ToArray()) == "remote-admin-download-test", "downloaded content differs");
@@ -526,8 +526,8 @@ internal static class Program
             var target = Path.Combine(root, "upload-target.txt");
             var content = Encoding.UTF8.GetBytes("remote-admin-upload-test");
             var channel = connection.AllocateChannel();
-            await connection.RequestAsync(Commands.FileUpload, new { path = target, channel, size = (long)content.Length });
-            await connection.SendBinaryAsync(channel, content);
+            await connection.RequestAsync(Commands.FileUpload, new { path = target, channel, size = (long)content.Length, compress = true });
+            await connection.SendBinaryAsync(channel, TransferCompression.Compress(content));
             await connection.SendBinaryAsync(channel, ReadOnlyMemory<byte>.Empty);
 
             var deadline = DateTime.UtcNow.AddSeconds(10);

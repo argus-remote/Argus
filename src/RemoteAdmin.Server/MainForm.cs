@@ -764,6 +764,7 @@ public sealed class MainForm : Form
         _config.DashboardPasswordHash = dialog.DashboardPasswordHash;
         _config.DashboardTotpSecret = dialog.DashboardTotpSecret;
         _config.TotpBackupCodeHashes = dialog.TotpBackupCodeHashes;
+        _config.TemporaryAccessCodeHash = dialog.TemporaryAccessCodeHash;
         _config.Save();
         _port.Value = Math.Clamp(dialog.Port, 1, 65535);
 

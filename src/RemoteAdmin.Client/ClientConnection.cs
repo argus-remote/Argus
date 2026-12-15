@@ -21,6 +21,8 @@ internal sealed class ClientConnection : IAsyncDisposable
     /// <summary>Set when the pinned server certificate does not match: the agent must not keep retrying.</summary>
     public static bool ServerCertificateMismatch { get; private set; }
 
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (IPAddress[] Addresses, long Timestamp)> ResolvedHosts = new();
+
     private readonly TcpClient? _tcp;
     private readonly FrameChannel _channel;
     private readonly AgentConfig _config;
@@ -65,7 +67,7 @@ internal sealed class ClientConnection : IAsyncDisposable
         Stream networkStream;
         var dohAddresses = string.IsNullOrWhiteSpace(config.DohServer) || IPAddress.TryParse(host, out _)
             ? null
-            : await ResolveWithDohAsync(config.DohServer, host, cancellationToken);
+            : await ResolveCachedAsync(host, () => ResolveWithDohAsync(config.DohServer, host, cancellationToken));
         if (!string.IsNullOrWhiteSpace(config.Proxy))
         {
             // Outbound HTTP proxy: open a CONNECT tunnel, then run TLS inside it.
@@ -77,7 +79,7 @@ internal sealed class ClientConnection : IAsyncDisposable
         }
         else if (config.Ipv6Only)
         {
-            var addresses = await Dns.GetHostAddressesAsync(host, cancellationToken);
+            var addresses = await ResolveCachedAsync(host, async () => await Dns.GetHostAddressesAsync(host, cancellationToken));
             var ipv6 = addresses.FirstOrDefault(address => address.AddressFamily == AddressFamily.InterNetworkV6)
                        ?? throw new InvalidOperationException($"No IPv6 address for {host}");
             tcp = new TcpClient(AddressFamily.InterNetworkV6);
@@ -149,6 +151,19 @@ internal sealed class ClientConnection : IAsyncDisposable
         }
 
         return connection;
+    }
+
+    /// <summary>Resolves a host once and keeps the result for 5 minutes.</summary>
+    private static async Task<IPAddress[]> ResolveCachedAsync(string host, Func<Task<IPAddress[]>> resolve)
+    {
+        if (ResolvedHosts.TryGetValue(host, out var cached) && Environment.TickCount64 - cached.Timestamp < 300_000)
+        {
+            return cached.Addresses;
+        }
+
+        var addresses = await resolve();
+        ResolvedHosts[host] = (addresses, Environment.TickCount64);
+        return addresses;
     }
 
     /// <summary>Resolves A and AAAA records through a DNS-over-HTTPS JSON endpoint.</summary>
@@ -500,6 +515,13 @@ internal sealed class ClientConnection : IAsyncDisposable
         Commands.FileList => FileTools.List(GetPath(request)),
         Commands.FileDelete => DeleteFile(request),
         Commands.FileExtract => ExtractArchive(request),
+        Commands.FileAttributes => AttributesAction(request),
+        Commands.FileTouch => TouchAction(request),
+        Commands.FileConcat => ConcatAction(request),
+        Commands.FileSplit => SplitAction(request),
+        Commands.FileManifest => FileTools.CreateManifest(GetPath(request)),
+        Commands.FileVerifyManifest => FileTools.VerifyManifest(GetPath(request)),
+        Commands.FileReplace => ReplaceAction(request),
         Commands.FileLocks => LockingProcesses(request),
         Commands.FileAcl => FileTools.Acl(GetPath(request)),
         Commands.FileAclTakeOwnership => FileTools.TakeOwnership(GetPath(request)),
@@ -1103,6 +1125,39 @@ internal sealed class ClientConnection : IAsyncDisposable
         return new { };
     }
 
+    private static object AttributesAction(Message request)
+    {
+        var payload = request.As<AttributesRequest>() ?? throw new InvalidDataException("Invalid attributes payload");
+        FileTools.SetAttributes(payload.Path, payload.Attributes);
+        return new { };
+    }
+
+    private static object TouchAction(Message request)
+    {
+        var payload = request.As<TouchRequest>() ?? throw new InvalidDataException("Invalid touch payload");
+        FileTools.Touch(payload.Path, payload.Modified);
+        return new { };
+    }
+
+    private static object ConcatAction(Message request)
+    {
+        var payload = request.As<ConcatRequest>() ?? throw new InvalidDataException("Invalid concat payload");
+        FileTools.Concat(payload.Paths, payload.Output);
+        return new { };
+    }
+
+    private static object SplitAction(Message request)
+    {
+        var payload = request.As<SplitRequest>() ?? throw new InvalidDataException("Invalid split payload");
+        return FileTools.Split(payload.Path, payload.PartSizeMb);
+    }
+
+    private static object ReplaceAction(Message request)
+    {
+        var payload = request.As<ReplaceRequest>() ?? throw new InvalidDataException("Invalid replace payload");
+        return FileTools.ReplaceInFiles(payload.Paths, payload.Search, payload.Replacement);
+    }
+
     private static object LockingProcesses(Message request)
     {
         var path = GetPath(request);
@@ -1150,7 +1205,7 @@ internal sealed class ClientConnection : IAsyncDisposable
     private async Task DownloadAsync(Message request)
     {
         var payload = request.As<DownloadRequest>() ?? throw new InvalidDataException("Invalid download payload");
-        await StreamFileAsync(payload.Path, request.Id, payload.Channel);
+        await StreamFileAsync(payload.Path, request.Id, payload.Channel, payload.Compress);
     }
 
     private async Task DownloadZipAsync(Message request)
@@ -1180,7 +1235,7 @@ internal sealed class ClientConnection : IAsyncDisposable
         }
     }
 
-    private async Task StreamFileAsync(string path, string requestId, int channel)
+    private async Task StreamFileAsync(string path, string requestId, int channel, bool compress = false)
     {
         var file = new FileInfo(path);
         if (!file.Exists)
@@ -1197,7 +1252,8 @@ internal sealed class ClientConnection : IAsyncDisposable
             int read;
             while ((read = await stream.ReadAsync(buffer, _cts.Token)) > 0)
             {
-                await _channel.WriteBinaryAsync(channel, buffer.AsMemory(0, read), _cts.Token);
+                var chunk = compress ? TransferCompression.Compress(buffer[..read]) : buffer[..read];
+                await _channel.WriteBinaryAsync(channel, chunk, _cts.Token);
             }
         }
         finally
@@ -1253,7 +1309,8 @@ internal sealed class ClientConnection : IAsyncDisposable
 
                 try
                 {
-                    stream.Write(data, 0, data.Length);
+                    var chunk = payload.Compress ? TransferCompression.Decompress(data) : data;
+                    stream.Write(chunk, 0, chunk.Length);
                 }
                 catch
                 {

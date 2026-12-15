@@ -77,6 +77,13 @@ public static class Commands
     public const string FileHash = "fs.hash";
     public const string FileFolderSizes = "fs.folderSizes";
     public const string FileExtract = "fs.extract";
+    public const string FileAttributes = "fs.attributes";
+    public const string FileTouch = "fs.touch";
+    public const string FileConcat = "fs.concat";
+    public const string FileSplit = "fs.split";
+    public const string FileReplace = "fs.replace";
+    public const string FileManifest = "fs.manifest";
+    public const string FileVerifyManifest = "fs.verifyManifest";
     public const string FileLocks = "fs.locks";
     public const string FileAcl = "fs.acl";
     public const string FileAclTakeOwnership = "fs.acl.takeOwnership";
@@ -175,6 +182,30 @@ public static class Commands
 
     /// <summary>First binary channel number handed out for file transfers.</summary>
     public const int FirstFileChannel = 100;
+}
+
+/// <summary>Chunk compression for file transfers (each chunk is an independent gzip blob).</summary>
+public static class TransferCompression
+{
+    public static byte[] Compress(byte[] data)
+    {
+        using var output = new MemoryStream();
+        using (var gzip = new System.IO.Compression.GZipStream(output, System.IO.Compression.CompressionLevel.Fastest, true))
+        {
+            gzip.Write(data, 0, data.Length);
+        }
+
+        return output.ToArray();
+    }
+
+    public static byte[] Decompress(byte[] data)
+    {
+        using var input = new MemoryStream(data);
+        using var gzip = new System.IO.Compression.GZipStream(input, System.IO.Compression.CompressionMode.Decompress);
+        using var output = new MemoryStream();
+        gzip.CopyTo(output);
+        return output.ToArray();
+    }
 }
 
 public static class ProtocolJson

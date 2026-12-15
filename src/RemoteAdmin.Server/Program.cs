@@ -27,17 +27,24 @@ internal static class Program
                 // Invalid color: keep the default accent.
             }
         }
+        var temporaryUsed = false;
         if (!string.IsNullOrEmpty(config.DashboardPasswordHash))
         {
-            var password = PromptForm.Show(null, "RemoteAdmin Server", "Dashboard password :", password: true);
-            if (password is null || ServerConfig.HashPassword(password) != config.DashboardPasswordHash)
+            var password = PromptForm.Show(null, "RemoteAdmin Server", "Dashboard password (or temporary code) :", password: true);
+            if (password is null)
+            {
+                return;
+            }
+
+            temporaryUsed = TryUseTemporaryCode(config, password);
+            if (!temporaryUsed && ServerConfig.HashPassword(password) != config.DashboardPasswordHash)
             {
                 MessageBox.Show("Wrong password.", "RemoteAdmin Server", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
         }
 
-        if (!string.IsNullOrEmpty(config.DashboardTotpSecret))
+        if (!string.IsNullOrEmpty(config.DashboardTotpSecret) && !temporaryUsed)
         {
             if (ReadTotpLockout() is { } remaining)
             {
@@ -49,37 +56,59 @@ internal static class Program
                 return;
             }
 
-            var code = PromptForm.Show(null, "RemoteAdmin Server", "Authenticator code (or backup code):", password: true);
+            var code = PromptForm.Show(null, "RemoteAdmin Server", "Authenticator code, backup code or temporary code :", password: true);
             if (code is null)
             {
                 return;
             }
 
-            if (!Totp.Validate(config.DashboardTotpSecret, code))
+            if (!TryUseTemporaryCode(config, code))
             {
-                // Single-use backup code, consumed when used.
-                var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(code)));
-                var index = config.TotpBackupCodeHashes.FindIndex(candidate => string.Equals(candidate, hash, StringComparison.OrdinalIgnoreCase));
-                if (index < 0)
+                if (!Totp.Validate(config.DashboardTotpSecret, code))
                 {
-                    RegisterTotpFailure();
-                    MessageBox.Show("Wrong code.", "RemoteAdmin Server", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                    return;
+                    // Single-use backup code, consumed when used.
+                    var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(code)));
+                    var index = config.TotpBackupCodeHashes.FindIndex(candidate => string.Equals(candidate, hash, StringComparison.OrdinalIgnoreCase));
+                    if (index < 0)
+                    {
+                        RegisterTotpFailure();
+                        MessageBox.Show("Wrong code.", "RemoteAdmin Server", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                        return;
+                    }
+
+                    config.TotpBackupCodeHashes.RemoveAt(index);
+                    config.Save();
+                    MessageBox.Show(
+                        $"Backup code used - {config.TotpBackupCodeHashes.Count} left.",
+                        "RemoteAdmin Server",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Information);
                 }
 
-                config.TotpBackupCodeHashes.RemoveAt(index);
-                config.Save();
-                MessageBox.Show(
-                    $"Backup code used - {config.TotpBackupCodeHashes.Count} left.",
-                    "RemoteAdmin Server",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Information);
+                ClearTotpFailures();
             }
-
-            ClearTotpFailures();
         }
 
         Application.Run(new MainForm());
+    }
+
+    /// <summary>Consumes the single-use temporary access code when it matches.</summary>
+    private static bool TryUseTemporaryCode(ServerConfig config, string code)
+    {
+        if (string.IsNullOrEmpty(config.TemporaryAccessCodeHash)
+            || !string.Equals(ServerConfig.HashPassword(code.Trim()), config.TemporaryAccessCodeHash, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        config.TemporaryAccessCodeHash = null;
+        config.Save();
+        MessageBox.Show(
+            "Temporary access code used - it is now invalid.",
+            "RemoteAdmin Server",
+            MessageBoxButtons.OK,
+            MessageBoxIcon.Information);
+        return true;
     }
 
     private static string TotpFailuresPath => Path.Combine(AppContext.BaseDirectory, "totp-failures.txt");

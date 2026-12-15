@@ -274,6 +274,9 @@ public sealed partial class ClientTab
         var audioDevices = new Button { Text = "Audio devices…", Width = 105 };
         audioDevices.Click += (_, _) => _ = ChooseAudioDevicesAsync();
 
+        var audioTest = new Button { Text = "Audio test", Width = 80 };
+        audioTest.Click += (_, _) => _ = RunAudioTestAsync();
+
         ConfigureVolumeControl(_systemVolume, 80, value =>
         {
             if (_systemPlayer is not null)
@@ -347,7 +350,7 @@ public sealed partial class ClientTab
             new Label { Text = "View", AutoSize = true, Padding = new Padding(8, 7, 2, 0) }, _desktopMode,
             new Label { Text = "Limit", AutoSize = true, Padding = new Padding(8, 7, 2, 0) }, _desktopLimit,
             _desktopControl, _keyCombo, _desktopSendKeys, _desktopSave, _desktopRecord,
-            _audioSystem, _audioMicrophone, audioDevices, _systemVolume, _systemGain, _micVolume, _micGain, _desktopClipboard, _desktopPtt, _pttKey, _desktopTouch, _annotate, _normalize, _audioRecord, _vuMeter, _streamQuality, _desktopStatus
+            _audioSystem, _audioMicrophone, audioDevices, audioTest, _systemVolume, _systemGain, _micVolume, _micGain, _desktopClipboard, _desktopPtt, _pttKey, _desktopTouch, _annotate, _normalize, _audioRecord, _vuMeter, _streamQuality, _desktopStatus
         });
 
         _desktopHost.Dock = DockStyle.Fill;
@@ -736,6 +739,67 @@ public sealed partial class ClientTab
         catch (Exception exception)
         {
             ShowError(exception);
+        }
+    }
+
+    /// <summary>Generates a tone, sends it to the target and plays it there (loop test).</summary>
+    private async Task RunAudioTestAsync()
+    {
+        var wavPath = Path.Combine(Path.GetTempPath(), $"argus-audio-test-{Guid.NewGuid():N}.wav");
+        try
+        {
+            using (var writer = new WaveFileWriter(wavPath, new WaveFormat(44100, 16, 1)))
+            {
+                var samples = new short[44100 * 2];
+                for (var i = 0; i < samples.Length; i++)
+                {
+                    samples[i] = (short)(Math.Sin(2 * Math.PI * 440 * i / 44100.0) * 8000);
+                }
+
+                var bytes = new byte[samples.Length * 2];
+                Buffer.BlockCopy(samples, 0, bytes, 0, bytes.Length);
+                writer.Write(bytes, 0, bytes.Length);
+            }
+
+            var environmentResponse = await _connection.RequestAsync(Commands.SystemEnvironment, null, TimeSpan.FromSeconds(15));
+            var targetTemp = environmentResponse.As<EnvironmentDto>()?.Variables
+                                 .FirstOrDefault(variable => variable.Name.Equals("TEMP", StringComparison.OrdinalIgnoreCase))?.Value
+                             ?? @"C:\Windows\Temp";
+            var remotePath = Path.Combine(targetTemp, "argus-audio-test.wav");
+
+            var channel = _connection.AllocateChannel();
+            await _connection.RequestAsync(
+                Commands.FileUpload,
+                new { path = remotePath, channel, size = new FileInfo(wavPath).Length, offset = 0L },
+                TimeSpan.FromSeconds(30));
+            await using (var stream = File.OpenRead(wavPath))
+            {
+                var buffer = new byte[64 * 1024];
+                int read;
+                while ((read = await stream.ReadAsync(buffer)) > 0)
+                {
+                    await _connection.SendBinaryAsync(channel, buffer.AsMemory(0, read));
+                }
+            }
+
+            await _connection.SendBinaryAsync(channel, ReadOnlyMemory<byte>.Empty);
+            await _connection.RequestAsync(Commands.MediaPlay, new { path = remotePath }, TimeSpan.FromSeconds(30));
+            _desktopStatus.Text = $"Audio test playing on the target ({remotePath}).";
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+        finally
+        {
+            try
+            {
+                File.Delete(wavPath);
+            }
+            catch
+            {
+                // Temp cleanup is best effort.
+            }
         }
     }
 

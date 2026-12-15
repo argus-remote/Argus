@@ -39,13 +39,13 @@ internal sealed record RegistryWriteRequest(string Hive, string Path, string Nam
 
 internal sealed record RegistryValueRequest(string Hive, string Path, string Name);
 
-internal sealed record DownloadRequest(string Path, int Channel);
+internal sealed record DownloadRequest(string Path, int Channel, bool Compress = false);
 
 internal sealed record ReadTextRequest(string Path, int MaxBytes, long Offset = 0);
 
 internal sealed record WriteTextRequest(string Path, string Text);
 
-internal sealed record UploadRequest(string Path, int Channel, long Size, long Offset = 0);
+internal sealed record UploadRequest(string Path, int Channel, long Size, long Offset = 0, bool Compress = false);
 
 internal sealed record HashRequest(string Path, string Algorithm = "SHA-256");
 

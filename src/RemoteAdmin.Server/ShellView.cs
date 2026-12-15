@@ -25,6 +25,7 @@ internal sealed class ShellView : UserControl
     private readonly Label _status = new();
     private readonly NumericUpDown _fontSize = new();
     private readonly CheckBox _autoScroll = new();
+    private readonly CheckBox _shareHistory = new();
     private bool _macroRecording;
     private int _historyIndex = -1;
     private int? _shellId;
@@ -136,6 +137,10 @@ internal sealed class ShellView : UserControl
         _autoScroll.Padding = new Padding(8, 7, 0, 0);
         _autoScroll.Checked = true;
 
+        _shareHistory.Text = "Share history";
+        _shareHistory.AutoSize = true;
+        _shareHistory.Padding = new Padding(8, 7, 0, 0);
+
         _fontSize.Minimum = 6;
         _fontSize.Maximum = 24;
         _fontSize.Value = 9.5m;
@@ -148,7 +153,7 @@ internal sealed class ShellView : UserControl
         toolbar.Controls.AddRange(new Control[]
         {
             _shellType, _start, _stop, _clear, _copy, export, scriptEditor, _status,
-            _snippets, saveSnippet, _macroRecord, _macroPlay, _autoScroll, _fontSize,
+            _snippets, saveSnippet, _macroRecord, _macroPlay, _autoScroll, _shareHistory, _fontSize,
             Quick("whoami"), Quick("ipconfig"), Quick("systeminfo"), Quick("tasklist")
         });
 
@@ -450,7 +455,9 @@ internal sealed class ShellView : UserControl
     }
 
     private string HistoryKey =>
-        (_connection.Hello?.Name ?? "unknown").Replace('\\', '_').Replace('/', '_');
+        _shareHistory.Checked
+            ? "shared"
+            : (_connection.Hello?.Name ?? "unknown").Replace('\\', '_').Replace('/', '_');
 
     private string HistoryPath => Path.Combine(AppContext.BaseDirectory, "history", HistoryKey + ".txt");
 

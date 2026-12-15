@@ -71,6 +71,9 @@ internal sealed class ServerConfig
     /// <summary>SHA-256 hashes of single-use 2FA backup codes.</summary>
     public List<string> TotpBackupCodeHashes { get; set; } = new();
 
+    /// <summary>SHA-256 of a single-use temporary access code (bypasses password/2FA once).</summary>
+    public string? TemporaryAccessCodeHash { get; set; }
+
     /// <summary>Client certificate fingerprints rejected even when they chain to the CA.</summary>
     public List<string> RevokedClientFingerprints { get; set; } = new();
 

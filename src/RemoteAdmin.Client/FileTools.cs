@@ -39,7 +39,7 @@ internal static class FileTools
         {
             try
             {
-                entries.Add(new FileEntryDto(sub.Name, true, 0, sub.LastWriteTimeUtc));
+                entries.Add(new FileEntryDto(sub.Name, true, 0, sub.LastWriteTimeUtc, sub.Attributes.ToString()));
             }
             catch
             {
@@ -51,7 +51,7 @@ internal static class FileTools
         {
             try
             {
-                entries.Add(new FileEntryDto(file.Name, false, file.Length, file.LastWriteTimeUtc));
+                entries.Add(new FileEntryDto(file.Name, false, file.Length, file.LastWriteTimeUtc, file.Attributes.ToString()));
             }
             catch
             {
@@ -339,6 +339,211 @@ internal static class FileTools
     }
 
     public static void MakeDirectory(string path) => Directory.CreateDirectory(path);
+
+    /// <summary>Applies an attribute list such as "Hidden, ReadOnly".</summary>
+    public static void SetAttributes(string path, string attributes)
+    {
+        if (!File.Exists(path) && !Directory.Exists(path))
+        {
+            throw new FileNotFoundException($"Path not found: {path}");
+        }
+
+        var flags = FileAttributes.Normal;
+        foreach (var part in (attributes ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (Enum.TryParse<FileAttributes>(part, true, out var attribute))
+            {
+                flags |= attribute;
+            }
+        }
+
+        File.SetAttributes(path, flags);
+    }
+
+    /// <summary>Sets the last write time (now when no date is given).</summary>
+    /// <summary>Concatenates several files into one (binary safe).</summary>
+    public static void Concat(string[] paths, string output)
+    {
+        if (paths.Length == 0)
+        {
+            throw new ArgumentException("No input file.");
+        }
+
+        using var outputStream = File.Create(output);
+        foreach (var path in paths)
+        {
+            using var input = File.OpenRead(path);
+            input.CopyTo(outputStream);
+        }
+    }
+
+    /// <summary>Splits a file into parts of at most N MB (path.001, path.002…).</summary>
+    public static string[] Split(string path, int partSizeMb)
+    {
+        var file = new FileInfo(path);
+        if (!file.Exists)
+        {
+            throw new FileNotFoundException($"File not found: {path}");
+        }
+
+        var partSize = Math.Max(1, partSizeMb) * 1024L * 1024L;
+        var created = new List<string>();
+        var buffer = new byte[1024 * 1024];
+        using var input = File.OpenRead(path);
+        FileStream? part = null;
+        var index = 0;
+        long written = 0;
+        try
+        {
+            int read;
+            while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+            {
+                if (part is null || written >= partSize)
+                {
+                    part?.Dispose();
+                    index++;
+                    var partPath = $"{path}.{index:000}";
+                    part = File.Create(partPath);
+                    created.Add(partPath);
+                    written = 0;
+                }
+
+                part.Write(buffer, 0, read);
+                written += read;
+            }
+        }
+        finally
+        {
+            part?.Dispose();
+        }
+
+        return created.ToArray();
+    }
+
+    /// <summary>Search and replace in text files (UTF-8 in and out).</summary>
+    public static ReplaceResultDto ReplaceInFiles(string[] paths, string search, string replacement)
+    {
+        if (string.IsNullOrEmpty(search))
+        {
+            throw new ArgumentException("A search text is required.");
+        }
+
+        var files = 0;
+        var occurrences = 0;
+        foreach (var path in paths)
+        {
+            try
+            {
+                var text = File.ReadAllText(path);
+                var count = (text.Length - text.Replace(search, "").Length) / search.Length;
+                if (count == 0)
+                {
+                    continue;
+                }
+
+                File.WriteAllText(path, text.Replace(search, replacement ?? ""));
+                files++;
+                occurrences += count;
+            }
+            catch
+            {
+                // Binary or locked file: skip.
+            }
+        }
+
+        return new ReplaceResultDto(files, occurrences);
+    }
+
+    /// <summary>Writes manifest.sha256 for every file under a folder.</summary>
+    public static ManifestResultDto CreateManifest(string path)
+    {
+        var directory = new DirectoryInfo(path);
+        if (!directory.Exists)
+        {
+            throw new DirectoryNotFoundException($"Directory not found: {path}");
+        }
+
+        var builder = new System.Text.StringBuilder();
+        var count = 0;
+        var options = new EnumerationOptions
+        {
+            RecurseSubdirectories = true,
+            IgnoreInaccessible = true,
+            AttributesToSkip = FileAttributes.ReparsePoint
+        };
+        foreach (var file in directory.EnumerateFiles("*", options))
+        {
+            using var stream = File.OpenRead(file.FullName);
+            builder.Append(Convert.ToHexString(SHA256.HashData(stream)))
+                .Append("  ")
+                .Append(Path.GetRelativePath(path, file.FullName))
+                .Append('\n');
+            count++;
+        }
+
+        var manifest = builder.ToString();
+        File.WriteAllText(Path.Combine(path, "manifest.sha256"), manifest);
+        return new ManifestResultDto(manifest, count);
+    }
+
+    /// <summary>Checks a folder against its manifest.sha256.</summary>
+    public static ManifestVerifyDto VerifyManifest(string path)
+    {
+        var manifestPath = Path.Combine(path, "manifest.sha256");
+        if (!File.Exists(manifestPath))
+        {
+            throw new FileNotFoundException("No manifest.sha256 in this folder.");
+        }
+
+        var missing = new List<string>();
+        var mismatched = new List<string>();
+        var ok = 0;
+        foreach (var line in File.ReadLines(manifestPath))
+        {
+            if (line.Length < 67)
+            {
+                continue;
+            }
+
+            var expected = line[..64];
+            var relative = line[66..];
+            var full = Path.Combine(path, relative);
+            if (!File.Exists(full))
+            {
+                missing.Add(relative);
+                continue;
+            }
+
+            using var stream = File.OpenRead(full);
+            if (string.Equals(Convert.ToHexString(SHA256.HashData(stream)), expected, StringComparison.OrdinalIgnoreCase))
+            {
+                ok++;
+            }
+            else
+            {
+                mismatched.Add(relative);
+            }
+        }
+
+        return new ManifestVerifyDto(ok, missing.ToArray(), mismatched.ToArray());
+    }
+
+    public static void Touch(string path, DateTimeOffset? modified)
+    {
+        var time = (modified ?? DateTimeOffset.Now).LocalDateTime;
+        if (Directory.Exists(path))
+        {
+            Directory.SetLastWriteTime(path, time);
+        }
+        else if (File.Exists(path))
+        {
+            File.SetLastWriteTime(path, time);
+        }
+        else
+        {
+            throw new FileNotFoundException($"Path not found: {path}");
+        }
+    }
 
     public static void Rename(string path, string newPath)
     {

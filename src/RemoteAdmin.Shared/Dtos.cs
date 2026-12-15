@@ -59,7 +59,7 @@ public sealed record SessionListDto(SessionInfoDto[] Sessions);
 
 public sealed record DriveListDto(DriveInfoDto[] Drives);
 
-public sealed record FileEntryDto(string Name, bool IsDirectory, long Size, DateTimeOffset Modified);
+public sealed record FileEntryDto(string Name, bool IsDirectory, long Size, DateTimeOffset Modified, string Attributes = "");
 
 public sealed record FileListDto(string Path, FileEntryDto[] Entries);
 
@@ -77,6 +77,22 @@ public sealed record FolderSizesDto(string Path, FolderSizeDto[] Folders);
 public sealed record DeleteRequest(string Path, bool Permanent = false);
 
 public sealed record ExtractRequest(string Path, string Destination);
+
+public sealed record AttributesRequest(string Path, string Attributes);
+
+public sealed record TouchRequest(string Path, DateTimeOffset? Modified);
+
+public sealed record ConcatRequest(string[] Paths, string Output);
+
+public sealed record SplitRequest(string Path, int PartSizeMb);
+
+public sealed record ReplaceRequest(string[] Paths, string Search, string Replacement);
+
+public sealed record ReplaceResultDto(int FilesChanged, int Occurrences);
+
+public sealed record ManifestResultDto(string Manifest, int Files);
+
+public sealed record ManifestVerifyDto(int Ok, string[] Missing, string[] Mismatched);
 
 public sealed record FileLockListDto(string Path, string[] Processes);
 

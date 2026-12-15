@@ -139,6 +139,7 @@ internal sealed class SettingsForm : Form
     private readonly CheckBox _followSystemTheme = new();
     private readonly CheckBox _tls13Only = new();
     private readonly CheckBox _compactUi = new();
+    private string? _temporaryCodeHash;
     private readonly ComboBox _tabPosition = new();
     private readonly TextBox _syslogServer = new();
     private List<string> _backupCodeHashes;
@@ -154,6 +155,7 @@ internal sealed class SettingsForm : Form
         _initialPasswordHash = config.DashboardPasswordHash;
         _initialTotpSecret = config.DashboardTotpSecret;
         _backupCodeHashes = config.TotpBackupCodeHashes.ToList();
+        _temporaryCodeHash = config.TemporaryAccessCodeHash;
         _accentColor = config.AccentColor;
         Text = "Server settings";
         FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -375,6 +377,19 @@ internal sealed class SettingsForm : Form
                 MessageBoxIcon.Information);
         };
 
+        var temporaryCode = new Button { Text = "Temp code", Location = new Point(120, 626), Size = new Size(100, 26) };
+        temporaryCode.Click += (_, _) =>
+        {
+            var code = Convert.ToHexString(RandomNumberGenerator.GetBytes(6));
+            _temporaryCodeHash = ServerConfig.HashPassword(code);
+            MessageBox.Show(
+                this,
+                $"Single-use temporary access code:\r\n\r\n{code}\r\n\r\nIt bypasses the password/2FA once.",
+                "Temporary code",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+        };
+
         var ok = new Button { Text = "OK", DialogResult = DialogResult.OK, Location = new Point(312, 688), Size = new Size(75, 28) };
         var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel, Location = new Point(393, 688), Size = new Size(75, 28) };
         FormClosing += (_, eventArgs) =>
@@ -413,7 +428,7 @@ internal sealed class SettingsForm : Form
         _syslogServer.Width = 180;
         _syslogServer.Text = config.SyslogServer ?? "";
         _syslogServer.PlaceholderText = "host or host:514";
-        Controls.AddRange(new Control[] { portLabel, _port, httpPortLabel, _httpPort, languageLabel, _language, honeypotLabel, _honeypotPort, _accentButton, pskLabel, _psk, generatePsk, _autoStart, _openOnConnect, _startWithWindows, _strictVersions, _readOnly, certificateGroup, clientsGroup, passwordLabel, _newPassword, _removePassword, totpLabel, _totpSecret, generateTotp, _removeTotp, backupCodes, _followSystemTheme, _tls13Only, _compactUi, _tabPosition, _syslogServer, ok, cancel });
+        Controls.AddRange(new Control[] { portLabel, _port, httpPortLabel, _httpPort, languageLabel, _language, honeypotLabel, _honeypotPort, _accentButton, pskLabel, _psk, generatePsk, _autoStart, _openOnConnect, _startWithWindows, _strictVersions, _readOnly, certificateGroup, clientsGroup, passwordLabel, _newPassword, _removePassword, totpLabel, _totpSecret, generateTotp, _removeTotp, backupCodes, temporaryCode, _followSystemTheme, _tls13Only, _compactUi, _tabPosition, _syslogServer, ok, cancel });
         AcceptButton = ok;
         CancelButton = cancel;
         Theme.Apply(this);
@@ -457,6 +472,8 @@ internal sealed class SettingsForm : Form
     public bool Tls13Only => _tls13Only.Checked;
 
     public bool CompactUi => _compactUi.Checked;
+
+    public string? TemporaryAccessCodeHash => _temporaryCodeHash;
 
     public int TabPosition => _tabPosition.SelectedIndex;
 
@@ -1143,6 +1160,67 @@ internal sealed class TextEditorForm : Form
         }
 
         return $"{value:0.#} {units[unit]}";
+    }
+}
+
+internal sealed class AttributesForm : Form
+{
+    private readonly CheckBox _readOnly = new() { Text = "Read-only", AutoSize = true, Location = new Point(12, 12) };
+    private readonly CheckBox _hidden = new() { Text = "Hidden", AutoSize = true, Location = new Point(12, 36) };
+    private readonly CheckBox _system = new() { Text = "System", AutoSize = true, Location = new Point(12, 60) };
+    private readonly CheckBox _archive = new() { Text = "Archive", AutoSize = true, Location = new Point(12, 84) };
+
+    public AttributesForm(string current)
+    {
+        Text = "File attributes";
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        StartPosition = FormStartPosition.CenterParent;
+        MinimizeBox = false;
+        MaximizeBox = false;
+        ShowInTaskbar = false;
+        ClientSize = new Size(240, 146);
+        var attributes = current ?? "";
+        _readOnly.Checked = attributes.Contains("ReadOnly", StringComparison.OrdinalIgnoreCase);
+        _hidden.Checked = attributes.Contains("Hidden", StringComparison.OrdinalIgnoreCase);
+        _system.Checked = attributes.Contains("System", StringComparison.OrdinalIgnoreCase);
+        _archive.Checked = attributes.Contains("Archive", StringComparison.OrdinalIgnoreCase);
+        Controls.AddRange(new Control[] { _readOnly, _hidden, _system, _archive });
+        var ok = new Button { Text = "OK", DialogResult = DialogResult.OK, Location = new Point(66, 116), Size = new Size(75, 26) };
+        var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel, Location = new Point(147, 116), Size = new Size(75, 26) };
+        Controls.Add(ok);
+        Controls.Add(cancel);
+        AcceptButton = ok;
+        CancelButton = cancel;
+        Theme.Apply(this);
+    }
+
+    public string Attributes
+    {
+        get
+        {
+            var parts = new List<string>();
+            if (_readOnly.Checked)
+            {
+                parts.Add("ReadOnly");
+            }
+
+            if (_hidden.Checked)
+            {
+                parts.Add("Hidden");
+            }
+
+            if (_system.Checked)
+            {
+                parts.Add("System");
+            }
+
+            if (_archive.Checked)
+            {
+                parts.Add("Archive");
+            }
+
+            return parts.Count == 0 ? "Normal" : string.Join(", ", parts);
+        }
     }
 }
 
