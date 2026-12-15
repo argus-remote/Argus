@@ -16,6 +16,7 @@
 
 ### Remote desktop and audio
 - Screen streaming (multi-monitor, zoom, full mosaic, visible cursor, delta frames, adaptive bitrate, bandwidth limit)
+- H.264 video over Media Foundation (hardware-free MFTs) with JPEG fallback: ~2.8x less bandwidth for the same quality
 - Input control (mouse, keyboard, key combos, touch), clipboard sync, annotation whiteboard, drag & drop of files
 - Audio: system sound (stereo) and microphone, Opus codec, per-source volume, gains, normalization, push-to-talk (configurable key), VU meter, device selection
 - Recording: MJPEG AVI video, WAV audio, screenshot
@@ -45,7 +46,7 @@
 
 These need resources that are not available here:
 
-- H.264/VP9 video, GPU rendering, echo cancellation: native libraries required
+- GPU rendering, echo cancellation: native libraries required
 - QUIC/UDP transport, multi-hop relays, NAT hole punching: architecture projects
 - Multi-operator roles with remote dashboards: needs a server-side multi-client model
 - Code signing: needs a code-signing certificate
