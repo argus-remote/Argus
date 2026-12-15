@@ -163,7 +163,7 @@ internal sealed class SettingsForm : Form
         MinimizeBox = false;
         MaximizeBox = false;
         ShowInTaskbar = false;
-        ClientSize = new Size(480, 720);
+        ClientSize = new Size(480, 738);
 
         var portLabel = new Label { Text = "Listening port", Location = new Point(12, 12), AutoSize = true };
         _port.Location = new Point(12, 30);
@@ -172,7 +172,7 @@ internal sealed class SettingsForm : Form
         _port.Maximum = 65535;
         _port.Value = Math.Clamp(config.Port, 1, 65535);
 
-        var httpPortLabel = new Label { Text = "WebSocket port (0 = off)", Location = new Point(130, 12), AutoSize = true };
+        var httpPortLabel = new Label { Text = "WebSocket", Location = new Point(130, 12), AutoSize = true };
         _httpPort.Location = new Point(130, 30);
         _httpPort.Width = 80;
         _httpPort.Minimum = 0;
@@ -186,7 +186,7 @@ internal sealed class SettingsForm : Form
         _language.Items.AddRange(new object[] { "English", "Français" });
         _language.SelectedIndex = string.Equals(config.Language, "fr", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
 
-        var honeypotLabel = new Label { Text = "Honeypot port (0 = off)", Location = new Point(340, 12), AutoSize = true };
+        var honeypotLabel = new Label { Text = "Honeypot", Location = new Point(340, 12), AutoSize = true };
         _honeypotPort.Location = new Point(340, 30);
         _honeypotPort.Width = 70;
         _honeypotPort.Minimum = 0;
@@ -331,19 +331,19 @@ internal sealed class SettingsForm : Form
 
         var passwordLabel = new Label { Text = "Dashboard password (empty = keep current)", Location = new Point(12, 546), AutoSize = true };
         _newPassword.Location = new Point(12, 564);
-        _newPassword.Width = 300;
+        _newPassword.Width = 296;
         _newPassword.UseSystemPasswordChar = true;
         _removePassword.Text = "Remove password";
-        _removePassword.Location = new Point(320, 566);
+        _removePassword.Location = new Point(316, 566);
         _removePassword.AutoSize = true;
         _removePassword.Checked = _initialPasswordHash is null;
         _removePassword.Enabled = _initialPasswordHash is not null;
 
         var totpLabel = new Label { Text = "2FA secret (TOTP)", Location = new Point(12, 594), AutoSize = true };
         _totpSecret.Location = new Point(140, 592);
-        _totpSecret.Width = 170;
+        _totpSecret.Width = 140;
         _totpSecret.Text = _initialTotpSecret ?? "";
-        var generateTotp = new Button { Text = "Generate", Location = new Point(316, 590), Size = new Size(75, 25) };        generateTotp.Click += (_, _) =>
+        var generateTotp = new Button { Text = "Generate", Location = new Point(286, 590), Size = new Size(75, 25) };        generateTotp.Click += (_, _) =>
         {
             _totpSecret.Text = Totp.GenerateSecret();
             _backupCodeHashes = new List<string>();
@@ -356,12 +356,12 @@ internal sealed class SettingsForm : Form
                 MessageBoxIcon.Information);
         };
         _removeTotp.Text = "Remove 2FA";
-        _removeTotp.Location = new Point(396, 596);
+        _removeTotp.Location = new Point(366, 596);
         _removeTotp.AutoSize = true;
         _removeTotp.Checked = _initialTotpSecret is null;
         _removeTotp.Enabled = _initialTotpSecret is not null;
 
-        var backupCodes = new Button { Text = "Backup codes", Location = new Point(12, 626), Size = new Size(100, 26) };        backupCodes.Click += (_, _) =>
+        var backupCodes = new Button { Text = "Backup codes", Location = new Point(12, 626), Size = new Size(106, 26) };        backupCodes.Click += (_, _) =>
         {
             var codes = Enumerable.Range(0, 10)
                 .Select(_ => Convert.ToHexString(RandomNumberGenerator.GetBytes(4)))
@@ -377,7 +377,7 @@ internal sealed class SettingsForm : Form
                 MessageBoxIcon.Information);
         };
 
-        var temporaryCode = new Button { Text = "Temp code", Location = new Point(120, 626), Size = new Size(100, 26) };
+        var temporaryCode = new Button { Text = "Temp code", Location = new Point(124, 626), Size = new Size(100, 26) };
         temporaryCode.Click += (_, _) =>
         {
             var code = Convert.ToHexString(RandomNumberGenerator.GetBytes(6));
@@ -390,8 +390,8 @@ internal sealed class SettingsForm : Form
                 MessageBoxIcon.Information);
         };
 
-        var ok = new Button { Text = "OK", DialogResult = DialogResult.OK, Location = new Point(312, 688), Size = new Size(75, 28) };
-        var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel, Location = new Point(393, 688), Size = new Size(75, 28) };
+        var ok = new Button { Text = "OK", DialogResult = DialogResult.OK, Location = new Point(312, 706), Size = new Size(75, 28) };
+        var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel, Location = new Point(393, 706), Size = new Size(75, 28) };
         FormClosing += (_, eventArgs) =>
         {
             if (DialogResult == DialogResult.OK && _newPassword.Text.Length is > 0 and < 8)
@@ -402,29 +402,29 @@ internal sealed class SettingsForm : Form
         };
 
         _followSystemTheme.Text = "Follow the Windows theme";
-        _followSystemTheme.Location = new Point(12, 622);
+        _followSystemTheme.Location = new Point(12, 650);
         _followSystemTheme.AutoSize = true;
         _followSystemTheme.Checked = config.FollowSystemTheme;
 
         _tls13Only.Text = "TLS 1.3 only";
-        _tls13Only.Location = new Point(200, 622);
+        _tls13Only.Location = new Point(200, 650);
         _tls13Only.AutoSize = true;
         _tls13Only.Checked = config.Tls13Only;
 
         _compactUi.Text = "Compact UI";
-        _compactUi.Location = new Point(300, 622);
+        _compactUi.Location = new Point(300, 650);
         _compactUi.AutoSize = true;
         _compactUi.Checked = config.CompactUi;
 
-        Controls.Add(new Label { Text = "Tabs", Location = new Point(12, 658), AutoSize = true });
-        _tabPosition.Location = new Point(60, 655);
+        Controls.Add(new Label { Text = "Tabs", Location = new Point(12, 676), AutoSize = true });
+        _tabPosition.Location = new Point(60, 674);
         _tabPosition.Width = 80;
         _tabPosition.DropDownStyle = ComboBoxStyle.DropDownList;
         _tabPosition.Items.AddRange(new object[] { "Top", "Bottom", "Left", "Right" });
         _tabPosition.SelectedIndex = Math.Clamp(config.TabPosition, 0, 3);
 
-        Controls.Add(new Label { Text = "Syslog", Location = new Point(160, 658), AutoSize = true });
-        _syslogServer.Location = new Point(215, 655);
+        Controls.Add(new Label { Text = "Syslog", Location = new Point(160, 676), AutoSize = true });
+        _syslogServer.Location = new Point(215, 674);
         _syslogServer.Width = 180;
         _syslogServer.Text = config.SyslogServer ?? "";
         _syslogServer.PlaceholderText = "host or host:514";
@@ -1876,6 +1876,148 @@ internal sealed class ImagePreviewForm : Form
         FormClosed += (_, _) => picture.Image?.Dispose();
         Controls.Add(picture);
         Theme.Apply(this);
+    }
+}
+
+internal sealed class ProfileCompareForm : Form
+{
+    private readonly ComboBox _first = new();
+    private readonly ComboBox _second = new();
+    private readonly ListView _differences = new();
+    private readonly string _profilesDirectory;
+
+    public ProfileCompareForm(string profilesDirectory)
+    {
+        _profilesDirectory = profilesDirectory;
+        Text = "Compare profiles";
+        Size = new Size(760, 520);
+        StartPosition = FormStartPosition.CenterParent;
+        MinimizeBox = false;
+        ShowInTaskbar = false;
+
+        var bar = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 34, WrapContents = false };
+        foreach (var combo in new[] { _first, _second })
+        {
+            combo.Width = 220;
+            combo.DropDownStyle = ComboBoxStyle.DropDownList;
+            bar.Controls.Add(combo);
+        }
+
+        var compare = new Button { Text = "Compare", Width = 90 };
+        compare.Click += (_, _) => CompareProfiles();
+        bar.Controls.Add(compare);
+
+        _differences.View = View.Details;
+        _differences.Dock = DockStyle.Fill;
+        _differences.FullRowSelect = true;
+        _differences.GridLines = true;
+        _differences.Columns.Add("Field", 200);
+        _differences.Columns.Add("First", 250);
+        _differences.Columns.Add("Second", 250);
+
+        Controls.Add(_differences);
+        Controls.Add(bar);
+        LoadProfiles();
+        Theme.Apply(this);
+    }
+
+    private void LoadProfiles()
+    {
+        try
+        {
+            if (!Directory.Exists(_profilesDirectory))
+            {
+                return;
+            }
+
+            foreach (var file in Directory.GetFiles(_profilesDirectory, "*.json").OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
+            {
+                var name = Path.GetFileNameWithoutExtension(file);
+                _first.Items.Add(name);
+                _second.Items.Add(name);
+            }
+
+            if (_first.Items.Count > 0)
+            {
+                _first.SelectedIndex = 0;
+            }
+
+            _second.SelectedIndex = _second.Items.Count > 1 ? 1 : 0;
+        }
+        catch
+        {
+            // Best effort.
+        }
+    }
+
+    private void CompareProfiles()
+    {
+        if (_first.SelectedItem is not string firstName || _second.SelectedItem is not string secondName)
+        {
+            return;
+        }
+
+        try
+        {
+            var first = Flatten(File.ReadAllText(Path.Combine(_profilesDirectory, firstName + ".json")));
+            var second = Flatten(File.ReadAllText(Path.Combine(_profilesDirectory, secondName + ".json")));
+            _differences.BeginUpdate();
+            _differences.Items.Clear();
+            foreach (var key in first.Keys.Union(second.Keys).OrderBy(k => k, StringComparer.OrdinalIgnoreCase))
+            {
+                var a = first.TryGetValue(key, out var valueA) ? valueA : "";
+                var b = second.TryGetValue(key, out var valueB) ? valueB : "";
+                if (string.Equals(a, b, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                var item = new ListViewItem(key);
+                item.SubItems.Add(a);
+                item.SubItems.Add(b);
+                _differences.Items.Add(item);
+            }
+
+            _differences.EndUpdate();
+        }
+        catch (Exception exception)
+        {
+            MessageBox.Show(this, exception.Message, "Compare", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+
+    /// <summary>Flattens a JSON document to path -> value pairs.</summary>
+    private static Dictionary<string, string> Flatten(string json)
+    {
+        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        using var document = System.Text.Json.JsonDocument.Parse(json);
+        void Walk(System.Text.Json.JsonElement element, string path)
+        {
+            switch (element.ValueKind)
+            {
+                case System.Text.Json.JsonValueKind.Object:
+                    foreach (var property in element.EnumerateObject())
+                    {
+                        Walk(property.Value, path.Length == 0 ? property.Name : path + "." + property.Name);
+                    }
+
+                    break;
+                case System.Text.Json.JsonValueKind.Array:
+                    var index = 0;
+                    foreach (var item in element.EnumerateArray())
+                    {
+                        Walk(item, $"{path}[{index++}]");
+                    }
+
+                    break;
+                default:
+                    result[path] = element.ToString();
+                    break;
+            }
+        }
+
+        Walk(document.RootElement, "");
+        return result;
     }
 }
 

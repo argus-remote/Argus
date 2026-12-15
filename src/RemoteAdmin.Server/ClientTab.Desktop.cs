@@ -1,7 +1,9 @@
 using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
 using Concentus;
 using NAudio.Wave;
 using RemoteAdmin.Shared;
+using RemoteAdmin.Shared.MediaFoundation;
 
 namespace RemoteAdmin.Server;
 
@@ -70,6 +72,7 @@ public sealed partial class ClientTab
     private readonly ComboBox _desktopWidth = new();
     private readonly ComboBox _desktopMode = new();
     private readonly ComboBox _desktopLimit = new();
+    private readonly ComboBox _codecCombo = new();
     private readonly ComboBox _keyCombo = new();
     private readonly Button _desktopControl = new();
     private readonly NumericUpDown _desktopFps = new();
@@ -201,10 +204,19 @@ public sealed partial class ClientTab
     private bool _controlActive;
     private bool _autoPaused;
     private float _zoom = 1f;
-    private sealed record StreamOptions(int Monitor, int MaxWidth, int Quality, int Fps, int MaxKbps, int X = 0, int Y = 0, int Width = 0, int Height = 0);
+    private sealed record StreamOptions(int Monitor, int MaxWidth, int Quality, int Fps, int MaxKbps, int X = 0, int Y = 0, int Width = 0, int Height = 0, string Codec = "auto");
 
     private StreamOptions? _lastScreenOptions;
     private DateTime _lastMouseSend;
+
+    // H.264 decoding runs on the receive thread; the UI thread renders the latest frame.
+    private H264Decoder? _h264Decoder;
+    private readonly object _h264Lock = new();
+    private byte[]? _h264Pending;
+    private int _h264PendingWidth;
+    private int _h264PendingHeight;
+    private bool _h264RenderQueued;
+    private long _lastKeyframeRequest;
 
     /// <summary>PictureBox that receives arrow keys and Tab instead of using them for navigation.</summary>
     private sealed class DesktopView : PictureBox
@@ -261,6 +273,11 @@ public sealed partial class ClientTab
         _desktopLimit.Items.AddRange(new object[] { "No limit", "512 KB/s", "1 MB/s", "2 MB/s", "5 MB/s" });
         _desktopLimit.SelectedIndex = 0;
         _desktopLimit.Width = 90;
+
+        _codecCombo.DropDownStyle = ComboBoxStyle.DropDownList;
+        _codecCombo.Items.AddRange(new object[] { "Auto", "JPEG", "H.264" });
+        _codecCombo.SelectedIndex = 0;
+        _codecCombo.Width = 80;
 
         _desktopControl.Text = "Take control";
         _desktopControl.Width = 105;
@@ -591,7 +608,7 @@ public sealed partial class ClientTab
         {
             _desktopStart, _desktopStop, _desktopPause,
             new Label { Text = "Monitor", AutoSize = true, Padding = new Padding(8, 7, 2, 0) }, _desktopMonitor,
-            new Label { Text = "Quality", AutoSize = true, Padding = new Padding(8, 7, 2, 0) }, _desktopQuality,
+            new Label { Text = "Quality", AutoSize = true, Padding = new Padding(8, 7, 2, 0) }, _desktopQuality, _codecCombo,
             new Label { Text = "FPS", AutoSize = true, Padding = new Padding(8, 7, 2, 0) }, _desktopFps,
             new Label { Text = "Width", AutoSize = true, Padding = new Padding(8, 7, 2, 0) }, _desktopWidth,
             new Label { Text = "View", AutoSize = true, Padding = new Padding(8, 7, 2, 0) }, _desktopMode,
@@ -703,6 +720,7 @@ public sealed partial class ClientTab
 
         _paused = true;
         _autoPaused = true;
+        ResetH264Stream();
         _desktopPause.Text = "Resume";
         _desktopStatus.Text = "Paused (tab hidden)";
         _desktopControl.Enabled = false;
@@ -784,7 +802,12 @@ public sealed partial class ClientTab
                 int.TryParse(_desktopWidth.SelectedItem?.ToString(), out var width) ? width : 1600,
                 _desktopQuality.Value,
                 (int)_desktopFps.Value,
-                _desktopLimit.SelectedIndex switch { 1 => 512, 2 => 1024, 3 => 2048, 4 => 5120, _ => 0 });
+                _desktopLimit.SelectedIndex switch { 1 => 512, 2 => 1024, 3 => 2048, 4 => 5120, _ => 0 },
+                0,
+                0,
+                0,
+                0,
+                _codecCombo.SelectedIndex switch { 1 => "jpeg", 2 => "h264", _ => "auto" });
             _lastScreenOptions = options;
             await StartStreamAsync(options);
         }
@@ -796,6 +819,12 @@ public sealed partial class ClientTab
 
     private async Task StartStreamAsync(StreamOptions options)
     {
+        ResetH264Stream();
+
+        // Never ask for H.264 when the dashboard itself cannot decode it.
+        var codec = string.Equals(options.Codec, "auto", StringComparison.OrdinalIgnoreCase) && !H264Decoder.IsAvailable
+            ? "jpeg"
+            : options.Codec;
         var response = await RequestAsync(Commands.ScreenStart, new
         {
             monitor = options.Monitor,
@@ -806,7 +835,8 @@ public sealed partial class ClientTab
             x = options.X,
             y = options.Y,
             width = options.Width,
-            height = options.Height
+            height = options.Height,
+            codec
         });
         var info = response.As<ScreenInfoDto>() ?? throw new InvalidDataException("Invalid screen info");
         _remoteScreen = new Size(info.Width, info.Height);
@@ -826,7 +856,8 @@ public sealed partial class ClientTab
         _desktopControl.ForeColor = Theme.TextColor;
         _audioSystem.Enabled = true;
         _audioMicrophone.Enabled = true;
-        _desktopStatus.Text = $"Streaming {info.Width}×{info.Height} @ {_desktopFps.Value} fps - view only";
+        var codecLabel = string.Equals(info.Codec, "h264", StringComparison.OrdinalIgnoreCase) ? "H.264" : "JPEG";
+        _desktopStatus.Text = $"Streaming {info.Width}×{info.Height} @ {_desktopFps.Value} fps - {codecLabel} - view only";
         _watermark.Text =
             $"Operator: {Environment.UserName} on {Environment.MachineName} · {DateTime.Now:yyyy-MM-dd HH:mm} · {_connection.Hello?.Name}";
         _desktop.Focus();
@@ -867,6 +898,7 @@ public sealed partial class ClientTab
         _paused = false;
         _controlActive = false;
         _lastScreenOptions = null;
+        ResetH264Stream();
         _desktopStart.Enabled = true;
         _desktopStop.Enabled = false;
         _desktopPause.Enabled = false;
@@ -1427,6 +1459,12 @@ public sealed partial class ClientTab
             return;
         }
 
+        if (data[0] == 2)
+        {
+            HandleH264Frame(data);
+            return;
+        }
+
         var delta = (data[0] & 1) == 1;
         var header = delta ? 17 : 1;
         if (data.Length <= header)
@@ -1499,6 +1537,145 @@ public sealed partial class ClientTab
                 _desktop.Size = displayed.Size;
             }
         });
+    }
+
+    // ---------------------------------------------------------------- H.264
+
+    /// <summary>Decodes an H.264 frame on the receive thread and hands the pixels to the UI.</summary>
+    private void HandleH264Frame(byte[] data)
+    {
+        var result = DecodeResult.Failed;
+        lock (_h264Lock)
+        {
+            try
+            {
+                _h264Decoder ??= new H264Decoder();
+                result = _h264Decoder.Decode(data, 1, out var width, out var height, out var pixels);
+                if (result == DecodeResult.Frame)
+                {
+                    var size = width * height * 4;
+                    if (_h264Pending is null || _h264Pending.Length != size)
+                    {
+                        _h264Pending = new byte[size];
+                    }
+
+                    pixels.CopyTo(_h264Pending);
+                    _h264PendingWidth = width;
+                    _h264PendingHeight = height;
+                    if (!_h264RenderQueued)
+                    {
+                        _h264RenderQueued = true;
+                        BeginInvoke(RenderH264Frame);
+                    }
+                }
+            }
+            catch
+            {
+                ResetH264DecoderLocked();
+                result = DecodeResult.Failed;
+            }
+        }
+
+        if (result == DecodeResult.Failed)
+        {
+            _ = RequestKeyframeAsync();
+        }
+    }
+
+    /// <summary>Copies the newest decoded frame into the canvas (UI thread).</summary>
+    private void RenderH264Frame()
+    {
+        lock (_h264Lock)
+        {
+            _h264RenderQueued = false;
+            if (_h264Pending is null || IsDisposed)
+            {
+                return;
+            }
+
+            var width = _h264PendingWidth;
+            var height = _h264PendingHeight;
+            if (_canvas is null || _canvas.Width != width || _canvas.Height != height)
+            {
+                if (_frozenImage is null)
+                {
+                    _desktop.Image = null;
+                }
+
+                _canvas?.Dispose();
+                _canvas = new Bitmap(width, height, PixelFormat.Format32bppRgb);
+                if (_frozenImage is null)
+                {
+                    _desktop.Image = _canvas;
+                }
+            }
+
+            var bits = _canvas.LockBits(
+                new Rectangle(0, 0, width, height),
+                ImageLockMode.WriteOnly,
+                PixelFormat.Format32bppRgb);
+            try
+            {
+                Marshal.Copy(_h264Pending, 0, bits.Scan0, _h264Pending.Length);
+            }
+            finally
+            {
+                _canvas.UnlockBits(bits);
+            }
+
+            Interlocked.Increment(ref _framesThisSecond);
+        }
+
+        if (_frozenImage is null)
+        {
+            _desktop.Invalidate();
+            if (_desktopMode.SelectedIndex == 1 && _desktop.Image is { } displayed && _desktop.Size != displayed.Size)
+            {
+                _desktop.Size = displayed.Size;
+            }
+        }
+    }
+
+    /// <summary>Asks the agent for an I-frame after a decode error (throttled).</summary>
+    private async Task RequestKeyframeAsync()
+    {
+        if (!_streaming || _paused || _connection.IsClosed)
+        {
+            return;
+        }
+
+        var now = Environment.TickCount64;
+        if (now - Interlocked.Read(ref _lastKeyframeRequest) < 1000)
+        {
+            return;
+        }
+
+        Interlocked.Exchange(ref _lastKeyframeRequest, now);
+        try
+        {
+            await _connection.RequestAsync(Commands.ScreenKeyframe, null, TimeSpan.FromSeconds(5));
+        }
+        catch
+        {
+            // Best effort: the encoder sends a keyframe every GOP anyway.
+        }
+    }
+
+    private void ResetH264Stream()
+    {
+        lock (_h264Lock)
+        {
+            ResetH264DecoderLocked();
+            _h264Pending = null;
+            _h264PendingWidth = 0;
+            _h264PendingHeight = 0;
+        }
+    }
+
+    private void ResetH264DecoderLocked()
+    {
+        _h264Decoder?.Dispose();
+        _h264Decoder = null;
     }
 
     private (double X, double Y)? MapPoint(Point location)
@@ -2183,6 +2360,7 @@ public sealed partial class ClientTab
     private void CleanupDesktop()
     {
         _streaming = false;
+        ResetH264Stream();
         StopRecording();
         _recordTimer.Stop();
         _audioRecorder?.Dispose();

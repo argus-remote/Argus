@@ -30,6 +30,12 @@ internal static class Program
     private static async Task<int> Main(string[] args)
     {
         ApplyProcessMitigations();
+        if (args.Any(argument => string.Equals(argument, "--version", StringComparison.OrdinalIgnoreCase)))
+        {
+            Console.WriteLine("Argus agent " + RemoteAdmin.Shared.Versions.Agent);
+            return 0;
+        }
+
         if (args.Any(argument => string.Equals(argument, "--detach", StringComparison.OrdinalIgnoreCase)))
         {
             return Detach(args);
@@ -49,6 +55,73 @@ internal static class Program
         var config = AgentConfig.Load(args);
         config.ProtectSecrets();
         AdminTools.LimitSelf(config.MaxMemoryMb);
+        if (config.LogToFile)
+        {
+            try
+            {
+                var logPath = Path.Combine(AppContext.BaseDirectory, "agent.log");
+                if (File.Exists(logPath) && new FileInfo(logPath).Length > 5 * 1024 * 1024)
+                {
+                    File.Move(logPath, logPath + ".1", true);
+                }
+
+                var writer = new StreamWriter(logPath, true) { AutoFlush = true };
+                Console.SetOut(writer);
+                Console.SetError(writer);
+            }
+            catch
+            {
+                // Keep the console output on error.
+            }
+        }
+        if (config.ExpiresAfterDays > 0)
+        {
+            var marker = Path.Combine(AppContext.BaseDirectory, "installed.date");
+            DateTimeOffset installed;
+            if (!File.Exists(marker))
+            {
+                installed = DateTimeOffset.Now;
+                try
+                {
+                    File.WriteAllText(marker, installed.ToString("O"));
+                }
+                catch
+                {
+                    // Marker is best effort.
+                }
+            }
+            else if (!DateTimeOffset.TryParse(File.ReadAllText(marker), out installed))
+            {
+                installed = DateTimeOffset.Now;
+            }
+
+            if (DateTimeOffset.Now - installed > TimeSpan.FromDays(config.ExpiresAfterDays))
+            {
+                Console.WriteLine("[!] This deployment expired - uninstalling.");
+                var uninstall = Path.Combine(AppContext.BaseDirectory, "uninstall-client.vbs");
+                if (File.Exists(uninstall))
+                {
+                    Process.Start(new ProcessStartInfo("cmd.exe", $"/c ping -n 3 127.0.0.1 >nul & cscript //nologo \"{uninstall}\"")
+                    {
+                        CreateNoWindow = true,
+                        UseShellExecute = false
+                    });
+                }
+                else
+                {
+                    try
+                    {
+                        File.Delete(Path.Combine(AppContext.BaseDirectory, "client.json"));
+                    }
+                    catch
+                    {
+                        // Nothing else to clean up.
+                    }
+                }
+
+                return 3;
+            }
+        }
         if (!string.IsNullOrWhiteSpace(config.Priority))
         {
             try

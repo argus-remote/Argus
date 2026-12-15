@@ -10,6 +10,7 @@ using NAudio.Wave;
 using NAudio.Wave.SampleProviders;
 using RemoteAdmin.Server;
 using RemoteAdmin.Shared;
+using RemoteAdmin.Shared.MediaFoundation;
 
 namespace RemoteAdmin.IntegrationTest;
 
@@ -543,44 +544,104 @@ internal static class Program
             Assert((await File.ReadAllBytesAsync(target)).SequenceEqual(content), "uploaded content differs");
         });
 
-        await CheckAsync("screen frames", async () =>
+        await CheckAsync("screen frames (auto codec)", async () =>
         {
-            var frame = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
-            void OnBinary(int channel, byte[] data)
-            {
-                if (channel == Commands.ScreenChannel) frame.TrySetResult(data);
-            }
-
-            connection.BinaryReceived += OnBinary;
             try
             {
-                var response = await connection.RequestAsync(
-                    Commands.ScreenStart,
-                    new { monitor = 0, maxWidth = 800, quality = 40, fps = 5 });
-                var info = response.As<ScreenInfoDto>() ?? throw new InvalidOperationException("no payload");
-                var jpeg = await frame.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                var (info, frames) = await CaptureScreenAsync(
+                    connection,
+                    new { monitor = 0, maxWidth = 800, quality = 40, fps = 10 },
+                    5);
                 Assert(info.Width > 0 && info.Height > 0, "screen size invalid");
-                var offset = (jpeg[0] & 1) == 1 ? 17 : 1;
-                Assert(jpeg.Length > offset + 2 && jpeg[offset] == 0xFF && jpeg[offset + 1] == 0xD8, "frame is not a JPEG");
+                Assert(info.Codec is "h264" or "jpeg", $"unexpected codec '{info.Codec}'");
+                if (info.Codec == "h264")
+                {
+                    Assert(info.KeyframeIntervalMs > 0, "H.264 stream without a keyframe interval");
+                    using var decoder = new H264Decoder();
+                    var decoded = 0;
+                    foreach (var frame in frames)
+                    {
+                        Assert(frame.Length > 1 && frame[0] == 2, "H.264 frame without the H.264 header byte");
+                        if (decoder.Decode(frame, 1, out _, out _, out _) == DecodeResult.Frame)
+                        {
+                            decoded++;
+                        }
+                    }
 
-                var allResponse = await connection.RequestAsync(
-                    Commands.ScreenStart,
-                    new { monitor = -1, maxWidth = 640, quality = 30, fps = 3 });
-                var allInfo = allResponse.As<ScreenInfoDto>() ?? throw new InvalidOperationException("no all-monitor payload");
+                    Assert(decoded > 0, "no H.264 frame could be decoded");
+                    await connection.RequestAsync(Commands.ScreenKeyframe);
+                }
+                else
+                {
+                    foreach (var frame in frames)
+                    {
+                        AssertJpegFrame(frame);
+                    }
+                }
+            }
+            finally
+            {
+                await StopScreenQuietlyAsync(connection);
+            }
+        });
+
+        await CheckAsync("screen fallback (jpeg)", async () =>
+        {
+            try
+            {
+                var (info, frames) = await CaptureScreenAsync(
+                    connection,
+                    new { monitor = 0, maxWidth = 640, quality = 30, fps = 5, codec = "jpeg" },
+                    3);
+                Assert(info.Codec == "jpeg", $"forced JPEG negotiated '{info.Codec}'");
+                foreach (var frame in frames)
+                {
+                    AssertJpegFrame(frame);
+                }
+
+                var (allInfo, _) = await CaptureScreenAsync(
+                    connection,
+                    new { monitor = -1, maxWidth = 640, quality = 30, fps = 3, codec = "jpeg" },
+                    1);
                 Assert(allInfo.MonitorIndex == -1, "all-monitors mode not applied");
             }
             finally
             {
-                connection.BinaryReceived -= OnBinary;
-                try
-                {
-                    await connection.RequestAsync(Commands.ScreenStop);
-                }
-                catch
-                {
-                    // Connection may be gone.
-                }
+                await StopScreenQuietlyAsync(connection);
             }
+        });
+
+        await CheckAsync("screen bandwidth benchmark", async () =>
+        {
+            try
+            {
+                var window = TimeSpan.FromSeconds(3);
+                var (h264Info, h264Frames) = await CaptureScreenForAsync(
+                    connection,
+                    new { monitor = 0, maxWidth = 1280, quality = 55, fps = 10 },
+                    window);
+                var (jpegInfo, jpegFrames) = await CaptureScreenForAsync(
+                    connection,
+                    new { monitor = 0, maxWidth = 1280, quality = 55, fps = 10, codec = "jpeg" },
+                    window);
+                var h264Bytes = h264Frames.Sum(frame => (long)frame.Length);
+                var jpegBytes = jpegFrames.Sum(frame => (long)frame.Length);
+                Console.WriteLine(
+                    $"      {h264Info.Codec}: {h264Frames.Count} frames / {h264Bytes / 1024} KB"
+                    + $" - {jpegInfo.Codec}: {jpegFrames.Count} frames / {jpegBytes / 1024} KB"
+                    + $" over {window.TotalSeconds:0}s");
+                Assert(h264Frames.Count > 0 && jpegFrames.Count > 0, "a codec sent no frame at all");
+            }
+            finally
+            {
+                await StopScreenQuietlyAsync(connection);
+            }
+        });
+
+        await CheckAsync("h264 round trip (PSNR)", async () =>
+        {
+            await Task.Yield();
+            RoundTripPsnr();
         });
 
         await CheckAsync("audio (system loopback)", async () =>
@@ -1230,6 +1291,199 @@ internal static class Program
         {
             Assert(output.ToString().Contains(expected, StringComparison.Ordinal), $"'{expected}' not received; got: {output}");
         }
+    }
+
+    /// <summary>Starts a screen stream and collects <paramref name="count"/> frames from the screen channel.</summary>
+    private static async Task<(ScreenInfoDto Info, List<byte[]> Frames)> CaptureScreenAsync(
+        AgentConnection connection,
+        object payload,
+        int count,
+        TimeSpan? timeout = null)
+    {
+        var frames = new List<byte[]>();
+        var gate = new object();
+        var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        void OnBinary(int channel, byte[] data)
+        {
+            if (channel != Commands.ScreenChannel)
+            {
+                return;
+            }
+
+            lock (gate)
+            {
+                frames.Add(data);
+                if (frames.Count >= count)
+                {
+                    done.TrySetResult(true);
+                }
+            }
+        }
+
+        connection.BinaryReceived += OnBinary;
+        try
+        {
+            var response = await connection.RequestAsync(Commands.ScreenStart, payload);
+            var info = response.As<ScreenInfoDto>() ?? throw new InvalidOperationException("no screen info payload");
+            await done.Task.WaitAsync(timeout ?? TimeSpan.FromSeconds(15));
+            lock (gate)
+            {
+                return (info, frames.Take(count).ToList());
+            }
+        }
+        finally
+        {
+            connection.BinaryReceived -= OnBinary;
+        }
+    }
+
+    /// <summary>Starts a screen stream and collects frames for a fixed duration.</summary>
+    private static async Task<(ScreenInfoDto Info, List<byte[]> Frames)> CaptureScreenForAsync(
+        AgentConnection connection,
+        object payload,
+        TimeSpan duration)
+    {
+        var frames = new List<byte[]>();
+        var gate = new object();
+        void OnBinary(int channel, byte[] data)
+        {
+            if (channel != Commands.ScreenChannel)
+            {
+                return;
+            }
+
+            lock (gate)
+            {
+                frames.Add(data);
+            }
+        }
+
+        connection.BinaryReceived += OnBinary;
+        try
+        {
+            var response = await connection.RequestAsync(Commands.ScreenStart, payload);
+            var info = response.As<ScreenInfoDto>() ?? throw new InvalidOperationException("no screen info payload");
+            await Task.Delay(duration);
+            lock (gate)
+            {
+                return (info, frames.ToList());
+            }
+        }
+        finally
+        {
+            connection.BinaryReceived -= OnBinary;
+        }
+    }
+
+    private static async Task StopScreenQuietlyAsync(AgentConnection connection)
+    {
+        try
+        {
+            await connection.RequestAsync(Commands.ScreenStop);
+        }
+        catch
+        {
+            // The connection may be gone.
+        }
+    }
+
+    private static void AssertJpegFrame(byte[] frame)
+    {
+        Assert(frame.Length > 3, "empty screen frame");
+        Assert(frame[0] is 0 or 1, $"unexpected JPEG header byte {frame[0]}");
+        var offset = frame[0] == 1 ? 17 : 1;
+        Assert(frame.Length > offset + 2 && frame[offset] == 0xFF && frame[offset + 1] == 0xD8, "frame is not a JPEG");
+    }
+
+    /// <summary>Encodes and decodes a few known frames and checks the reconstruction quality.</summary>
+    private static void RoundTripPsnr()
+    {
+        const int width = 640;
+        const int height = 480;
+        H264Encoder encoder;
+        try
+        {
+            encoder = new H264Encoder(width, height, 10, 1_200_000);
+        }
+        catch (NotSupportedException)
+        {
+            Console.WriteLine("      skipped: no H.264 encoder MFT on this machine");
+            return;
+        }
+
+        using (encoder)
+        using (var decoder = new H264Decoder())
+        {
+            var source = BuildTestFrame(width, height, 0);
+            var result = DecodeResult.NeedMoreInput;
+            ReadOnlySpan<byte> bgra = default;
+            for (var index = 0; index < 5; index++)
+            {
+                source = BuildTestFrame(width, height, index);
+                var encoded = encoder.Encode(source, width * 3);
+                if (encoded is null)
+                {
+                    continue;
+                }
+
+                result = decoder.Decode(encoded, 0, out _, out _, out bgra);
+            }
+
+            Assert(result == DecodeResult.Frame, $"decoder returned {result}");
+            double mse = 0;
+            var count = 0;
+            for (var i = 0; i < width * height; i++)
+            {
+                for (var component = 0; component < 3; component++)
+                {
+                    var difference = bgra[i * 4 + component] - source[i * 3 + component];
+                    mse += difference * difference;
+                    count++;
+                }
+            }
+
+            mse /= count;
+            var psnr = mse <= 0 ? double.PositiveInfinity : 10 * Math.Log10(255.0 * 255.0 / mse);
+            Console.WriteLine($"      PSNR {psnr:0.0} dB");
+            Assert(psnr > 30, $"PSNR {psnr:0.0} dB is below 30 dB");
+        }
+    }
+
+    /// <summary>A screen-like BGR24 test frame that changes slightly from one index to the next.</summary>
+    private static byte[] BuildTestFrame(int width, int height, int frame)
+    {
+        var pixels = new byte[width * height * 3];
+        for (var y = 0; y < height; y++)
+        {
+            for (var x = 0; x < width; x++)
+            {
+                var offset = (y * width + x) * 3;
+                var shade = 235 - x * 20 / width - y * 15 / height;
+                int r = shade, g = shade, b = shade;
+                if (y > 20 && y < 60 && x > 40 && x < width - 40)
+                {
+                    r = 40; g = 90; b = 160; // title bar
+                }
+
+                if (y > 80 && y < height - 80 && x > 60 && x < width - 60 && y / 12 % 3 == 0 && x / 6 % 5 == 0)
+                {
+                    r = 30; g = 30; b = 30; // text-like strokes
+                }
+
+                if (y > height - 100 && y < height - 40)
+                {
+                    if (x > 60 && x < 220) { r = 200; g = 60; b = 60; }
+                    else if (x > 260 && x < 420) { r = 60; g = 160; b = 70; }
+                    else if (x > 460 && x < width - 40) { r = 70; g = 80; b = 190; }
+                }
+
+                pixels[offset] = (byte)Math.Clamp(b + frame * 3, 0, 255);
+                pixels[offset + 1] = (byte)g;
+                pixels[offset + 2] = (byte)r;
+            }
+        }
+
+        return pixels;
     }
 
     private static async Task CheckAsync(string name, Func<Task> action)

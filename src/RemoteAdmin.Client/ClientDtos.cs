@@ -31,7 +31,7 @@ internal sealed record ShellWriteRequest(int ShellId, string Line);
 
 internal sealed record ShellStopRequest(int ShellId);
 
-internal sealed record ScreenStartRequest(int Monitor, int MaxWidth, int Quality, int Fps, int MaxKbps = 0, int X = 0, int Y = 0, int Width = 0, int Height = 0);
+internal sealed record ScreenStartRequest(int Monitor, int MaxWidth, int Quality, int Fps, int MaxKbps = 0, int X = 0, int Y = 0, int Width = 0, int Height = 0, string Codec = "auto");
 
 internal sealed record RegistryRequest(string Hive, string Path);
 

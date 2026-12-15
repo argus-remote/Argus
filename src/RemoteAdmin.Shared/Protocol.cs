@@ -42,6 +42,9 @@ public static class Commands
 
     public const string ScreenStart = "screen.start";
     public const string ScreenStop = "screen.stop";
+
+    /// <summary>Asks the agent for an I-frame on the running screen stream (JPEG fallback ignores it).</summary>
+    public const string ScreenKeyframe = "screen.keyframe";
     public const string InputMouse = "input.mouse";
     public const string InputKey = "input.key";
     public const string InputText = "input.text";

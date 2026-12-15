@@ -184,7 +184,12 @@ public sealed record ShellOutputDto(int ShellId, string Text, bool IsError);
 
 public sealed record ShellExitDto(int ShellId, int ExitCode = 0);
 
-public sealed record ScreenInfoDto(int Width, int Height, int MonitorIndex);
+/// <summary>
+/// Answer to screen.start: <paramref name="Width"/>/<paramref name="Height"/> are the monitor's
+/// native size, <paramref name="Codec"/> is what is actually streamed ("h264" or "jpeg") and
+/// <paramref name="KeyframeIntervalMs"/> is the GOP length in milliseconds (0 for JPEG).
+/// </summary>
+public sealed record ScreenInfoDto(int Width, int Height, int MonitorIndex, string Codec = "jpeg", int KeyframeIntervalMs = 0);
 
 /// <summary>Which audio sources the agent should capture.</summary>
 public sealed record AudioStartRequest(bool System, bool Microphone, string Codec = "opus", int SystemDevice = -1, int MicrophoneDevice = -1, int GateThreshold = 300);

@@ -3,10 +3,15 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 using RemoteAdmin.Shared;
+using RemoteAdmin.Shared.MediaFoundation;
 
 namespace RemoteAdmin.Client;
 
-/// <summary>Captures one monitor and streams compressed frames to the server.</summary>
+/// <summary>
+/// Captures one monitor and streams compressed frames to the server. H.264 (Media
+/// Foundation) is used when available; JPEG with manual deltas stays as the fallback.
+/// Frame header byte: 0 = JPEG full, 1 = JPEG delta, 2 = H.264.
+/// </summary>
 internal sealed class ScreenStreamer : IDisposable
 {
     private static readonly ImageCodecInfo JpegEncoder =
@@ -21,8 +26,10 @@ internal sealed class ScreenStreamer : IDisposable
     private readonly TimeSpan _interval;
     private readonly long _maxBytesPerSecond;
     private Bitmap? _previous;
+    private H264Encoder? _encoder;
+    private byte[]? _bgrBuffer;
 
-    public ScreenStreamer(ClientConnection connection, MonitorDto monitor, int maxWidth, int quality, int fps, int maxKbps = 0)
+    public ScreenStreamer(ClientConnection connection, MonitorDto monitor, int maxWidth, int quality, int fps, int maxKbps = 0, string codec = "auto")
     {
         _connection = connection;
         _monitor = monitor;
@@ -30,10 +37,52 @@ internal sealed class ScreenStreamer : IDisposable
         _quality = Math.Clamp(quality <= 0 ? 55 : quality, 20, 90);
         _interval = TimeSpan.FromMilliseconds(1000.0 / Math.Clamp(fps <= 0 ? 10 : fps, 1, 30));
         _maxBytesPerSecond = maxKbps <= 0 ? 0 : maxKbps * 1024L;
+
+        if (!string.Equals(codec, "jpeg", StringComparison.OrdinalIgnoreCase))
+        {
+            TryStartH264(Math.Clamp(fps <= 0 ? 10 : fps, 1, 30), maxKbps);
+        }
+
+        Codec = _encoder is null ? "jpeg" : "h264";
+        KeyframeIntervalMs = _encoder is null ? 0 : 2000; // GOP is 2 seconds (see H264Encoder)
         _loop = Task.Run(CaptureLoopAsync);
     }
 
-    public ScreenInfoDto Info => new(_monitor.Width, _monitor.Height, _monitor.Index);
+    public ScreenInfoDto Info => new(_monitor.Width, _monitor.Height, _monitor.Index, Codec, KeyframeIntervalMs);
+
+    public string Codec { get; }
+
+    public int KeyframeIntervalMs { get; }
+
+    private void TryStartH264(int fps, int maxKbps)
+    {
+        try
+        {
+            // H.264 codes whole 16x16 macroblocks: ask for dimensions the MFT will not pad.
+            var width = Math.Max(16, Math.Min(_monitor.Width, _maxWidth) / 16 * 16);
+            var height = Math.Max(16, (int)Math.Round(width * (double)_monitor.Height / Math.Max(1, _monitor.Width)) / 16 * 16);
+            _encoder = new H264Encoder(width, height, fps, ComputeH264Bitrate(width, height, fps, _quality, maxKbps));
+        }
+        catch
+        {
+            _encoder = null;
+        }
+    }
+
+    /// <summary>Bitrate for the encoder: the bandwidth limit when set, otherwise derived from quality.</summary>
+    private static int ComputeH264Bitrate(int width, int height, int fps, int quality, int maxKbps)
+    {
+        if (maxKbps > 0)
+        {
+            return maxKbps * 1024 * 8;
+        }
+
+        var bitsPerPixel = 0.005 + quality / 100.0 * 0.03;
+        return Math.Clamp((int)(width * height * fps * bitsPerPixel), 150_000, 30_000_000);
+    }
+
+    /// <summary>Asks the encoder for an I-frame (screen.keyframe from the server).</summary>
+    public void RequestKeyframe() => _encoder?.ForceKeyframe();
 
     private async Task CaptureLoopAsync()
     {
@@ -62,6 +111,14 @@ internal sealed class ScreenStreamer : IDisposable
                 {
                     graphics.CopyFromScreen(bounds.X, bounds.Y, 0, 0, bounds.Size, CopyPixelOperation.SourceCopy);
                     DrawCursor(graphics, bounds);
+                }
+
+                if (_encoder is not null)
+                {
+                    // The codec does the delta encoding (P-frames): every frame is sent,
+                    // and the encoder's own rate control keeps the bandwidth in check.
+                    await SendH264Async(bitmap);
+                    continue;
                 }
 
                 using var frame = bounds.Width > _maxWidth
@@ -139,6 +196,58 @@ internal sealed class ScreenStreamer : IDisposable
                 // Skip a frame that could not be captured or sent.
             }
         }
+    }
+
+    private async Task SendH264Async(Bitmap bitmap)
+    {
+        var encoder = _encoder;
+        if (encoder is null)
+        {
+            return;
+        }
+
+        byte[]? h264;
+        try
+        {
+            using var frame = new Bitmap(bitmap, encoder.Width, encoder.Height);
+            var data = frame.LockBits(
+                new Rectangle(0, 0, frame.Width, frame.Height),
+                ImageLockMode.ReadOnly,
+                PixelFormat.Format24bppRgb);
+            try
+            {
+                var needed = data.Stride * frame.Height;
+                if (_bgrBuffer is null || _bgrBuffer.Length < needed)
+                {
+                    _bgrBuffer = new byte[needed];
+                }
+
+                Marshal.Copy(data.Scan0, _bgrBuffer, 0, needed);
+                h264 = encoder.Encode(_bgrBuffer.AsSpan(0, needed), data.Stride);
+            }
+            finally
+            {
+                frame.UnlockBits(data);
+            }
+        }
+        catch
+        {
+            // A broken encoder falls back to JPEG for the rest of the session; the frame
+            // header tells the server per frame which codec was used.
+            _encoder = null;
+            encoder.Dispose();
+            return;
+        }
+
+        if (h264 is null || h264.Length == 0)
+        {
+            return;
+        }
+
+        var payload = new byte[1 + h264.Length];
+        payload[0] = 2;
+        h264.CopyTo(payload, 1);
+        await _connection.SendScreenFrameAsync(payload, _cts.Token);
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -332,7 +441,8 @@ internal sealed class ScreenStreamer : IDisposable
         }
     }
 
-    private byte[] EncodeJpeg(Bitmap bitmap)    {
+    private byte[] EncodeJpeg(Bitmap bitmap)
+    {
         using var stream = new MemoryStream();
         using var parameters = new EncoderParameters(1);
         parameters.Param[0] = new EncoderParameter(Encoder.Quality, _quality);
@@ -355,5 +465,7 @@ internal sealed class ScreenStreamer : IDisposable
         _cts.Dispose();
         _previous?.Dispose();
         _previous = null;
+        _encoder?.Dispose();
+        _encoder = null;
     }
 }

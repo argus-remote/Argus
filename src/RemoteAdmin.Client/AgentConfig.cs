@@ -42,6 +42,12 @@ internal sealed class AgentConfig
     /// <summary>Optional memory limit of the agent process in MB (job object, 0 = none).</summary>
     public int MaxMemoryMb { get; set; }
 
+    /// <summary>Write the agent console output to agent.log (rotated at 5 MB).</summary>
+    public bool LogToFile { get; set; }
+
+    /// <summary>Uninstall after this many days (temporary deployment, 0 = never).</summary>
+    public int ExpiresAfterDays { get; set; }
+
     /// <summary>Optional outbound HTTP proxy (http://host:port, optional user:password).</summary>
     public string? Proxy { get; set; }
 

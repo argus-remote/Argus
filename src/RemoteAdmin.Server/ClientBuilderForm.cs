@@ -31,6 +31,15 @@ public sealed class ClientBuilderForm : Form
     private readonly TextBox _archiveName = new();
     private readonly CheckBox _versionInName = new();
     private readonly CheckBox _dryRun = new();
+    private readonly CheckBox _compressSingleFile = new();
+    private readonly CheckBox _readyToRun = new();
+    private readonly CheckBox _incrementVersion = new();
+    private readonly CheckBox _buildDate = new();
+    private readonly CheckBox _expandVariables = new();
+    private readonly CheckBox _randomDelay = new();
+    private readonly ComboBox _certValidity = new();
+    private readonly CheckBox _logToFile = new();
+    private readonly NumericUpDown _expiresAfter = new();
     private readonly CheckBox _verboseLog = new();
     private readonly CheckBox _waitForNetwork = new();
     private readonly ComboBox _agentPriority = new();
@@ -159,8 +168,27 @@ public sealed class ClientBuilderForm : Form
         LoadState();
         RefreshProfileList();
         LogBuildHistory();
+        ApplyLiveValidation();
         FormClosing += (_, _) => SaveState();
         ShowSection(0);
+    }
+
+    /// <summary>Colors invalid fields (output, icon, signing certificate, mutex) as they are typed.</summary>
+    private void ApplyLiveValidation()
+    {
+        (Control Control, Func<bool> IsValid)[] checks =
+        {
+            (_output, () => _output.Text.Trim().Length == 0 || _output.Text.IndexOfAny(Path.GetInvalidPathChars()) < 0),
+            (_iconPath, () => _iconPath.Text.Trim().Length == 0 || File.Exists(_iconPath.Text.Trim())),
+            (_signingCertificate, () => _signingCertificate.Text.Trim().Length == 0 || File.Exists(_signingCertificate.Text.Trim())),
+            (_mutex, () => !_mutexEnabled.Checked || _mutex.Text.Trim().Length > 0)
+        };
+        foreach (var (control, isValid) in checks)
+        {
+            void Update() => control.BackColor = isValid() ? Theme.InputBack : Color.FromArgb(80, 32, 32);
+            control.TextChanged += (_, _) => Update();
+            Update();
+        }
     }
 
     private void ShowSection(int index)
@@ -260,6 +288,14 @@ public sealed class ClientBuilderForm : Form
         };
         page.Controls.Add(_randomMutex);
         page.Controls.Add(Hint("A named mutex makes sure only one agent instance runs on the machine.", 14, 238));
+
+        page.Controls.Add(Caption("Expires after (days, 0 = never)", 14, 280));
+        _expiresAfter.Location = new Point(14, 300);
+        _expiresAfter.Width = 80;
+        _expiresAfter.Minimum = 0;
+        _expiresAfter.Maximum = 3650;
+        _expiresAfter.Value = 0;
+        page.Controls.Add(_expiresAfter);
 
         return page;
     }
@@ -470,6 +506,21 @@ public sealed class ClientBuilderForm : Form
         _waitForNetwork.AutoSize = true;
         page.Controls.Add(_waitForNetwork);
 
+        foreach (var (checkBox, text, x) in new[]
+                 {
+                     (_compressSingleFile, "Compress exe", 14),
+                     (_readyToRun, "ReadyToRun", 120),
+                     (_incrementVersion, "Inc. version", 215),
+                     (_buildDate, "Build date", 315),
+                     (_expandVariables, "Expand %DATE%", 410)
+                 })
+        {
+            checkBox.Text = text;
+            checkBox.Location = new Point(x, 440);
+            checkBox.AutoSize = true;
+            page.Controls.Add(checkBox);
+        }
+
         page.Controls.Add(Caption("Agent priority", 300, 396));
         _agentPriority.Location = new Point(300, 414);
         _agentPriority.Width = 100;
@@ -528,6 +579,14 @@ public sealed class ClientBuilderForm : Form
         _requireAdmin.Location = new Point(310, 146);
         _requireAdmin.AutoSize = true;
         page.Controls.Add(_requireAdmin);
+
+        var previewManifest = new Button { Text = "Manifest…", Location = new Point(430, 144), Size = new Size(80, 24) };
+        previewManifest.Click += (_, _) =>
+        {
+            using var dialog = new TextListForm("UAC manifest", new[] { "Content" }, new[] { new[] { BuildManifest("requireAdministrator") } });
+            dialog.ShowDialog(this);
+        };
+        page.Controls.Add(previewManifest);
         _installPreview.Location = new Point(14, 168);
         _installPreview.AutoSize = true;
         _installPreview.Tag = "muted";
@@ -572,6 +631,16 @@ public sealed class ClientBuilderForm : Form
         _startDelay.Maximum = 3600;
         _startDelay.Value = 0;
         page.Controls.Add(_startDelay);
+
+        _randomDelay.Text = "± random";
+        _randomDelay.Location = new Point(466, 238);
+        _randomDelay.AutoSize = true;
+        page.Controls.Add(_randomDelay);
+
+        _logToFile.Text = "Log file";
+        _logToFile.Location = new Point(340, 262);
+        _logToFile.AutoSize = true;
+        page.Controls.Add(_logToFile);
 
         _keepAlive.Text = "Keepalive (restarts the client if it stops, background)";
         _keepAlive.Location = new Point(14, 262);
@@ -643,6 +712,44 @@ public sealed class ClientBuilderForm : Form
         _signingPassword.Width = 120;
         _signingPassword.UseSystemPasswordChar = true;
         page.Controls.Add(_signingPassword);
+
+        var importPfx = new Button { Text = "Import pfx…", Location = new Point(270, 434), Size = new Size(85, 24) };
+        importPfx.Click += (_, _) =>
+        {
+            using var dialog = new OpenFileDialog { Filter = "Client certificate|*.pfx" };
+            if (dialog.ShowDialog(this) != DialogResult.OK)
+            {
+                return;
+            }
+
+            try
+            {
+                using var certificate = new X509Certificate2(dialog.FileName, (string?)null, X509KeyStorageFlags.Exportable);
+                var output = _output.Text.Trim();
+                if (output.Length == 0)
+                {
+                    Log("Choisis d'abord un dossier de sortie.");
+                    return;
+                }
+
+                Directory.CreateDirectory(output);
+                File.Copy(dialog.FileName, Path.Combine(output, "client.pfx"), true);
+                _registerClientCertificate?.Invoke(Certificates.Fingerprint(certificate));
+                Log($"client.pfx importé : {Certificates.Fingerprint(certificate)}");
+            }
+            catch (Exception exception)
+            {
+                Log("Import impossible : " + exception.Message);
+            }
+        };
+        page.Controls.Add(importPfx);
+
+        _certValidity.Location = new Point(360, 434);
+        _certValidity.Width = 80;
+        _certValidity.DropDownStyle = ComboBoxStyle.DropDownList;
+        _certValidity.Items.AddRange(new object[] { "1 year", "3 years", "5 years" });
+        _certValidity.SelectedIndex = 2;
+        page.Controls.Add(_certValidity);
 
         UpdateInstallPreview();
         return page;
@@ -722,8 +829,7 @@ public sealed class ClientBuilderForm : Form
         verifyOutput.Click += (_, _) => VerifyOutput();
         page.Controls.Add(verifyOutput);
 
-        var openOutput = new Button { Text = "Open folder", Location = new Point(439, 398), Size = new Size(80, 26) };
-        openOutput.Click += (_, _) =>
+        var openOutput = new Button { Text = "Open folder", Location = new Point(439, 398), Size = new Size(80, 26) };        openOutput.Click += (_, _) =>
         {
             var output = _output.Text.Trim();
             if (Directory.Exists(output))
@@ -733,7 +839,61 @@ public sealed class ClientBuilderForm : Form
         };
         page.Controls.Add(openOutput);
 
+        var testExe = new Button { Text = "Test exe…", Location = new Point(14, 430), Size = new Size(90, 26) };
+        testExe.Click += (_, _) => TestExecutable();
+        page.Controls.Add(testExe);
+
+        var compareProfiles = new Button { Text = "Compare", Location = new Point(110, 430), Size = new Size(80, 26) };
+        compareProfiles.Click += (_, _) =>
+        {
+            using var dialog = new ProfileCompareForm(ProfilesDirectory);
+            dialog.ShowDialog(this);
+        };
+        page.Controls.Add(compareProfiles);
+
+        var buildHistory = new Button { Text = "History", Location = new Point(196, 430), Size = new Size(70, 26) };
+        buildHistory.Click += (_, _) =>
+        {
+            var path = Path.Combine(AppContext.BaseDirectory, "builder-history.txt");
+            var lines = File.Exists(path)
+                ? File.ReadLines(path).Reverse().Take(200).Select(line => line.Split('\t')).ToArray()
+                : Array.Empty<string[]>();
+            using var dialog = new TextListForm("Build history", new[] { "Date", "Mode", "Output" }, lines);
+            dialog.ShowDialog(this);
+        };
+        page.Controls.Add(buildHistory);
+
         return page;
+    }
+
+    /// <summary>Runs the built agent with --version and shows the output.</summary>
+    private void TestExecutable()
+    {
+        var executable = Path.Combine(_output.Text.Trim(), "RemoteAdmin.Client.exe");
+        if (!File.Exists(executable))
+        {
+            Log("RemoteAdmin.Client.exe introuvable dans le dossier de sortie.");
+            return;
+        }
+
+        try
+        {
+            var startInfo = new ProcessStartInfo(executable, "--version")
+            {
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            };
+            using var process = Process.Start(startInfo)!;
+            var output = process.StandardOutput.ReadToEnd() + process.StandardError.ReadToEnd();
+            process.WaitForExit(15_000);
+            Log($"Test exe : {output.Trim()}");
+        }
+        catch (Exception exception)
+        {
+            Log("Test exe impossible : " + exception.Message);
+        }
     }
 
     /// <summary>Checks that every file expected in a deployable package exists in the output folder.</summary>
@@ -1058,6 +1218,11 @@ public sealed class ClientBuilderForm : Form
                 return;
             }
 
+            if (_incrementVersion.Checked)
+            {
+                IncrementVersion();
+            }
+
             Directory.CreateDirectory(output);
             Log($"Sortie : {output}");
 
@@ -1123,6 +1288,34 @@ public sealed class ClientBuilderForm : Form
         {
             _build.Enabled = true;
         }
+    }
+
+    /// <summary>Increments the last number of the version field (e.g. 2.0.0 -> 2.0.1).</summary>
+    private void IncrementVersion()
+    {
+        var parts = _fileVersion.Text.Trim().Split('.');
+        if (parts.Length == 0 || !int.TryParse(parts[^1], out var last))
+        {
+            return;
+        }
+
+        parts[^1] = (last + 1).ToString();
+        _fileVersion.Text = string.Join(".", parts);
+        Log($"Version incrémentée : {_fileVersion.Text}");
+    }
+
+    /// <summary>Replaces %DATE%, %TIME% and %MACHINE% in a field (when enabled).</summary>
+    private string ExpandVariables(string value)
+    {
+        if (!_expandVariables.Checked || string.IsNullOrEmpty(value))
+        {
+            return value;
+        }
+
+        return value
+            .Replace("%DATE%", DateTime.Now.ToString("yyyyMMdd"), StringComparison.OrdinalIgnoreCase)
+            .Replace("%TIME%", DateTime.Now.ToString("HHmm"), StringComparison.OrdinalIgnoreCase)
+            .Replace("%MACHINE%", Environment.MachineName, StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>Non-blocking warnings shown before a build.</summary>
@@ -1263,6 +1456,15 @@ public sealed class ClientBuilderForm : Form
         {
             startInfo.ArgumentList.Add("-p:PublishSingleFile=true");
             startInfo.ArgumentList.Add("-p:IncludeNativeLibrariesForSelfExtract=true");
+            if (_compressSingleFile.Checked)
+            {
+                startInfo.ArgumentList.Add("-p:EnableCompressionInSingleFile=true");
+            }
+        }
+
+        if (_readyToRun.Checked)
+        {
+            startInfo.ArgumentList.Add("-p:PublishReadyToRun=true");
         }
 
         if (_requireAdmin.Checked)
@@ -1273,6 +1475,7 @@ public sealed class ClientBuilderForm : Form
             Log("Manifeste d'exécution : requireAdministrator (UAC)");
         }
 
+        Log("dotnet " + string.Join(" ", startInfo.ArgumentList));
         using var process = new Process { StartInfo = startInfo };
         process.OutputDataReceived += (_, eventArgs) =>
         {
@@ -1303,7 +1506,10 @@ public sealed class ClientBuilderForm : Form
             ("Company", _company.Text.Trim()),
             ("Copyright", _copyright.Text.Trim()),
             ("Version", _fileVersion.Text.Trim()),
-            ("FileVersion", _fileVersion.Text.Trim())
+            ("FileVersion", _fileVersion.Text.Trim()),
+            ("InformationalVersion", _buildDate.Checked
+                ? $"{(_fileVersion.Text.Trim().Length > 0 ? _fileVersion.Text.Trim() : "2.0.0")}+{DateTime.Now:yyyyMMdd-HHmm}"
+                : "")
         };
 
         foreach (var (property, value) in candidates)
@@ -1447,9 +1653,19 @@ public sealed class ClientBuilderForm : Form
             config["priority"] = _agentPriority.SelectedItem?.ToString();
         }
 
+        if (_expiresAfter.Value > 0)
+        {
+            config["expiresAfterDays"] = (int)_expiresAfter.Value;
+        }
+
+        if (_logToFile.Checked)
+        {
+            config["logToFile"] = true;
+        }
+
         if (_name.Text.Trim().Length > 0)
         {
-            config["name"] = _name.Text.Trim();
+            config["name"] = ExpandVariables(_name.Text.Trim());
         }
 
         return JsonSerializer.Serialize(config, new JsonSerializerOptions(JsonSerializerDefaults.Web) { WriteIndented = true });
@@ -1552,9 +1768,10 @@ public sealed class ClientBuilderForm : Form
         }
         else
         {
+            var validityYears = _certValidity.SelectedIndex switch { 0 => 1, 1 => 3, _ => 5 };
             certificate = _clientAuthority is not null
-                ? Certificates.CreateClientCertificateSignedBy(_clientAuthority)
-                : Certificates.CreateClientCertificate();
+                ? Certificates.CreateClientCertificateSignedBy(_clientAuthority, "CN=Argus Client", validityYears)
+                : Certificates.CreateClientCertificate("CN=RemoteAdmin Client", validityYears);
             File.WriteAllBytes(path, certificate.Export(X509ContentType.Pfx));
             Log(_clientAuthority is not null
                 ? "client.pfx créé (signé par la CA interne)."
@@ -1710,7 +1927,11 @@ public sealed class ClientBuilderForm : Form
         .Replace("@@SUBDIR@@", InstallSubdirectoryValue)
         .Replace("@@EXE@@", InstallExeNameValue)
         .Replace("@@SHORTCUT@@", StartupShortcutNameValue)
-        .Replace("@@START_DELAY@@", _startDelay.Value > 0 ? $"WScript.Sleep {(_startDelay.Value * 1000):0}" : "")
+        .Replace("@@START_DELAY@@", _startDelay.Value > 0
+            ? (_randomDelay.Checked
+                ? $"Randomize\nWScript.Sleep Int({(_startDelay.Value * 1000):0} * Rnd())"
+                : $"WScript.Sleep {(_startDelay.Value * 1000):0}")
+            : "")
         .Replace("@@WAIT_NETWORK@@", _waitForNetwork.Checked
             ? "Dim netTries\nnetTries = 0\nDo While netTries < 30\n    If shell.Run(\"ping -n 1 -w 1000 8.8.8.8\", 0, True) = 0 Then Exit Do\n    WScript.Sleep 2000\n    netTries = netTries + 1\nLoop"
             : "")
@@ -1817,6 +2038,10 @@ public sealed class ClientBuilderForm : Form
 
         ZipFile.CreateFromDirectory(output, zipPath);
         Log($"Archive créée : {zipPath}");
+        using var stream = File.OpenRead(zipPath);
+        var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(stream));
+        File.WriteAllText(zipPath + ".sha256", hash);
+        Log($"SHA-256 : {hash}");
     }
 
     private void LaunchClient(string output)
@@ -1887,6 +2112,13 @@ public sealed class ClientBuilderForm : Form
         public bool VerboseLog { get; set; }
         public bool WaitForNetwork { get; set; }
         public int AgentPriority { get; set; }
+        public bool CompressSingleFile { get; set; }
+        public bool ReadyToRun { get; set; }
+        public bool IncrementVersion { get; set; }
+        public bool BuildDate { get; set; }
+        public bool ExpandVariables { get; set; }
+        public int ExpiresAfterDays { get; set; }
+        public bool LogToFile { get; set; }
         public string? ProductName { get; set; }
         public string? Description { get; set; }
         public string? Company { get; set; }
@@ -1974,6 +2206,13 @@ public sealed class ClientBuilderForm : Form
             _verboseLog.Checked = state.VerboseLog;
             _waitForNetwork.Checked = state.WaitForNetwork;
             _agentPriority.SelectedIndex = Math.Clamp(state.AgentPriority, 0, _agentPriority.Items.Count - 1);
+            _compressSingleFile.Checked = state.CompressSingleFile;
+            _readyToRun.Checked = state.ReadyToRun;
+            _incrementVersion.Checked = state.IncrementVersion;
+            _buildDate.Checked = state.BuildDate;
+            _expandVariables.Checked = state.ExpandVariables;
+            _expiresAfter.Value = Math.Clamp(state.ExpiresAfterDays, 0, 3650);
+            _logToFile.Checked = state.LogToFile;
             _productName.Text = state.ProductName ?? "";
             _description.Text = state.Description ?? "";
             _company.Text = state.Company ?? "";
@@ -2028,6 +2267,13 @@ public sealed class ClientBuilderForm : Form
                 VerboseLog = _verboseLog.Checked,
                 WaitForNetwork = _waitForNetwork.Checked,
                 AgentPriority = _agentPriority.SelectedIndex,
+                CompressSingleFile = _compressSingleFile.Checked,
+                ReadyToRun = _readyToRun.Checked,
+                IncrementVersion = _incrementVersion.Checked,
+                BuildDate = _buildDate.Checked,
+                ExpandVariables = _expandVariables.Checked,
+                ExpiresAfterDays = (int)_expiresAfter.Value,
+                LogToFile = _logToFile.Checked,
                 ProductName = _productName.Text,
                 Description = _description.Text,
                 Company = _company.Text,

@@ -502,6 +502,7 @@ internal sealed class ClientConnection : IAsyncDisposable
             ActiveMonitorIndex(HardwareInfo.GetMonitors())),
         Commands.ScreenStart => StartScreen(request),
         Commands.ScreenStop => StopScreen(),
+        Commands.ScreenKeyframe => RequestScreenKeyframe(),
         Commands.AudioStart => StartAudio(request),
         Commands.AudioStop => StopAudio(),
         Commands.AudioDevices => AudioStreamer.ListDevices(),
@@ -733,7 +734,7 @@ internal sealed class ClientConnection : IAsyncDisposable
             : HardwareInfo.GetMonitor(options.Monitor);
         _screen?.Dispose();
         _activeMonitor = monitor;
-        _screen = new ScreenStreamer(this, monitor, options.MaxWidth, options.Quality, options.Fps, options.MaxKbps);
+        _screen = new ScreenStreamer(this, monitor, options.MaxWidth, options.Quality, options.Fps, options.MaxKbps, options.Codec);
         _consent?.Dispose();
         _consent = new ConsentBanner("Remote administration session in progress");
         return _screen.Info;
@@ -746,6 +747,12 @@ internal sealed class ClientConnection : IAsyncDisposable
         _activeMonitor = null;
         _consent?.Dispose();
         _consent = null;
+        return new { };
+    }
+
+    private object RequestScreenKeyframe()
+    {
+        _screen?.RequestKeyframe();
         return new { };
     }
 

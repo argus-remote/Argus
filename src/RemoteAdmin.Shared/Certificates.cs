@@ -27,7 +27,7 @@ public static class Certificates
     }
 
     /// <summary>Creates a self-signed RSA certificate usable for TLS client authentication.</summary>
-    public static X509Certificate2 CreateClientCertificate(string subject = "CN=RemoteAdmin Client")
+    public static X509Certificate2 CreateClientCertificate(string subject = "CN=RemoteAdmin Client", int years = 5)
     {
         using var rsa = RSA.Create(2048);
         var request = new CertificateRequest(subject, rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
@@ -38,7 +38,7 @@ public static class Certificates
             new OidCollection { new Oid("1.3.6.1.5.5.7.3.2") }, false));
         request.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(request.PublicKey, false));
 
-        using var ephemeral = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddYears(5));
+        using var ephemeral = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddYears(Math.Clamp(years, 1, 10)));
 
         // Round-trip through PFX so the private key is a regular Windows key that SslStream can use.
         return new X509Certificate2(
@@ -65,7 +65,7 @@ public static class Certificates
     }
 
     /// <summary>Creates a client-authentication certificate signed by the given CA.</summary>
-    public static X509Certificate2 CreateClientCertificateSignedBy(X509Certificate2 authority, string subject = "CN=Argus Client")
+    public static X509Certificate2 CreateClientCertificateSignedBy(X509Certificate2 authority, string subject = "CN=Argus Client", int years = 5)
     {
         using var rsa = RSA.Create(2048);
         var request = new CertificateRequest(subject, rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
@@ -81,7 +81,7 @@ public static class Certificates
         using var signed = request.Create(
             authority,
             DateTimeOffset.UtcNow.AddDays(-1),
-            DateTimeOffset.UtcNow.AddYears(5),
+            DateTimeOffset.UtcNow.AddYears(Math.Clamp(years, 1, 10)),
             serial);
         using var withKey = signed.CopyWithPrivateKey(rsa);
         return new X509Certificate2(
