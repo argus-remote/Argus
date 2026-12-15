@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.DirectoryServices;
+using System.Runtime.InteropServices;
 using System.Security.Principal;
 using RemoteAdmin.Shared;
 
@@ -79,10 +80,13 @@ internal static class AdminTools
 
             using (child)
             {
-                foreach (var member in (System.Collections.IEnumerable)child.Invoke("Members", null))
+                if (child.Invoke("Members", null) is System.Collections.IEnumerable memberList)
                 {
-                    using var entry = new DirectoryEntry(member);
-                    members.Add(entry.Name);
+                    foreach (var member in memberList)
+                    {
+                        using var entry = new DirectoryEntry(member);
+                        members.Add(entry.Name);
+                    }
                 }
             }
         }
@@ -237,6 +241,953 @@ internal static class AdminTools
         }
 
         return new EventLogDto(logName, entries.ToArray());
+    }
+
+    // ---------------------------------------------------------------- local groups
+
+    public static LocalGroupListDto ListGroups()
+    {
+        using var machine = OpenMachine();
+        var groups = new List<LocalGroupDto>();
+        foreach (DirectoryEntry child in machine.Children)
+        {
+            if (child.SchemaClassName != "Group")
+            {
+                child.Dispose();
+                continue;
+            }
+
+            using (child)
+            {
+                var members = new List<string>();
+                try
+                {
+                    if (child.Invoke("Members", null) is System.Collections.IEnumerable memberList)
+                    {
+                        foreach (var member in memberList)
+                        {
+                            using var entry = new DirectoryEntry(member);
+                            members.Add(entry.Name);
+                        }
+                    }
+                }
+                catch
+                {
+                    // Some groups refuse enumeration without more rights.
+                }
+
+                groups.Add(new LocalGroupDto(
+                    child.Name,
+                    child.Properties["Description"].Value?.ToString() ?? "",
+                    members.OrderBy(member => member, StringComparer.OrdinalIgnoreCase).ToArray()));
+            }
+        }
+
+        return new LocalGroupListDto(groups.OrderBy(group => group.Name, StringComparer.OrdinalIgnoreCase).ToArray());
+    }
+
+    // ---------------------------------------------------------------- drivers
+
+    public static DriverListDto ListDrivers()
+    {
+        using var services = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services")
+                             ?? throw new InvalidOperationException("Services registry key not found");
+        var drivers = new List<DriverDto>();
+        foreach (var name in services.GetSubKeyNames())
+        {
+            using var key = services.OpenSubKey(name);
+            if (key is null)
+            {
+                continue;
+            }
+
+            var type = key.GetValue("Type") as int? ?? 0;
+            if (type != 1 && type != 2)
+            {
+                continue; // only kernel and file-system drivers
+            }
+
+            drivers.Add(new DriverDto(
+                name,
+                key.GetValue("DisplayName")?.ToString() ?? name,
+                StartMode(key.GetValue("Start") as int? ?? 3),
+                key.GetValue("ImagePath")?.ToString() ?? ""));
+        }
+
+        return new DriverListDto(drivers.OrderBy(driver => driver.DisplayName, StringComparer.OrdinalIgnoreCase).ToArray());
+    }
+
+    private static string StartMode(int start) => start switch
+    {
+        0 => "Boot",
+        1 => "System",
+        2 => "Automatic",
+        3 => "Manual",
+        4 => "Disabled",
+        _ => start.ToString()
+    };
+
+    // ---------------------------------------------------------------- firewall / RDP
+
+    private static dynamic FirewallPolicy()
+    {
+        var type = Type.GetTypeFromProgID("HNetCfg.FwPolicy2")
+                   ?? throw new InvalidOperationException("Windows Firewall is not available");
+        return Activator.CreateInstance(type)!;
+    }
+
+    public static FirewallStateDto FirewallState()
+    {
+        dynamic policy = FirewallPolicy();
+        return new FirewallStateDto(policy.FirewallEnabled[1], policy.FirewallEnabled[2], policy.FirewallEnabled[4]);
+    }
+
+    public static object SetFirewallState(FirewallSetRequest request)
+    {
+        RequireElevated();
+        dynamic policy = FirewallPolicy();
+        policy.FirewallEnabled[1] = request.Domain;
+        policy.FirewallEnabled[2] = request.Private;
+        policy.FirewallEnabled[4] = request.Public;
+        return new { };
+    }
+
+    public static FirewallRuleListDto FirewallRules()
+    {
+        dynamic policy = FirewallPolicy();
+        var rules = new List<FirewallRuleDto>();
+        foreach (dynamic rule in (System.Collections.IEnumerable)policy.Rules)
+        {
+            try
+            {
+                string name = rule.Name;
+                string application = rule.ApplicationName;
+                string ports = rule.LocalPorts;
+                rules.Add(new FirewallRuleDto(
+                    name ?? "",
+                    rule.Direction == 1 ? "In" : "Out",
+                    rule.Action == 1 ? "Allow" : "Block",
+                    rule.Enabled,
+                    application ?? "",
+                    ports ?? "",
+                    rule.Protocol.ToString()));
+            }
+            catch
+            {
+                // A rule that cannot be read is skipped.
+            }
+
+            if (rules.Count >= 2000)
+            {
+                break;
+            }
+        }
+
+        return new FirewallRuleListDto(rules.ToArray());
+    }
+
+    private const string RdpKeyPath = @"SYSTEM\CurrentControlSet\Control\Terminal Server";
+    private const string RdpValueName = "fDenyTSConnections";
+
+    public static RdpStateDto RdpState()
+    {
+        using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(RdpKeyPath);
+        var denied = Convert.ToInt32(key?.GetValue(RdpValueName) ?? 1);
+        return new RdpStateDto(denied == 0);
+    }
+
+    public static object SetRdpState(RdpStateDto request)
+    {
+        RequireElevated();
+        using (var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(RdpKeyPath, true)
+                         ?? throw new InvalidOperationException("RDP registry key not found"))
+        {
+            key.SetValue(RdpValueName, request.Enabled ? 0 : 1, Microsoft.Win32.RegistryValueKind.DWord);
+        }
+
+        // Enable/disable the built-in RDP firewall rules (port 3389, TCP, inbound).
+        try
+        {
+            dynamic policy = FirewallPolicy();
+            foreach (dynamic rule in (System.Collections.IEnumerable)policy.Rules)
+            {
+                try
+                {
+                    string ports = rule.LocalPorts;
+                    if (rule.Direction == 1 && (ports == "3389" || ports == "*"))
+                    {
+                        string name = rule.Name ?? "";
+                        if (ports == "3389" || name.IndexOf("remote desktop", StringComparison.OrdinalIgnoreCase) >= 0 || name.IndexOf("bureau", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            rule.Enabled = request.Enabled;
+                        }
+                    }
+                }
+                catch
+                {
+                    // Rule not writable.
+                }
+            }
+        }
+        catch
+        {
+            // Firewall unavailable: the registry change is still applied.
+        }
+
+        return new { };
+    }
+
+    // ---------------------------------------------------------------- printers
+
+    public static PrinterListDto ListPrinters()
+    {
+        var printers = new List<PrinterDto>();
+        using (var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Print\Printers"))
+        {
+            if (key is not null)
+            {
+                foreach (var name in key.GetSubKeyNames())
+                {
+                    using var sub = key.OpenSubKey(name);
+                    if (sub is null)
+                    {
+                        continue;
+                    }
+
+                    printers.Add(new PrinterDto(
+                        name,
+                        sub.GetValue("DriverName")?.ToString() ?? "",
+                        sub.GetValue("Port")?.ToString() ?? "",
+                        sub.GetValue("Share Name")?.ToString() ?? ""));
+                }
+            }
+        }
+
+        return new PrinterListDto(printers.OrderBy(printer => printer.Name, StringComparer.OrdinalIgnoreCase).ToArray());
+    }
+
+    // ---------------------------------------------------------------- run as
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct StartupInfo
+    {
+        public int cb;
+        public string? lpReserved;
+        public string? lpDesktop;
+        public string? lpTitle;
+        public int dwX;
+        public int dwY;
+        public int dwXSize;
+        public int dwYSize;
+        public int dwXCountChars;
+        public int dwYCountChars;
+        public int dwFillAttribute;
+        public int dwFlags;
+        public short wShowWindow;
+        public short cbReserved2;
+        public IntPtr lpReserved2;
+        public IntPtr hStdInput;
+        public IntPtr hStdOutput;
+        public IntPtr hStdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ProcessInformation
+    {
+        public IntPtr hProcess;
+        public IntPtr hThread;
+        public int dwProcessId;
+        public int dwThreadId;
+    }
+
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool CreateProcessWithLogonW(
+        string userName,
+        string? domain,
+        string password,
+        uint logonFlags,
+        string? applicationName,
+        string commandLine,
+        uint creationFlags,
+        IntPtr environment,
+        string? currentDirectory,
+        ref StartupInfo startupInfo,
+        out ProcessInformation processInformation);
+
+    [DllImport("kernel32.dll")]
+    private static extern bool CloseHandle(IntPtr handle);
+
+    /// <summary>Starts a program with another user's credentials (no UAC prompt).</summary>
+    public static ProcessRunDto RunAs(RunAsRequest request)
+    {
+        if (string.IsNullOrWhiteSpace(request.FileName) || string.IsNullOrWhiteSpace(request.UserName))
+        {
+            throw new ArgumentException("A program and a user name are required.");
+        }
+
+        var startupInfo = new StartupInfo { cb = Marshal.SizeOf<StartupInfo>() };
+        var commandLine = string.IsNullOrWhiteSpace(request.Arguments)
+            ? $"\"{request.FileName}\""
+            : $"\"{request.FileName}\" {request.Arguments}";
+        var started = CreateProcessWithLogonW(
+            request.UserName,
+            string.IsNullOrWhiteSpace(request.Domain) ? null : request.Domain,
+            request.Password,
+            1, // LOGON_WITH_PROFILE
+            request.FileName,
+            commandLine,
+            0x00000400, // CREATE_UNICODE_ENVIRONMENT
+            IntPtr.Zero,
+            Path.GetDirectoryName(request.FileName),
+            ref startupInfo,
+            out var processInformation);
+        if (!started)
+        {
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        }
+
+        try
+        {
+            return new ProcessRunDto(processInformation.dwProcessId, request.FileName);
+        }
+        finally
+        {
+            CloseHandle(processInformation.hProcess);
+            CloseHandle(processInformation.hThread);
+        }
+    }
+
+    // ---------------------------------------------------------------- WSL
+
+    public static AdminShellResultDto WslList() => RunCapture("wsl.exe", "--list --verbose");
+
+    public static AdminShellResultDto WslShutdown() => RunCapture("wsl.exe", "--shutdown");
+
+    /// <summary>Runs a console tool and returns its output; wsl.exe emits UTF-16, most tools UTF-8.</summary>
+    private static AdminShellResultDto RunCapture(string fileName, string arguments)
+    {
+        var startInfo = new ProcessStartInfo(fileName, arguments)
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true
+        };
+        using var process = Process.Start(startInfo) ?? throw new InvalidOperationException($"Could not start {fileName}");
+        using var outputBuffer = new MemoryStream();
+        using var errorBuffer = new MemoryStream();
+        var outputCopy = process.StandardOutput.BaseStream.CopyToAsync(outputBuffer);
+        var errorCopy = process.StandardError.BaseStream.CopyToAsync(errorBuffer);
+        process.WaitForExit(60000);
+        Task.WaitAll(outputCopy, errorCopy);
+        var text = (DecodeConsole(outputBuffer.ToArray()) + DecodeConsole(errorBuffer.ToArray())).Trim();
+        return new AdminShellResultDto(text, process.ExitCode);
+    }
+
+    private static string DecodeConsole(byte[] bytes)
+    {
+        if (bytes.Length >= 2)
+        {
+            var zeroBytes = 0;
+            for (var i = 1; i < bytes.Length; i += 2)
+            {
+                if (bytes[i] == 0)
+                {
+                    zeroBytes++;
+                }
+            }
+
+            if (zeroBytes > bytes.Length / 6)
+            {
+                return System.Text.Encoding.Unicode.GetString(bytes);
+            }
+        }
+
+        return System.Text.Encoding.UTF8.GetString(bytes);
+    }
+
+    // ---------------------------------------------------------------- updates / scheduling
+
+    public static UpdateListDto ListUpdates()
+    {
+        var sessionType = Type.GetTypeFromProgID("Microsoft.Update.Session")
+                          ?? throw new InvalidOperationException("Windows Update is not available");
+        dynamic session = Activator.CreateInstance(sessionType)!;
+        dynamic searcher = session.CreateUpdateSearcher();
+        dynamic result = searcher.Search("IsInstalled=0 and IsHidden=0");
+        var updates = new List<UpdateDto>();
+        foreach (dynamic update in (System.Collections.IEnumerable)result.Updates)
+        {
+            string title = update.Title;
+            long size = 0;
+            bool downloaded = false;
+            try
+            {
+                size = (long)update.MaxDownloadSize;
+            }
+            catch
+            {
+                // Optional property.
+            }
+
+            try
+            {
+                downloaded = update.IsDownloaded;
+            }
+            catch
+            {
+                // Optional property.
+            }
+
+            updates.Add(new UpdateDto(title ?? "", size, downloaded));
+        }
+
+        return new UpdateListDto(updates.ToArray());
+    }
+
+    /// <summary>Schedules a one-shot task that restarts the service at the given time.</summary>
+    public static object ScheduleServiceRestart(ServiceScheduleRequest request)
+    {
+        RequireElevated();
+        if (string.IsNullOrWhiteSpace(request.Name))
+        {
+            throw new ArgumentException("A service name is required.");
+        }
+
+        var time = TimeOnly.TryParse(string.IsNullOrWhiteSpace(request.Time) ? "03:00" : request.Time, out var parsed)
+            ? parsed.ToString("HH:mm")
+            : throw new ArgumentException("Invalid time (expected HH:mm).");
+        var taskName = $"Argus-Restart-{request.Name}";
+        Run("schtasks.exe", $"/create /tn \"{taskName}\" /tr \"cmd /c net stop {request.Name} & net start {request.Name}\" /sc ONCE /st {time} /f");
+        return new { };
+    }
+
+    // ---------------------------------------------------------------- job objects
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JobObjectBasicLimitInformation
+    {
+        public long PerProcessUserTimeLimit;
+        public long PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize;
+        public UIntPtr MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass;
+        public uint SchedulingClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct IoCounters
+    {
+        public ulong ReadOperationCount;
+        public ulong WriteOperationCount;
+        public ulong OtherOperationCount;
+        public ulong ReadTransferCount;
+        public ulong WriteTransferCount;
+        public ulong OtherTransferCount;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JobObjectExtendedLimitInformation
+    {
+        public JobObjectBasicLimitInformation BasicLimitInformation;
+        public IoCounters IoInfo;
+        public UIntPtr ProcessMemoryLimit;
+        public UIntPtr JobMemoryLimit;
+        public UIntPtr PeakProcessMemoryUsed;
+        public UIntPtr PeakJobMemoryUsed;
+    }
+
+    private const int JobObjectExtendedLimitInformationClass = 9;
+    private const uint JobObjectLimitProcessMemory = 0x100;
+    private const uint JobObjectLimitJobMemory = 0x200;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateJobObject(IntPtr attributes, string? name);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetInformationJobObject(IntPtr job, int infoClass, IntPtr info, uint length);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+
+    private static readonly List<IntPtr> JobHandles = new();
+
+    /// <summary>Starts a program inside a job object with a memory limit.</summary>
+    public static ProcessRunDto RunInJob(JobRunRequest request)
+    {
+        if (string.IsNullOrWhiteSpace(request.FileName))
+        {
+            throw new ArgumentException("A program is required.");
+        }
+
+        var job = CreateJobObject(IntPtr.Zero, null);
+        if (job == IntPtr.Zero)
+        {
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        }
+
+        try
+        {
+            if (request.MemoryLimitMb > 0)
+            {
+                var limit = new JobObjectExtendedLimitInformation();
+                limit.BasicLimitInformation.LimitFlags = JobObjectLimitProcessMemory | JobObjectLimitJobMemory;
+                limit.ProcessMemoryLimit = (UIntPtr)(request.MemoryLimitMb * 1024L * 1024L);
+                limit.JobMemoryLimit = (UIntPtr)(request.MemoryLimitMb * 1024L * 1024L);
+                var length = Marshal.SizeOf<JobObjectExtendedLimitInformation>();
+                var buffer = Marshal.AllocHGlobal(length);
+                try
+                {
+                    Marshal.StructureToPtr(limit, buffer, false);
+                    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformationClass, buffer, (uint)length))
+                    {
+                        throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+                    }
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(buffer);
+                }
+            }
+
+            using var process = Process.Start(new ProcessStartInfo(request.FileName, request.Arguments ?? "")
+            {
+                UseShellExecute = false
+            }) ?? throw new InvalidOperationException("Could not start the process");
+            if (!AssignProcessToJobObject(job, process.Handle))
+            {
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            }
+
+            // The job handle must stay open for the limits to live as long as the agent.
+            lock (JobHandles)
+            {
+                JobHandles.Add(job);
+            }
+
+            return new ProcessRunDto(process.Id, request.FileName);
+        }
+        catch
+        {
+            CloseHandle(job);
+            throw;
+        }
+    }
+
+    // ---------------------------------------------------------------- background jobs
+
+    private sealed class BackgroundJob
+    {
+        public required int Id { get; init; }
+        public required string Command { get; init; }
+        public required string OutputPath { get; init; }
+        public required Process Process { get; init; }
+        public required object WriteLock { get; init; }
+    }
+
+    private static readonly Dictionary<int, BackgroundJob> BackgroundJobs = new();
+    private static int NextJobId;
+
+    public static JobInfoDto StartBackgroundJob(JobStartRequest request)
+    {
+        if (string.IsNullOrWhiteSpace(request.Command))
+        {
+            throw new ArgumentException("A command is required.");
+        }
+
+        var id = Interlocked.Increment(ref NextJobId);
+        var outputPath = Path.Combine(Path.GetTempPath(), $"argus-job-{id}.log");
+        var startInfo = string.Equals(request.ShellType, "powershell", StringComparison.OrdinalIgnoreCase)
+            ? new ProcessStartInfo("powershell.exe") { Arguments = "-NoProfile -Command " + request.Command }
+            : new ProcessStartInfo("cmd.exe") { Arguments = "/c " + request.Command };
+        startInfo.UseShellExecute = false;
+        startInfo.RedirectStandardOutput = true;
+        startInfo.RedirectStandardError = true;
+        startInfo.CreateNoWindow = true;
+
+        var process = Process.Start(startInfo) ?? throw new InvalidOperationException("Could not start the process");
+        var job = new BackgroundJob
+        {
+            Id = id,
+            Command = request.Command,
+            OutputPath = outputPath,
+            Process = process,
+            WriteLock = new object()
+        };
+
+        void Append(string? line)
+        {
+            if (line is null)
+            {
+                return;
+            }
+
+            lock (job.WriteLock)
+            {
+                try
+                {
+                    File.AppendAllText(outputPath, line + Environment.NewLine);
+                }
+                catch
+                {
+                    // Output capture is best effort.
+                }
+            }
+        }
+
+        process.OutputDataReceived += (_, eventArgs) => Append(eventArgs.Data);
+        process.ErrorDataReceived += (_, eventArgs) => Append(eventArgs.Data);
+        process.EnableRaisingEvents = true;
+        process.BeginOutputReadLine();
+        process.BeginErrorReadLine();
+
+        lock (BackgroundJobs)
+        {
+            BackgroundJobs[id] = job;
+        }
+
+        return new JobInfoDto(id, process.Id, request.Command, true);
+    }
+
+    public static JobListDto ListBackgroundJobs()
+    {
+        lock (BackgroundJobs)
+        {
+            return new JobListDto(BackgroundJobs.Values
+                .Select(job => new JobInfoDto(job.Id, job.Process.Id, job.Command, !HasExited(job.Process)))
+                .OrderBy(job => job.Id)
+                .ToArray());
+        }
+    }
+
+    public static JobOutputDto ReadJobOutput(JobIdRequest request)
+    {
+        BackgroundJob? job;
+        lock (BackgroundJobs)
+        {
+            BackgroundJobs.TryGetValue(request.Id, out job);
+        }
+
+        if (job is null)
+        {
+            throw new ArgumentException($"Unknown job {request.Id}");
+        }
+
+        string output;
+        lock (job.WriteLock)
+        {
+            output = File.Exists(job.OutputPath) ? File.ReadAllText(job.OutputPath) : "";
+        }
+
+        return new JobOutputDto(job.Id, output, !HasExited(job.Process));
+    }
+
+    public static object StopBackgroundJob(JobIdRequest request)
+    {
+        BackgroundJob? job;
+        lock (BackgroundJobs)
+        {
+            BackgroundJobs.TryGetValue(request.Id, out job);
+        }
+
+        if (job is null)
+        {
+            throw new ArgumentException($"Unknown job {request.Id}");
+        }
+
+        try
+        {
+            if (!HasExited(job.Process))
+            {
+                job.Process.Kill(true);
+            }
+        }
+        catch
+        {
+            // Already gone.
+        }
+
+        return new { };
+    }
+
+    private static bool HasExited(Process process)
+    {
+        try
+        {
+            return process.HasExited;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    // ---------------------------------------------------------------- disks
+
+    public static DiskListDto ListDisks()
+    {
+        var disks = new List<DiskDto>();
+        using var searcher = new System.Management.ManagementObjectSearcher(
+            "SELECT Model, InterfaceType, MediaType, Size, Status, Partitions FROM Win32_DiskDrive");
+        foreach (System.Management.ManagementObject disk in searcher.Get())
+        {
+            using (disk)
+            {
+                disks.Add(new DiskDto(
+                    disk["Model"]?.ToString() ?? "",
+                    disk["InterfaceType"]?.ToString() ?? "",
+                    disk["MediaType"]?.ToString() ?? "",
+                    Convert.ToInt64(disk["Size"] ?? 0L),
+                    disk["Status"]?.ToString() ?? "",
+                    Convert.ToInt32(disk["Partitions"] ?? 0)));
+            }
+        }
+
+        return new DiskListDto(disks.ToArray());
+    }
+
+    // ---------------------------------------------------------------- devices
+
+    public static PnPDeviceListDto ListDevices()
+    {
+        var devices = new List<PnPDeviceDto>();
+        using var searcher = new System.Management.ManagementObjectSearcher(
+            "SELECT Name, Manufacturer, Status, PNPClass, DeviceID FROM Win32_PnPEntity");
+        foreach (System.Management.ManagementObject device in searcher.Get())
+        {
+            using (device)
+            {
+                devices.Add(new PnPDeviceDto(
+                    device["Name"]?.ToString() ?? "",
+                    device["Manufacturer"]?.ToString() ?? "",
+                    device["Status"]?.ToString() ?? "",
+                    device["PNPClass"]?.ToString() ?? "",
+                    device["DeviceID"]?.ToString() ?? ""));
+            }
+        }
+
+        return new PnPDeviceListDto(devices.OrderBy(device => device.Name, StringComparer.OrdinalIgnoreCase).ToArray());
+    }
+
+    /// <summary>Enables (demand start) or disables a driver through its service Start value.</summary>
+    public static object SetDriverStart(DriverStartRequest request)
+    {
+        RequireElevated();
+        using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\" + request.Name, true)
+                        ?? throw new InvalidOperationException($"Driver key not found: {request.Name}");
+        key.SetValue("Start", request.Enabled ? 3 : 4, Microsoft.Win32.RegistryValueKind.DWord);
+        return new { };
+    }
+
+    /// <summary>Runs a software uninstall command on the target (the uninstaller UI shows there).</summary>
+    public static object UninstallSoftware(SoftwareUninstallRequest request)
+    {
+        if (string.IsNullOrWhiteSpace(request.Command))
+        {
+            throw new ArgumentException("No uninstall command.");
+        }
+
+        Process.Start(new ProcessStartInfo("cmd.exe", "/c " + request.Command)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true
+        });
+        return new { };
+    }
+
+    // ---------------------------------------------------------------- cleanup
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern int SHEmptyRecycleBin(IntPtr hwnd, string? rootPath, uint flags);
+
+    /// <summary>Deletes the temp folders' files and empties the recycle bin.</summary>
+    public static CleanupResultDto Cleanup()
+    {
+        long files = 0;
+        long bytes = 0;
+        foreach (var directory in new[]
+                 {
+                     Path.GetTempPath(),
+                     Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Temp")
+                 })
+        {
+            try
+            {
+                foreach (var file in Directory.EnumerateFiles(directory))
+                {
+                    try
+                    {
+                        var size = new FileInfo(file).Length;
+                        File.Delete(file);
+                        files++;
+                        bytes += size;
+                    }
+                    catch
+                    {
+                        // File in use: skip.
+                    }
+                }
+            }
+            catch
+            {
+                // Folder not accessible.
+            }
+        }
+
+        try
+        {
+            SHEmptyRecycleBin(IntPtr.Zero, null, 7); // no confirmation, no progress, no sound
+        }
+        catch
+        {
+            // Recycle bin not available.
+        }
+
+        return new CleanupResultDto(files, bytes);
+    }
+
+    // ---------------------------------------------------------------- environment
+
+    /// <summary>Writes a persistent environment variable (Machine or User scope).</summary>
+    public static object SetEnvironment(EnvSetRequest request)
+    {
+        RequireElevated();
+        if (string.IsNullOrWhiteSpace(request.Name))
+        {
+            throw new ArgumentException("A variable name is required.");
+        }
+
+        using var key = string.Equals(request.Scope, "Machine", StringComparison.OrdinalIgnoreCase)
+            ? Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Session Manager\Environment", true)
+            : Microsoft.Win32.Registry.CurrentUser.OpenSubKey("Environment", true)
+              ?? Microsoft.Win32.Registry.CurrentUser.CreateSubKey("Environment");
+        if (key is null)
+        {
+            throw new InvalidOperationException("Environment key not found.");
+        }
+
+        key.SetValue(request.Name.Trim(), request.Value ?? "", Microsoft.Win32.RegistryValueKind.String);
+        return new { };
+    }
+
+    // ---------------------------------------------------------------- sessions / license / msi
+
+    public static object LogoffSession(SessionIdRequest request)
+    {
+        Run("logoff.exe", request.Id.ToString());
+        return new { };
+    }
+
+    public static LicenseInfoDto LicenseInfo()
+    {
+        using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion")
+                        ?? throw new InvalidOperationException("Windows version key not found");
+        return new LicenseInfoDto(
+            key.GetValue("ProductName")?.ToString() ?? "",
+            key.GetValue("EditionID")?.ToString() ?? "",
+            key.GetValue("DisplayVersion")?.ToString() ?? "",
+            key.GetValue("CurrentBuildNumber")?.ToString() ?? "",
+            key.GetValue("RegisteredOwner")?.ToString() ?? "");
+    }
+
+    /// <summary>Runs an MSI package that is already on the target, silently.</summary>
+    public static object InstallMsi(MsiInstallRequest request)
+    {
+        var file = new FileInfo(request.Path);
+        if (!file.Exists || !file.Extension.Equals(".msi", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new FileNotFoundException($"MSI not found: {request.Path}");
+        }
+
+        Process.Start(new ProcessStartInfo("msiexec.exe", $"/i \"{file.FullName}\" /qn /norestart")
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true
+        });
+        return new { };
+    }
+
+    // ---------------------------------------------------------------- pagefile / restore point
+
+    public static PageFileListDto ListPageFiles()
+    {
+        var entries = new List<PageFileDto>();
+        using var searcher = new System.Management.ManagementObjectSearcher(
+            "SELECT Name, InitialSize, MaximumSize FROM Win32_PageFileSetting");
+        foreach (System.Management.ManagementObject setting in searcher.Get())
+        {
+            using (setting)
+            {
+                entries.Add(new PageFileDto(
+                    setting["Name"]?.ToString() ?? "",
+                    Convert.ToInt64(setting["InitialSize"] ?? 0L),
+                    Convert.ToInt64(setting["MaximumSize"] ?? 0L)));
+            }
+        }
+
+        return new PageFileListDto(entries.ToArray());
+    }
+
+    public static object SetPageFile(PageFileSetRequest request)
+    {
+        RequireElevated();
+        using var searcher = new System.Management.ManagementObjectSearcher(
+            "SELECT * FROM Win32_PageFileSetting WHERE Name = '" + request.Path.Replace("\\", "\\\\") + "'");
+        var updated = false;
+        foreach (System.Management.ManagementObject setting in searcher.Get())
+        {
+            using (setting)
+            {
+                setting["InitialSize"] = (uint)Math.Max(16, request.InitialMb);
+                setting["MaximumSize"] = (uint)Math.Max(request.InitialMb, request.MaxMb);
+                setting.Put();
+                updated = true;
+            }
+        }
+
+        if (!updated)
+        {
+            throw new InvalidOperationException($"No pagefile setting for {request.Path} (create it in the system settings first).");
+        }
+
+        return new { };
+    }
+
+    /// <summary>Creates a Windows restore point (needs elevation and System Restore enabled).</summary>
+    public static object CreateRestorePoint(RestorePointRequest request)
+    {
+        RequireElevated();
+        var scope = new System.Management.ManagementScope(@"\\\\.\\root\\default");
+        using var restoreClass = new System.Management.ManagementClass(scope, new System.Management.ManagementPath("SystemRestore"), null);
+        using var parameters = restoreClass.GetMethodParameters("CreateRestorePoint");
+        parameters["Description"] = string.IsNullOrWhiteSpace(request.Description) ? "Argus" : request.Description;
+        parameters["RestorePointType"] = 0;   // APPLICATION_INSTALL
+        parameters["EventType"] = 100;        // BEGIN_SYSTEM_CHANGE
+        using var result = restoreClass.InvokeMethod("CreateRestorePoint", parameters, null);
+        var code = Convert.ToInt32(result?["ReturnValue"] ?? -1);
+        return new AdminShellResultDto(
+            code == 0 ? "Restore point created." : $"Restore point failed (code {code}). Enable System Restore if it is off.",
+            code);
+    }
+
+    // ---------------------------------------------------------------- start process
+
+    public static ProcessRunDto StartProcess(StartProcessRequest request)
+    {
+        if (string.IsNullOrWhiteSpace(request.Path))
+        {
+            throw new ArgumentException("A program path is required.");
+        }
+
+        var startInfo = new ProcessStartInfo(request.Path, request.Arguments ?? "")
+        {
+            UseShellExecute = false
+        };
+        using var process = Process.Start(startInfo) ?? throw new InvalidOperationException("Could not start the process");
+        return new ProcessRunDto(process.Id, request.Path);
     }
 
     // ---------------------------------------------------------------- admin shell

@@ -1,0 +1,9 @@
+# rathole relay - server side (runs on a VPS, exposes RemoteAdmin to the internet)
+# Replace the token with your own (same value as the client's client.toml).
+
+[server]
+bind_addr = "0.0.0.0:2333"
+
+[server.services.remoteadmin]
+token = "CHANGE-ME-long-random-token"
+bind_addr = "0.0.0.0:4444"

@@ -11,7 +11,9 @@ public sealed partial class ClientTab : UserControl
     private readonly Label _connectionStatus = new();
     private readonly Button _disconnectButton = new();
     private readonly Button _closeTabButton = new();
-    private readonly System.Windows.Forms.Timer _latencyTimer = new() { Interval = 5000 };
+    private readonly TextBox _globalSearch = new();
+    private readonly Button _globalSearchFind = new();
+    private readonly Label _globalSearchStatus = new();    private readonly System.Windows.Forms.Timer _latencyTimer = new() { Interval = 5000 };
     private bool _latencyBusy;
     private bool _cleanedUp;
 
@@ -64,8 +66,26 @@ public sealed partial class ClientTab : UserControl
         Controls.Add(_tabs);
         Controls.Add(bottomBar);
 
+        _globalSearch.PlaceholderText = "Search all tabs…";
+        _globalSearch.Width = 260;
+        _globalSearch.KeyDown += (_, eventArgs) =>
+        {
+            if (eventArgs.KeyCode == Keys.Enter)
+            {
+                eventArgs.SuppressKeyPress = true;
+                FindInTabs();
+            }
+        };
+        _globalSearchFind.Text = "Find";
+        _globalSearchFind.Width = 60;
+        _globalSearchFind.Click += (_, _) => FindInTabs();
+        _globalSearchStatus.AutoSize = true;
+        _globalSearchStatus.Padding = new Padding(8, 6, 0, 0);
+        var searchBar = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 28, WrapContents = false };
+        searchBar.Controls.AddRange(new Control[] { _globalSearch, _globalSearchFind, _globalSearchStatus });
+        Controls.Add(searchBar);
+
         _connection.BinaryReceived += OnBinaryReceived;
-        _connection.EventReceived += OnAgentEvent;
         _connection.Closed += OnConnectionClosed;
 
         _latencyTimer.Tick += async (_, _) => await UpdateLatencyAsync();
@@ -73,6 +93,112 @@ public sealed partial class ClientTab : UserControl
 
         Disposed += (_, _) => Cleanup();
         Theme.Apply(this);
+        Localization.Translate(this);
+    }
+
+    private void FindInTabs()
+    {
+        var query = _globalSearch.Text.Trim();
+        if (query.Length == 0)
+        {
+            return;
+        }
+
+        foreach (TabPage page in _tabs.TabPages)
+        {
+            if (!FindInControl(page, query))
+            {
+                continue;
+            }
+
+            _tabs.SelectedTab = page;
+            _globalSearchStatus.Text = $"Found in {page.Text}";
+            return;
+        }
+
+        _globalSearchStatus.Text = "Not found";
+    }
+
+    /// <summary>Looks for the query in list views, grids, text boxes and rich text boxes, depth first.</summary>
+    private bool FindInControl(Control control, string query)
+    {
+        if (ReferenceEquals(control, _globalSearch))
+        {
+            return false;
+        }
+
+        switch (control)
+        {
+            case ListView list:
+                foreach (ListViewItem item in list.Items)
+                {
+                    if (!item.SubItems.Cast<ListViewItem.ListViewSubItem>()
+                            .Any(subItem => subItem.Text.Contains(query, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        continue;
+                    }
+
+                    list.SelectedItems.Clear();
+                    item.Selected = true;
+                    item.EnsureVisible();
+                    return true;
+                }
+
+                break;
+
+            case DataGridView grid:
+                foreach (DataGridViewRow row in grid.Rows)
+                {
+                    if (!row.Cells.Cast<DataGridViewCell>()
+                            .Any(cell => (cell.Value?.ToString() ?? "").Contains(query, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        continue;
+                    }
+
+                    grid.ClearSelection();
+                    row.Selected = true;
+                    if (row.Index >= 0)
+                    {
+                        grid.FirstDisplayedScrollingRowIndex = row.Index;
+                    }
+
+                    return true;
+                }
+
+                break;
+
+            case RichTextBox rich:
+                var richIndex = rich.Text.IndexOf(query, StringComparison.OrdinalIgnoreCase);
+                if (richIndex >= 0)
+                {
+                    rich.Focus();
+                    rich.Select(richIndex, query.Length);
+                    return true;
+                }
+
+                break;
+
+            case TextBox text:
+                var textIndex = text.Text.IndexOf(query, StringComparison.OrdinalIgnoreCase);
+                if (textIndex >= 0)
+                {
+                    text.Focus();
+                    text.Select(textIndex, query.Length);
+                    return true;
+                }
+
+                break;
+        }
+
+        foreach (Control child in control.Controls)
+        {
+            if (FindInControl(child, query))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private void CloseTab()
@@ -98,7 +224,8 @@ public sealed partial class ClientTab : UserControl
             await _connection.RequestAsync(Commands.SystemPing, null, TimeSpan.FromSeconds(5));
             var milliseconds = (Stopwatch.GetTimestamp() - started) * 1000.0 / Stopwatch.Frequency;
             _connectionStatus.Text =
-                $"Connected to {_connection.Hello?.Name} ({_connection.RemoteAddress}) · {milliseconds:0} ms";
+                $"Connected to {_connection.Hello?.Name} ({_connection.RemoteAddress}) · {milliseconds:0} ms"
+                + $" · ↑ {FormatSize(_connection.BytesSent)} ↓ {FormatSize(_connection.BytesReceived)}";
         }
         catch
         {
@@ -110,8 +237,15 @@ public sealed partial class ClientTab : UserControl
         }
     }
 
-    private async Task<Message> RequestAsync(string command, object? payload = null, int timeoutSeconds = 30) =>
-        await _connection.RequestAsync(command, payload, TimeSpan.FromSeconds(timeoutSeconds));
+    private async Task<Message> RequestAsync(string command, object? payload = null, int timeoutSeconds = 30)
+    {
+        if (RoleContext.ReadOnly && RoleContext.IsWriteCommand(command))
+        {
+            throw new InvalidOperationException("Read-only mode: this action is blocked.");
+        }
+
+        return await _connection.RequestAsync(command, payload, TimeSpan.FromSeconds(timeoutSeconds));
+    }
 
     private void ShowError(Exception exception)
     {
@@ -156,10 +290,11 @@ public sealed partial class ClientTab : UserControl
         _latencyTimer.Stop();
         _latencyTimer.Dispose();
         _connection.BinaryReceived -= OnBinaryReceived;
-        _connection.EventReceived -= OnAgentEvent;
         _connection.Closed -= OnConnectionClosed;
         CleanupDesktop();
         CleanupShell();
+        CleanupNetwork();
+        CleanupFiles();
     }
 
     private static string FormatSize(long bytes)

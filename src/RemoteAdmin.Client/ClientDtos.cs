@@ -7,6 +7,8 @@ internal sealed record MouseInputRequest(string Action, double X, double Y, stri
 
 internal sealed record KeyInputRequest(int Vk, bool Down);
 
+internal sealed record TouchInputRequest(double X, double Y, string Action);
+
 internal sealed record TextInputRequest(string Text);
 
 internal sealed record PathRequest(string Path);
@@ -29,7 +31,7 @@ internal sealed record ShellWriteRequest(int ShellId, string Line);
 
 internal sealed record ShellStopRequest(int ShellId);
 
-internal sealed record ScreenStartRequest(int Monitor, int MaxWidth, int Quality, int Fps);
+internal sealed record ScreenStartRequest(int Monitor, int MaxWidth, int Quality, int Fps, int MaxKbps = 0);
 
 internal sealed record RegistryRequest(string Hive, string Path);
 
@@ -39,11 +41,15 @@ internal sealed record RegistryValueRequest(string Hive, string Path, string Nam
 
 internal sealed record DownloadRequest(string Path, int Channel);
 
-internal sealed record ReadTextRequest(string Path, int MaxBytes);
+internal sealed record ReadTextRequest(string Path, int MaxBytes, long Offset = 0);
 
 internal sealed record WriteTextRequest(string Path, string Text);
 
-internal sealed record UploadRequest(string Path, int Channel, long Size);
+internal sealed record UploadRequest(string Path, int Channel, long Size, long Offset = 0);
+
+internal sealed record HashRequest(string Path, string Algorithm = "SHA-256");
+
+internal sealed record GrepRequest(string Path, string Pattern, int MaxResults = 200);
 
 internal sealed record PowerRequest(string Action, int DelaySeconds);
 

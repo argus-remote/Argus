@@ -21,7 +21,10 @@ public sealed partial class ClientTab
         _softwareFilter.PlaceholderText = "Filter installed software…";
         _softwareFilter.TextChanged += (_, _) => ApplySoftwareFilter();
 
-        toolbar.Controls.AddRange(new Control[] { refresh, _softwareFilter });
+        var uninstall = new Button { Text = "Uninstall…", Width = 90 };
+        uninstall.Click += (_, _) => _ = UninstallSelectedSoftwareAsync();
+
+        toolbar.Controls.AddRange(new Control[] { refresh, _softwareFilter, uninstall });
 
         _softwareGrid.Dock = DockStyle.Fill;
         _softwareGrid.ReadOnly = true;
@@ -93,6 +96,40 @@ public sealed partial class ClientTab
             row.Visible = text.Length == 0
                 || entry.Name.Contains(text, StringComparison.OrdinalIgnoreCase)
                 || entry.Publisher.Contains(text, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    private async Task UninstallSelectedSoftwareAsync()
+    {
+        if (_softwareGrid.SelectedRows.Count == 0 || _softwareGrid.SelectedRows[0].Tag is not SoftwareEntryDto entry)
+        {
+            return;
+        }
+
+        if (entry.UninstallString.Length == 0)
+        {
+            MessageBox.Show(FindForm(), "This entry has no uninstall command.", "Uninstall", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        if (MessageBox.Show(
+                FindForm(),
+                $"Uninstall {entry.Name}?\n\nThe uninstaller runs on the target machine:\n{entry.UninstallString}",
+                "Uninstall software",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        try
+        {
+            await RequestAsync(Commands.AdminSoftwareUninstall, new { command = entry.UninstallString }, 60);
+            _softwareDetails.Text = $"Uninstall started for {entry.Name}.";
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
         }
     }
 

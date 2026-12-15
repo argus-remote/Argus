@@ -1,3 +1,5 @@
+using System.IO.Compression;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using RemoteAdmin.Shared;
 
@@ -109,18 +111,231 @@ internal static class FileTools
         return new FolderSizesDto(directory.FullName, folders.ToArray());
     }
 
-    public static void Delete(string path)    {
+    public static void Delete(string path, bool permanent)
+    {
         if (Directory.Exists(path))
         {
+            if (!permanent && MoveToRecycleBin(path))
+            {
+                return;
+            }
+
             Directory.Delete(path, true);
         }
         else if (File.Exists(path))
         {
+            if (!permanent && MoveToRecycleBin(path))
+            {
+                return;
+            }
+
             File.Delete(path);
         }
         else
         {
             throw new FileNotFoundException($"Path not found: {path}");
+        }
+    }
+
+    /// <summary>Recursively searches text files for a pattern (case-insensitive), capped.</summary>
+    public static GrepResultDto Grep(string path, string pattern, int maxResults)
+    {
+        var directory = new DirectoryInfo(path);
+        if (!directory.Exists)
+        {
+            throw new DirectoryNotFoundException($"Directory not found: {path}");
+        }
+
+        if (string.IsNullOrEmpty(pattern))
+        {
+            throw new ArgumentException("A search pattern is required.");
+        }
+
+        maxResults = Math.Clamp(maxResults <= 0 ? 200 : maxResults, 1, 2000);
+        var matches = new List<GrepMatchDto>();
+        var options = new EnumerationOptions
+        {
+            IgnoreInaccessible = true,
+            RecurseSubdirectories = true,
+            AttributesToSkip = FileAttributes.ReparsePoint
+        };
+
+        foreach (var file in directory.EnumerateFiles("*", options))
+        {
+            if (matches.Count >= maxResults)
+            {
+                return new GrepResultDto(matches.ToArray(), true);
+            }
+
+            try
+            {
+                if (file.Length > 8 * 1024 * 1024)
+                {
+                    continue;
+                }
+
+                var lineNumber = 0;
+                foreach (var line in File.ReadLines(file.FullName))
+                {
+                    lineNumber++;
+                    if (!line.Contains(pattern, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    matches.Add(new GrepMatchDto(file.FullName, lineNumber, line.Trim()));
+                    if (matches.Count >= maxResults)
+                    {
+                        return new GrepResultDto(matches.ToArray(), true);
+                    }
+                }
+            }
+            catch
+            {
+                // Unreadable or binary file: skip.
+            }
+        }
+
+        return new GrepResultDto(matches.ToArray(), false);
+    }
+
+    public static void Extract(string path, string destination)    {
+        var file = new FileInfo(path);
+        if (!file.Exists)
+        {
+            throw new FileNotFoundException($"File not found: {path}");
+        }
+
+        if (string.IsNullOrWhiteSpace(destination))
+        {
+            throw new ArgumentException("A destination folder is required.");
+        }
+
+        Directory.CreateDirectory(destination);
+        var name = path.ToLowerInvariant();
+        if (name.EndsWith(".zip", StringComparison.Ordinal))
+        {
+            ZipFile.ExtractToDirectory(path, destination, true);
+        }
+        else if (name.EndsWith(".tar.gz", StringComparison.Ordinal) || name.EndsWith(".tgz", StringComparison.Ordinal))
+        {
+            using var fileStream = File.OpenRead(path);
+            using var gzip = new GZipStream(fileStream, CompressionMode.Decompress);
+            System.Formats.Tar.TarFile.ExtractToDirectory(gzip, destination, true);
+        }
+        else if (name.EndsWith(".tar", StringComparison.Ordinal))
+        {
+            System.Formats.Tar.TarFile.ExtractToDirectory(path, destination, true);
+        }
+        else
+        {
+            throw new NotSupportedException("Supported archives: .zip, .tar, .tar.gz/.tgz (7z needs an external tool).");
+        }
+    }
+
+    private const uint FoDelete = 0x0003;
+    private const ushort FofSilent = 0x0004;
+    private const ushort FofNoConfirmation = 0x0010;
+    private const ushort FofAllowUndo = 0x0040;
+    private const ushort FofNoErrorUi = 0x0400;
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct ShFileOpStruct
+    {
+        public IntPtr hwnd;
+        public uint wFunc;
+        [MarshalAs(UnmanagedType.LPWStr)] public string pFrom;
+        [MarshalAs(UnmanagedType.LPWStr)] public string? pTo;
+        public ushort fFlags;
+        public bool fAnyOperationsAborted;
+        public IntPtr hNameMappings;
+        [MarshalAs(UnmanagedType.LPWStr)] public string? lpszProgressTitle;
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern int SHFileOperation(ref ShFileOpStruct fileOp);
+
+    /// <summary>Deletes through the Windows shell so the item lands in the recycle bin.</summary>
+    public static FileAclDto Acl(string path)
+    {
+        var security = GetSecurity(path);
+        var owner = "";
+        try
+        {
+            owner = security.GetOwner(typeof(System.Security.Principal.NTAccount))?.ToString() ?? "";
+        }
+        catch
+        {
+            // Owner cannot be resolved to a name.
+        }
+
+        var entries = security.GetAccessRules(true, true, typeof(System.Security.Principal.NTAccount))
+            .Cast<System.Security.AccessControl.FileSystemAccessRule>()
+            .Select(rule => new AclEntryDto(
+                rule.IdentityReference.Value,
+                rule.FileSystemRights.ToString(),
+                rule.AccessControlType.ToString(),
+                rule.IsInherited))
+            .ToArray();
+        return new FileAclDto(path, owner, entries);
+    }
+
+    public static object TakeOwnership(string path)
+    {
+        var security = GetSecurity(path);
+        using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+        var user = identity.User ?? throw new InvalidOperationException("No current user SID");
+        security.SetOwner(user);
+        security.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
+            user,
+            System.Security.AccessControl.FileSystemRights.FullControl,
+            System.Security.AccessControl.AccessControlType.Allow));
+        SetSecurity(path, security);
+        return new { };
+    }
+
+    private static System.Security.AccessControl.FileSystemSecurity GetSecurity(string path)
+    {
+        if (Directory.Exists(path))
+        {
+            return new DirectoryInfo(path).GetAccessControl();
+        }
+
+        var file = new FileInfo(path);
+        if (!file.Exists)
+        {
+            throw new FileNotFoundException($"Path not found: {path}");
+        }
+
+        return file.GetAccessControl();
+    }
+
+    private static void SetSecurity(string path, System.Security.AccessControl.FileSystemSecurity security)
+    {
+        if (security is System.Security.AccessControl.DirectorySecurity directorySecurity)
+        {
+            new DirectoryInfo(path).SetAccessControl(directorySecurity);
+        }
+        else
+        {
+            new FileInfo(path).SetAccessControl((System.Security.AccessControl.FileSecurity)security);
+        }
+    }
+
+    private static bool MoveToRecycleBin(string path)    {
+        try
+        {
+            var operation = new ShFileOpStruct
+            {
+                wFunc = FoDelete,
+                pFrom = path + '\0' + '\0',
+                fFlags = FofAllowUndo | FofNoConfirmation | FofSilent | FofNoErrorUi
+            };
+            return SHFileOperation(ref operation) == 0 && !operation.fAnyOperationsAborted;
+        }
+        catch
+        {
+            return false;
         }
     }
 
@@ -263,7 +478,7 @@ internal static class FileTools
             file.Attributes.ToString());
     }
 
-    public static TextFileDto ReadText(string path, int maxBytes)
+    public static TextFileDto ReadText(string path, int maxBytes, long offset)
     {
         var file = new FileInfo(path);
         if (!file.Exists)
@@ -272,25 +487,27 @@ internal static class FileTools
         }
 
         maxBytes = Math.Clamp(maxBytes <= 0 ? 2 * 1024 * 1024 : maxBytes, 1024, 16 * 1024 * 1024);
-        var length = (int)Math.Min(file.Length, maxBytes);
+        offset = Math.Clamp(offset, 0, file.Length);
+        var length = (int)Math.Min(file.Length - offset, maxBytes);
         var buffer = new byte[length];
         using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
         {
-            var offset = 0;
-            while (offset < length)
+            stream.Seek(offset, SeekOrigin.Begin);
+            var readOffset = 0;
+            while (readOffset < length)
             {
-                var read = stream.Read(buffer, offset, length - offset);
+                var read = stream.Read(buffer, readOffset, length - readOffset);
                 if (read == 0)
                 {
                     break;
                 }
 
-                offset += read;
+                readOffset += read;
             }
 
-            if (offset < length)
+            if (readOffset < length)
             {
-                Array.Resize(ref buffer, offset);
+                Array.Resize(ref buffer, readOffset);
             }
         }
 
@@ -310,7 +527,7 @@ internal static class FileTools
             text = System.Text.Encoding.UTF8.GetString(span);
         }
 
-        return new TextFileDto(file.FullName, file.Length, file.Length > buffer.Length, isBinary, text);
+        return new TextFileDto(file.FullName, file.Length, offset + buffer.Length < file.Length, isBinary, text);
     }
 
     public static void WriteText(string path, string text)
@@ -324,7 +541,7 @@ internal static class FileTools
         File.WriteAllText(path, text, new System.Text.UTF8Encoding(false));
     }
 
-    public static HashResultDto Hash(string path)
+    public static HashResultDto Hash(string path, string algorithm)
     {
         var file = new FileInfo(path);
         if (!file.Exists)
@@ -333,7 +550,14 @@ internal static class FileTools
         }
 
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-        var hash = SHA256.HashData(stream);
-        return new HashResultDto("SHA-256", Convert.ToHexString(hash), file.Length);
+        var normalized = (algorithm ?? "").ToUpperInvariant().Replace("-", "");
+        var (name, hash) = normalized switch
+        {
+            "MD5" => ("MD5", MD5.HashData(stream)),
+            "SHA1" => ("SHA-1", SHA1.HashData(stream)),
+            "SHA512" => ("SHA-512", SHA512.HashData(stream)),
+            _ => ("SHA-256", SHA256.HashData(stream))
+        };
+        return new HashResultDto(name, Convert.ToHexString(hash), file.Length);
     }
 }

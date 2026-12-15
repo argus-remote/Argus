@@ -11,6 +11,17 @@ public sealed partial class ClientTab
     private readonly System.Windows.Forms.Timer _processTimer = new() { Interval = 2000 };
     private readonly TextBox _processDetails = new();
     private readonly ComboBox _processPriority = new();
+    private readonly CheckBox _processTree = new();
+    private readonly CheckBox _autoPriority = new();
+    private readonly CheckBox _watchdog = new();
+    private readonly System.Windows.Forms.Timer _watchdogTimer = new() { Interval = 10_000 };
+    private string _watchdogName = "";
+    private string _watchdogPath = "";
+    private long _lastWatchdogStart;
+    private bool _watchdogBusy;
+    private readonly Dictionary<int, long> _autoPriorityDone = new();
+    private readonly Panel _cpuGraph = new() { Dock = DockStyle.Bottom, Height = 70 };
+    private readonly List<float> _cpuHistory = new();
     private bool _processBusy;
 
     private TabPage CreateProcessesTab()
@@ -34,9 +45,37 @@ public sealed partial class ClientTab
         var resume = new Button { Text = "Resume", Width = 75 };
         resume.Click += (_, _) => ToggleSelectedProcess(false);
 
+        var runAs = new Button { Text = "Run as…", Width = 75 };
+        runAs.Click += (_, _) => _ = RunAsAsync();
+
+        var modules = new Button { Text = "Modules…", Width = 80 };
+        modules.Click += ShowProcessModules;
+
+        var memory = new Button { Text = "Memory…", Width = 75 };
+        memory.Click += ShowProcessMemory;
+
+        var limits = new Button { Text = "Limits…", Width = 70 };
+        limits.Click += (_, _) => _ = RunWithLimitsAsync();
+
         _processAutoRefresh.Text = "Auto refresh";
         _processAutoRefresh.AutoSize = true;
         _processAutoRefresh.Padding = new Padding(8, 7, 0, 0);
+
+        _processTree.Text = "Tree";
+        _processTree.AutoSize = true;
+        _processTree.Padding = new Padding(8, 7, 0, 0);
+        _processTree.CheckedChanged += (_, _) => _ = RefreshProcessesAsync();
+
+        _autoPriority.Text = "Auto-lower > 50 %";
+        _autoPriority.AutoSize = true;
+        _autoPriority.Padding = new Padding(8, 7, 0, 0);
+        _autoPriority.CheckedChanged += (_, _) => _ = RefreshProcessesAsync();
+
+        _watchdog.Text = "Watchdog";
+        _watchdog.AutoSize = true;
+        _watchdog.Padding = new Padding(8, 7, 0, 0);
+        _watchdog.CheckedChanged += (_, _) => ToggleWatchdog();
+        _watchdogTimer.Tick += async (_, _) => await WatchdogTickAsync();
         _processAutoRefresh.CheckedChanged += (_, _) =>
         {
             if (_processAutoRefresh.Checked)
@@ -58,7 +97,7 @@ public sealed partial class ClientTab
 
         toolbar.Controls.AddRange(new Control[]
         {
-            _processRefresh, kill, killTree, suspend, resume, _processAutoRefresh
+            _processRefresh, kill, killTree, suspend, resume, runAs, modules, memory, limits, _processAutoRefresh, _processTree, _autoPriority, _watchdog
         });
 
         _processGrid.Dock = DockStyle.Fill;
@@ -79,6 +118,11 @@ public sealed partial class ClientTab
         _processGrid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Window title", FillWeight = 14 });
         _processGrid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Started", FillWeight = 10 });
         _processGrid.SelectionChanged += (_, _) => ShowProcessDetails();
+
+        var processMenu = new ContextMenuStrip();
+        processMenu.Items.Add("Minimize window", null, (_, _) => _ = WindowActionAsync("minimize"));
+        processMenu.Items.Add("Restore window", null, (_, _) => _ = WindowActionAsync("restore"));
+        _processGrid.ContextMenuStrip = processMenu;
 
         var detailsPanel = new Panel { Dock = DockStyle.Bottom, Height = 110 };
 
@@ -110,6 +154,7 @@ public sealed partial class ClientTab
         detailsPanel.Controls.Add(priorityPanel);
 
         page.Controls.Add(_processGrid);
+        page.Controls.Add(_cpuGraph);
         page.Controls.Add(detailsPanel);
         page.Controls.Add(toolbar);
         page.Enter += (_, _) =>
@@ -125,6 +170,35 @@ public sealed partial class ClientTab
             }
         };
         page.Leave += (_, _) => _processTimer.Stop();
+
+        _cpuGraph.Paint += (_, eventArgs) =>
+        {
+            var graphics = eventArgs.Graphics;
+            graphics.Clear(Theme.IsDark ? Color.FromArgb(28, 28, 28) : Color.White);
+            var height = _cpuGraph.Height;
+            if (_cpuHistory.Count >= 2)
+            {
+                var step = _cpuGraph.Width / (float)Math.Max(1, _cpuHistory.Count - 1);
+                using var pen = new Pen(Color.LimeGreen, 1.5f);
+                for (var i = 1; i < _cpuHistory.Count; i++)
+                {
+                    graphics.DrawLine(
+                        pen,
+                        (i - 1) * step,
+                        height - Math.Clamp(_cpuHistory[i - 1], 0, 100) / 100f * height,
+                        i * step,
+                        height - Math.Clamp(_cpuHistory[i], 0, 100) / 100f * height);
+                }
+            }
+
+            using var textBrush = new SolidBrush(Theme.IsDark ? Color.Gainsboro : Color.Black);
+            graphics.DrawString(
+                _cpuHistory.Count > 0 ? $"CPU {_cpuHistory[^1]:0.0} %" : "CPU -",
+                SystemFonts.DefaultFont,
+                textBrush,
+                4,
+                2);
+        };
 
         return page;
     }
@@ -167,11 +241,15 @@ public sealed partial class ClientTab
             var response = await RequestAsync(Commands.ProcessList, timeoutSeconds: 60);
             var list = response.As<ProcessListDto>() ?? throw new InvalidDataException("Invalid process list");
             _processGrid.Rows.Clear();
-            foreach (var process in list.Processes)
+            var ordered = _processTree.Checked
+                ? BuildProcessTree(list.Processes)
+                : list.Processes.Select(process => (Process: process, Depth: 0));
+            foreach (var (process, depth) in ordered)
             {
+                var name = depth == 0 ? process.Name : new string(' ', depth * 2) + "└ " + process.Name;
                 var index = _processGrid.Rows.Add(
                     process.Pid,
-                    process.Name,
+                    name,
                     process.CpuPercent.ToString("0.0"),
                     FormatSize(process.WorkingSetBytes),
                     process.Company,
@@ -186,6 +264,15 @@ public sealed partial class ClientTab
             }
 
             ShowProcessDetails();
+
+            _cpuHistory.Add((float)Math.Clamp(list.Processes.Sum(process => process.CpuPercent), 0, 100));
+            if (_cpuHistory.Count > 120)
+            {
+                _cpuHistory.RemoveAt(0);
+            }
+
+            _cpuGraph.Invalidate();
+            ApplyAutoPriority(list.Processes);
         }
         catch (Exception exception)
         {
@@ -201,6 +288,293 @@ public sealed partial class ClientTab
         {
             _processBusy = false;
             _processRefresh.Enabled = true;
+        }
+    }
+
+    /// <summary>Depth-first order of the process list, children under their parent.</summary>
+    private static IEnumerable<(ProcessEntryDto Process, int Depth)> BuildProcessTree(ProcessEntryDto[] processes)
+    {
+        var byParent = processes.GroupBy(process => process.ParentPid)
+            .ToDictionary(
+                group => group.Key,
+                group => group.OrderBy(process => process.Name, StringComparer.OrdinalIgnoreCase).ToList());
+        var pids = processes.Select(process => process.Pid).ToHashSet();
+        var visited = new HashSet<int>();
+
+        IEnumerable<(ProcessEntryDto, int)> Walk(ProcessEntryDto process, int depth)
+        {
+            if (!visited.Add(process.Pid))
+            {
+                yield break;
+            }
+
+            yield return (process, depth);
+            if (!byParent.TryGetValue(process.Pid, out var children))
+            {
+                yield break;
+            }
+
+            foreach (var child in children)
+            {
+                foreach (var item in Walk(child, depth + 1))
+                {
+                    yield return item;
+                }
+            }
+        }
+
+        foreach (var root in processes.Where(process => !pids.Contains(process.ParentPid))
+                     .OrderBy(process => process.Name, StringComparer.OrdinalIgnoreCase))
+        {
+            foreach (var item in Walk(root, 0))
+            {
+                yield return item;
+            }
+        }
+
+        foreach (var leftover in processes.Where(process => !visited.Contains(process.Pid)))
+        {
+            foreach (var item in Walk(leftover, 0))
+            {
+                yield return item;
+            }
+        }
+    }
+
+    private async void ShowProcessModules(object? sender, EventArgs e)
+    {
+        var process = SelectedProcess();
+        if (process is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var response = await RequestAsync(Commands.ProcessModules, new { pid = process.Pid }, 60);
+            var modules = response.As<ProcessModuleListDto>()?.Modules ?? Array.Empty<ProcessModuleDto>();
+            using var dialog = new TextListForm(
+                $"Modules - {process.Name} (PID {process.Pid})",
+                new[] { "Name", "Size", "Version", "Path" },
+                modules.Select(module => new[] { module.Name, FormatSize(module.Size), module.Version, module.FileName }).ToArray());
+            dialog.ShowDialog(FindForm());
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private async void ShowProcessMemory(object? sender, EventArgs e)
+    {
+        var process = SelectedProcess();
+        if (process is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var response = await RequestAsync(Commands.ProcessMemoryMap, new { pid = process.Pid }, 60);
+            var regions = response.As<MemoryMapDto>()?.Regions ?? Array.Empty<MemoryRegionDto>();
+            long total = regions.Sum(region => region.Size);
+            using var dialog = new TextListForm(
+                $"Memory map - {process.Name} (PID {process.Pid}) - {FormatSize(total)}",
+                new[] { "Base", "Size", "State", "Type", "Protect" },
+                regions.Select(region => new[] { region.BaseAddress, FormatSize(region.Size), region.State, region.Type, region.Protect }).ToArray());
+            dialog.ShowDialog(FindForm());
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private async Task RunWithLimitsAsync()
+    {
+        var values = Prompt(
+            "Run with memory limit",
+            ("Program", ""),
+            ("Arguments", ""),
+            ("Memory limit (MB)", "512"));
+        if (values is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var response = await RequestAsync(
+                Commands.AdminJobRun,
+                new
+                {
+                    fileName = values[0],
+                    arguments = values[1],
+                    memoryLimitMb = int.TryParse(values[2], out var megabytes) ? megabytes : 0
+                },
+                60);
+            var result = response.As<ProcessRunDto>();
+            _processDetails.Text = $"Started {result?.FileName} in a job object (PID {result?.Pid}).";
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    /// <summary>Starts watching the selected process; it is restarted when it disappears.</summary>
+    private void ToggleWatchdog()
+    {
+        if (!_watchdog.Checked)
+        {
+            _watchdogTimer.Stop();
+            _watchdogName = "";
+            _watchdogPath = "";
+            return;
+        }
+
+        var process = SelectedProcess();
+        if (process is null || process.Path.Length == 0)
+        {
+            _watchdog.Checked = false;
+            _processDetails.Text = "Select a process with a known path to watch it.";
+            return;
+        }
+
+        _watchdogName = process.Name;
+        _watchdogPath = process.Path;
+        _lastWatchdogStart = 0;
+        _watchdogTimer.Start();
+        _processDetails.Text = $"Watchdog: {_watchdogName} ({_watchdogPath}) - restarting if it stops.";
+    }
+
+    private async Task WatchdogTickAsync()
+    {
+        if (_watchdogBusy || _watchdogName.Length == 0 || _connection.IsClosed)
+        {
+            return;
+        }
+
+        _watchdogBusy = true;
+        try
+        {
+            var response = await RequestAsync(Commands.ProcessList, timeoutSeconds: 60);
+            var list = response.As<ProcessListDto>();
+            if (list is null)
+            {
+                return;
+            }
+
+            var running = list.Processes.Any(process =>
+                process.Name.Equals(_watchdogName, StringComparison.OrdinalIgnoreCase));
+            if (running || Environment.TickCount64 - _lastWatchdogStart < 30_000)
+            {
+                return;
+            }
+
+            _lastWatchdogStart = Environment.TickCount64;
+            var startResponse = await RequestAsync(Commands.AdminStartProcess, new { path = _watchdogPath, arguments = "" }, 30);
+            var started = startResponse.As<ProcessRunDto>();
+            _processDetails.Text = $"Watchdog restarted {_watchdogName} (PID {started?.Pid}).";
+            AuditLog.Write("watchdog.restart", $"{_watchdogName} {_watchdogPath}");
+        }
+        catch
+        {
+            // A missed watchdog tick is retried on the next one.
+        }
+        finally
+        {
+            _watchdogBusy = false;
+        }
+    }
+
+    private async Task WindowActionAsync(string action)
+    {
+        var process = SelectedProcess();
+        if (process is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await RequestAsync(Commands.ProcessWindow, new { pid = process.Pid, action }, 15);
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private async Task RunAsAsync()
+    {
+        var values = Prompt(
+            "Run as another user",
+            ("Program", ""),
+            ("Arguments", ""),
+            ("User name", ""),
+            ("Password", ""),
+            ("Domain (empty = local)", ""));
+        if (values is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var response = await RequestAsync(
+                Commands.AdminRunAs,
+                new
+                {
+                    fileName = values[0],
+                    arguments = values[1],
+                    userName = values[2],
+                    password = values[3],
+                    domain = values[4]
+                },
+                60);
+            var result = response.As<ProcessRunDto>();
+            _processDetails.Text = $"Started {result?.FileName} as another user (PID {result?.Pid}).";
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private static readonly HashSet<string> ProtectedProcesses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "System", "Registry", "smss", "csrss", "wininit", "winlogon", "services", "lsass",
+        "svchost", "explorer", "dwm", "fontdrvhost", "spoolsv", "MsMpEng", "SystemSettings",
+        "RemoteAdmin.Client", "RemoteAdmin.Server"
+    };
+
+    /// <summary>
+    /// Opt-in policy: processes above 50 % CPU get BelowNormal priority (once per minute each),
+    /// never for system or RemoteAdmin processes.
+    /// </summary>
+    private void ApplyAutoPriority(ProcessEntryDto[] processes)
+    {
+        if (!_autoPriority.Checked || _connection.IsClosed)
+        {
+            return;
+        }
+
+        var now = Environment.TickCount64;
+        foreach (var process in processes)
+        {
+            if (process.CpuPercent < 50 || process.Pid <= 4 || ProtectedProcesses.Contains(process.Name))
+            {
+                continue;
+            }
+
+            if (_autoPriorityDone.TryGetValue(process.Pid, out var last) && now - last < 60_000)
+            {
+                continue;
+            }
+
+            _autoPriorityDone[process.Pid] = now;
+            _ = SendInputAsync(Commands.ProcessPriority, new { pid = process.Pid, priority = "BelowNormal" });
         }
     }
 

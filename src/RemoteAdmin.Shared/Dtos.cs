@@ -10,7 +10,10 @@ public sealed record ClientHello(
     string Arch,
     string Version,
     string? Psk,
-    bool Elevated = false);
+    bool Elevated = false,
+    string Nonce = "",
+    bool Verified = false,
+    string CertificateFingerprint = "");
 
 public sealed record SystemInfoDto(
     string MachineName,
@@ -25,7 +28,7 @@ public sealed record SystemInfoDto(
 
 public sealed record MonitorDto(int Index, string DeviceName, int X, int Y, int Width, int Height, bool Primary);
 
-public sealed record MonitorListDto(MonitorDto[] Monitors);
+public sealed record MonitorListDto(MonitorDto[] Monitors, int ActiveIndex = 0);
 
 public sealed record HardwareInfoDto(
     string MachineName,
@@ -70,6 +73,13 @@ public sealed record FolderSizeDto(string Name, long Size);
 
 public sealed record FolderSizesDto(string Path, FolderSizeDto[] Folders);
 
+/// <summary>Delete request: to the recycle bin unless <paramref name="Permanent"/> is set.</summary>
+public sealed record DeleteRequest(string Path, bool Permanent = false);
+
+public sealed record ExtractRequest(string Path, string Destination);
+
+public sealed record FileLockListDto(string Path, string[] Processes);
+
 public sealed record FilePropertiesDto(
     string Name,
     string FullPath,
@@ -86,6 +96,7 @@ public sealed record HashResultDto(string Algorithm, string Hash, long Size);
 
 public sealed record ProcessEntryDto(
     int Pid,
+    int ParentPid,
     string Name,
     double CpuPercent,
     long WorkingSetBytes,
@@ -97,11 +108,21 @@ public sealed record ProcessEntryDto(
 
 public sealed record ProcessListDto(ProcessEntryDto[] Processes);
 
+public sealed record ProcessModuleDto(string Name, string FileName, long Size, string Version);
+
+public sealed record ProcessModuleListDto(ProcessModuleDto[] Modules);
+
+public sealed record MemoryRegionDto(string BaseAddress, long Size, string State, string Type, string Protect);
+
+public sealed record MemoryMapDto(MemoryRegionDto[] Regions);
+
 public sealed record ServiceEntryDto(string Name, string DisplayName, string Status, string StartupType, int ProcessId);
 
 public sealed record ServiceListDto(ServiceEntryDto[] Services);
 
 public sealed record ServiceDetailsDto(string Name, string DisplayName, string BinaryPath, string Account, string Description);
+
+public sealed record ServiceCreateRequest(string Name, string DisplayName, string BinaryPath, string StartupType);
 
 public sealed record StartupEntryDto(string Location, string Name, string Command);
 
@@ -127,15 +148,19 @@ public sealed record ShellStartDto(int ShellId, string ShellType);
 
 public sealed record ShellOutputDto(int ShellId, string Text, bool IsError);
 
-public sealed record ShellExitDto(int ShellId);
+public sealed record ShellExitDto(int ShellId, int ExitCode = 0);
 
 public sealed record ScreenInfoDto(int Width, int Height, int MonitorIndex);
 
 /// <summary>Which audio sources the agent should capture.</summary>
-public sealed record AudioStartRequest(bool System, bool Microphone);
+public sealed record AudioStartRequest(bool System, bool Microphone, string Codec = "opus", int SystemDevice = -1, int MicrophoneDevice = -1);
+
+public sealed record AudioDeviceDto(int Index, string Name);
+
+public sealed record AudioDeviceListDto(AudioDeviceDto[] Render, AudioDeviceDto[] Capture);
 
 /// <summary>PCM format of the audio streams; the server configures playback from it.</summary>
-public sealed record AudioFormatDto(int SampleRate, int BitsPerSample, int Channels, bool System, bool Microphone);
+public sealed record AudioFormatDto(int SampleRate, int BitsPerSample, int Channels, bool System, bool Microphone, string Codec = "pcm", int MicChannels = 1);
 
 /// <summary>Media file to play on the target machine.</summary>
 public sealed record MediaPlayRequest(string Path);
@@ -180,3 +205,99 @@ public sealed record EventLogDto(string Log, EventLogEntryDto[] Entries);
 public sealed record AdminShellRequest(string Command);
 
 public sealed record AdminShellResultDto(string Output, int ExitCode);
+
+public sealed record LocalGroupDto(string Name, string Description, string[] Members);
+
+public sealed record LocalGroupListDto(LocalGroupDto[] Groups);
+
+public sealed record DriverDto(string Name, string DisplayName, string StartMode, string ImagePath);
+
+public sealed record DriverListDto(DriverDto[] Drivers);
+
+public sealed record FirewallStateDto(bool Domain, bool Private, bool Public);
+
+public sealed record FirewallSetRequest(bool Domain, bool Private, bool Public);
+
+public sealed record FirewallRuleDto(string Name, string Direction, string Action, bool Enabled, string Application, string LocalPorts, string Protocol);
+
+public sealed record FirewallRuleListDto(FirewallRuleDto[] Rules);
+
+public sealed record RdpStateDto(bool Enabled);
+
+public sealed record PnPDeviceDto(string Name, string Manufacturer, string Status, string Class, string DeviceId);
+
+public sealed record PnPDeviceListDto(PnPDeviceDto[] Devices);
+
+public sealed record DriverStartRequest(string Name, bool Enabled);
+
+public sealed record SoftwareUninstallRequest(string Command);
+
+public sealed record WindowActionRequest(int Pid, string Action);
+
+public sealed record CleanupResultDto(long FilesDeleted, long BytesFreed);
+
+public sealed record SessionIdRequest(int Id);
+
+public sealed record LicenseInfoDto(string ProductName, string Edition, string DisplayVersion, string Build, string Owner);
+
+public sealed record MsiInstallRequest(string Path);
+
+public sealed record GrepMatchDto(string Path, int Line, string Text);
+
+public sealed record GrepResultDto(GrepMatchDto[] Matches, bool Truncated);
+
+public sealed record EnvSetRequest(string Scope, string Name, string Value);
+
+public sealed record RegistrySearchRequest(string Hive, string Path, string Pattern, int MaxResults);
+
+public sealed record RegistrySearchMatchDto(string Path, string Name, string Data);
+
+public sealed record RegistrySearchResultDto(RegistrySearchMatchDto[] Matches, bool Truncated);
+
+public sealed record PageFileDto(string Path, long InitialMb, long MaxMb);
+
+public sealed record PageFileListDto(PageFileDto[] Entries);
+
+public sealed record PageFileSetRequest(string Path, long InitialMb, long MaxMb);
+
+public sealed record RestorePointRequest(string Description);
+
+public sealed record StartProcessRequest(string Path, string Arguments);
+
+public sealed record PrinterDto(string Name, string Driver, string Port, string ShareName);
+
+public sealed record PrinterListDto(PrinterDto[] Printers);
+
+public sealed record RunAsRequest(string FileName, string Arguments, string UserName, string Password, string? Domain);
+
+public sealed record ProcessRunDto(int Pid, string FileName);
+
+public sealed record JobRunRequest(string FileName, string Arguments, int MemoryLimitMb);
+
+public sealed record JobStartRequest(string Command, string ShellType);
+
+public sealed record JobInfoDto(int Id, int Pid, string Command, bool Running);
+
+public sealed record JobListDto(JobInfoDto[] Jobs);
+
+public sealed record JobOutputDto(int Id, string Output, bool Running);
+
+public sealed record JobIdRequest(int Id);
+
+public sealed record SocksConnectRequest(int Channel, string Host, int Port);
+
+public sealed record UpdateRequest(int Channel, long Size, string Hash = "");
+
+public sealed record UpdateDto(string Title, long SizeBytes, bool Downloaded);
+
+public sealed record UpdateListDto(UpdateDto[] Updates);
+
+public sealed record ServiceScheduleRequest(string Name, string Time);
+
+public sealed record AclEntryDto(string Identity, string Rights, string Type, bool Inherited);
+
+public sealed record FileAclDto(string Path, string Owner, AclEntryDto[] Entries);
+
+public sealed record DiskDto(string Model, string InterfaceType, string MediaType, long SizeBytes, string Status, int Partitions);
+
+public sealed record DiskListDto(DiskDto[] Disks);

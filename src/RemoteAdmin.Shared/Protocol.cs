@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.IO.Compression;
 using System.Text.Json;
 
 namespace RemoteAdmin.Shared;
@@ -23,6 +24,8 @@ public static class Commands
     public const string ServicesList = "services.list";
     public const string ServicesControl = "services.control";
     public const string ServicesDetails = "services.details";
+    public const string ServicesCreate = "services.create";
+    public const string ServicesDelete = "services.delete";
 
     public const string StartupList = "startup.list";
     public const string StartupDelete = "startup.delete";
@@ -40,15 +43,23 @@ public static class Commands
     public const string InputMouse = "input.mouse";
     public const string InputKey = "input.key";
     public const string InputText = "input.text";
+    public const string InputTouch = "input.touch";
 
     public const string AudioStart = "audio.start";
     public const string AudioStop = "audio.stop";
+    public const string AudioDevices = "audio.devices";
 
     public const string MediaPlay = "media.play";
     public const string MediaStop = "media.stop";
 
+    /// <summary>Opens a TCP connection to the target's network and relays it on a binary channel.</summary>
+    public const string SocksConnect = "socks.connect";
+
     /// <summary>Asks the agent to uninstall itself from the target machine (stops keepalive, removes autostart and files).</summary>
     public const string SelfUninstall = "self.uninstall";
+
+    /// <summary>Replaces the agent executable with a new build sent by the server, keeping the previous one.</summary>
+    public const string SelfUpdate = "self.update";
 
     public const string FileDrives = "fs.drives";
     public const string FileList = "fs.list";
@@ -65,12 +76,20 @@ public static class Commands
     public const string FileDownloadZip = "fs.downloadZip";
     public const string FileHash = "fs.hash";
     public const string FileFolderSizes = "fs.folderSizes";
+    public const string FileExtract = "fs.extract";
+    public const string FileLocks = "fs.locks";
+    public const string FileAcl = "fs.acl";
+    public const string FileAclTakeOwnership = "fs.acl.takeOwnership";
+    public const string FileGrep = "fs.grep";
 
     public const string ProcessList = "proc.list";
     public const string ProcessKill = "proc.kill";
     public const string ProcessPriority = "proc.priority";
     public const string ProcessSuspend = "proc.suspend";
     public const string ProcessResume = "proc.resume";
+    public const string ProcessModules = "proc.modules";
+    public const string ProcessMemoryMap = "proc.memoryMap";
+    public const string ProcessWindow = "proc.window";
 
     public const string ShellStart = "shell.start";
     public const string ShellWrite = "shell.write";
@@ -83,6 +102,7 @@ public static class Commands
     public const string RegistryDeleteValue = "reg.deleteValue";
     public const string RegistryCreateKey = "reg.createKey";
     public const string RegistryDeleteKey = "reg.deleteKey";
+    public const string RegistrySearch = "reg.search";
 
     public const string AdminUsersList = "admin.users.list";
     public const string AdminUserCreate = "admin.users.create";
@@ -95,6 +115,37 @@ public static class Commands
     public const string AdminTaskCreate = "admin.tasks.create";
     public const string AdminEventsList = "admin.events.list";
     public const string AdminShell = "admin.shell";
+    public const string AdminGroupsList = "admin.groups.list";
+    public const string AdminDriversList = "admin.drivers.list";
+    public const string AdminFirewallState = "admin.firewall.state";
+    public const string AdminFirewallSet = "admin.firewall.set";
+    public const string AdminFirewallRules = "admin.firewall.rules";
+    public const string AdminRdpState = "admin.rdp.state";
+    public const string AdminRdpSet = "admin.rdp.set";
+    public const string AdminPrintersList = "admin.printers.list";
+    public const string AdminDisksList = "admin.disks.list";
+    public const string AdminDevicesList = "admin.devices.list";
+    public const string AdminDriverSet = "admin.driver.set";
+    public const string AdminCleanup = "admin.cleanup";
+    public const string AdminSessionLogoff = "admin.session.logoff";
+    public const string AdminLicense = "admin.license";
+    public const string AdminMsiInstall = "admin.msi.install";
+    public const string AdminEnvSet = "admin.env.set";
+    public const string AdminPageFileList = "admin.pagefile.list";
+    public const string AdminPageFileSet = "admin.pagefile.set";
+    public const string AdminRestorePoint = "admin.restore.create";
+    public const string AdminStartProcess = "admin.start";
+    public const string AdminSoftwareUninstall = "admin.software.uninstall";
+    public const string AdminRunAs = "admin.runAs";
+    public const string AdminJobRun = "admin.job.run";
+    public const string AdminJobStart = "admin.job.start";
+    public const string AdminJobList = "admin.job.list";
+    public const string AdminJobOutput = "admin.job.output";
+    public const string AdminJobStop = "admin.job.stop";
+    public const string AdminWslList = "admin.wsl.list";
+    public const string AdminWslShutdown = "admin.wsl.shutdown";
+    public const string AdminUpdatesList = "admin.updates.list";
+    public const string AdminServiceSchedule = "admin.service.schedule";
 
     /// <summary>Binary channel used for screen frames.</summary>
     public const int ScreenChannel = 1;
@@ -110,6 +161,12 @@ public static class Commands
 public static class ProtocolJson
 {
     public static readonly JsonSerializerOptions Options = new(JsonSerializerDefaults.Web);
+}
+
+/// <summary>Versions of the current release, compared by the dashboard to flag outdated agents.</summary>
+public static class Versions
+{
+    public const string Agent = "2.0.0";
 }
 
 /// <summary>Envelope for every JSON message. Binary data travels in its own frame kind.</summary>
@@ -178,15 +235,33 @@ public sealed class FrameChannel : IAsyncDisposable
 
     public FrameChannel(Stream stream) => _stream = stream;
 
-    public Task<Frame?> ReadAsync(CancellationToken cancellationToken = default) =>
-        FrameCodec.ReadAsync(_stream, cancellationToken);
+    /// <summary>Total bytes written on the wire (header included).</summary>
+    public long BytesWritten { get; private set; }
+
+    /// <summary>Total bytes read from the wire (header included).</summary>
+    public long BytesRead { get; private set; }
+
+    public async Task<Frame?> ReadAsync(CancellationToken cancellationToken = default)
+    {
+        var frame = await FrameCodec.ReadAsync(_stream, cancellationToken).ConfigureAwait(false);
+        if (frame is not null)
+        {
+            BytesRead += 5 + (frame.Json is not null
+                ? ApproximateSize(frame.Json)
+                : 4 + (frame.Data?.Length ?? 0));
+        }
+
+        return frame;
+    }
 
     public async Task WriteJsonAsync(Message message, CancellationToken cancellationToken = default)
     {
         await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            var before = _stream.CanSeek ? _stream.Position : 0;
             await FrameCodec.WriteJsonAsync(_stream, message, cancellationToken).ConfigureAwait(false);
+            BytesWritten += _stream.CanSeek ? _stream.Position - before : ApproximateSize(message);
         }
         finally
         {
@@ -200,12 +275,16 @@ public sealed class FrameChannel : IAsyncDisposable
         try
         {
             await FrameCodec.WriteBinaryAsync(_stream, channel, data, cancellationToken).ConfigureAwait(false);
+            BytesWritten += 5 + 4 + data.Length;
         }
         finally
         {
             _writeLock.Release();
         }
     }
+
+    private static long ApproximateSize(Message message) =>
+        5 + (message.Command?.Length ?? 0) + (message.Payload?.GetRawText().Length ?? 0) + 64;
 
     public async ValueTask DisposeAsync()
     {
@@ -218,11 +297,29 @@ internal static class FrameCodec
 {
     private const byte KindJson = 1;
     private const byte KindBinary = 2;
+    private const byte KindJsonBrotli = 3;
     private const int MaxFrameLength = 64 * 1024 * 1024;
+    private const int MinCompressLength = 512;
 
     public static async Task WriteJsonAsync(Stream stream, Message message, CancellationToken cancellationToken)
     {
         var payload = JsonSerializer.SerializeToUtf8Bytes(message, ProtocolJson.Options);
+        if (payload.Length >= MinCompressLength)
+        {
+            using var compressed = new MemoryStream();
+            await using (var brotli = new BrotliStream(compressed, CompressionLevel.Fastest, leaveOpen: true))
+            {
+                await brotli.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
+            }
+
+            var result = compressed.ToArray();
+            if (result.Length < payload.Length)
+            {
+                await WriteAsync(stream, KindJsonBrotli, result, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+        }
+
         await WriteAsync(stream, KindJson, payload, cancellationToken).ConfigureAwait(false);
     }
 
@@ -270,6 +367,17 @@ internal static class FrameCodec
                 var message = JsonSerializer.Deserialize<Message>(payload, ProtocolJson.Options)
                               ?? throw new InvalidDataException("Invalid JSON frame");
                 return new Frame { Json = message };
+
+            case KindJsonBrotli:
+                using (var compressed = new MemoryStream(payload))
+                using (var brotli = new BrotliStream(compressed, CompressionMode.Decompress))
+                using (var decompressed = new MemoryStream())
+                {
+                    await brotli.CopyToAsync(decompressed, cancellationToken).ConfigureAwait(false);
+                    var brotliMessage = JsonSerializer.Deserialize<Message>(decompressed.ToArray(), ProtocolJson.Options)
+                                        ?? throw new InvalidDataException("Invalid JSON frame");
+                    return new Frame { Json = brotliMessage };
+                }
 
             case KindBinary:
                 if (payload.Length < 4)

@@ -24,6 +24,12 @@ shell.Run "taskkill /IM @@EXE@@ /F", 0, True
 WScript.Sleep 1000
 
 If LCase(folder) <> LCase(target) Then
+    If fso.FileExists(target & "\@@EXE@@") Then
+        On Error Resume Next
+        fso.CopyFile target & "\@@EXE@@", target & "\RemoteAdmin.Client.previous.exe", True
+        On Error GoTo 0
+    End If
+
     For attempt = 1 To 5
         On Error Resume Next
         CopyContents folder, target
@@ -47,15 +53,9 @@ If LCase("@@EXE@@") <> LCase("RemoteAdmin.Client.exe") Then
     On Error GoTo 0
 End If
 
-@@HIDE_EXTRA@@Set lnk = shell.CreateShortcut(startup & "\@@SHORTCUT@@")
-lnk.TargetPath = wscriptExe
-lnk.Arguments = """" & keepAlive & """"
-lnk.WorkingDirectory = target
-lnk.WindowStyle = 7
-lnk.Description = "RemoteAdmin Client"
-lnk.Save
+@@HIDE_EXTRA@@@@AUTOSTART@@
 
-shell.Run """" & wscriptExe & """" & " " & """" & keepAlive & """", 0, False
+@@START_DELAY@@shell.Run """" & wscriptExe & """" & " " & """" & keepAlive & """", 0, False
 
 WScript.Echo "RemoteAdmin Client installe dans : " & target & vbCrLf & "Il demarre automatiquement a chaque ouverture de session."
 

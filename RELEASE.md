@@ -19,7 +19,7 @@
 ## Notes
 
 - Deploy the **same version** of the server and the agent together.
-- The agent package (`Argus.Client-2.0.0.zip`) contains a `client.pfx` identity: build a fresh package from the dashboard for each machine group instead of reusing it everywhere.
+- The release packages contain **no certificate and no configuration**: use **Build client…** in the dashboard to generate `client.json` and `client.pfx` for each machine group.
 - Configure a **PSK** before exposing the listener, and keep `server.pfx` safe - the agent pins its fingerprint.
 - Updating is recommended.
 
@@ -34,13 +34,14 @@ or by third parties using it. You are solely responsible for your deployment.
 
 | Asset | SHA-256 |
 |---|---|
-| `Argus.Server-2.0.0.zip` (dashboard) | `<SHA-256 a generer>` |
-| `Argus.Client-2.0.0.zip` (agent package) | `<SHA-256 a generer>` |
+| `Argus.Server-2.0.0.zip` (dashboard) | `394E9D6A3B037C56AC5E4EEA24ED10C432BCB58ED35BF84F48AD5471FFF732B1` |
+| `Argus.Client-2.0.0.zip` (agent package) | `90AFA1AB46D97A07E780D3D96102AF5E6E7687BCA5446F472F3C68C21D864CAE` |
 
 ## Quick start
 
 1. Unzip `Argus.Server-2.0.0.zip`, run `RemoteAdmin.Server.exe`, press **Start**.
-2. On the target machine, unzip `Argus.Client-2.0.0.zip` and double-click `install-client.vbs`.
-3. The machine appears in the dashboard.
+2. In the dashboard, open **Build client…**, set your hosts, and build the agent package.
+3. Copy the generated folder to the target machine and double-click `install-client.vbs`.
+4. The machine appears in the dashboard.
 
 > Use Argus only on machines you own or are responsible for.

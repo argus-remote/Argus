@@ -24,6 +24,10 @@ If fso.FileExists(startup & "\@@SHORTCUT@@") Then
     fso.DeleteFile startup & "\@@SHORTCUT@@", True
 End If
 
+On Error Resume Next
+shell.RegDelete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Argus Client"
+On Error GoTo 0
+
 For attempt = 1 To 10
     On Error Resume Next
     If fso.FolderExists(target) Then

@@ -10,7 +10,12 @@ internal static class Theme
     public static Color SurfaceAlt => IsDark ? Color.FromArgb(54, 54, 62) : SystemColors.ControlLight;
     public static Color TextColor => IsDark ? Color.FromArgb(232, 232, 238) : SystemColors.ControlText;
     public static Color MutedText => IsDark ? Color.FromArgb(158, 158, 170) : SystemColors.GrayText;
-    public static Color Accent => IsDark ? Color.FromArgb(0, 160, 210) : Color.FromArgb(0, 102, 153);
+
+    private static Color? _accent;
+
+    public static Color Accent => _accent ?? (IsDark ? Color.FromArgb(0, 160, 210) : Color.FromArgb(0, 102, 153));
+
+    public static void SetAccent(Color? accent) => _accent = accent;
     public static Color Border => IsDark ? Color.FromArgb(72, 72, 82) : SystemColors.ControlDark;
     public static Color InputBack => IsDark ? Color.FromArgb(24, 24, 28) : SystemColors.Window;
 

@@ -8,8 +8,28 @@ internal static class Program
     [DllImport("user32.dll")]
     private static extern bool SetProcessDPIAware();
 
+    private const int ProcessExtensionPointDisablePolicy = 6;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetProcessMitigationPolicy(int mitigationPolicy, ref uint buffer, IntPtr length);
+
+    /// <summary>Blocks AppInit_DLLs / extension-point injection where the OS allows it.</summary>
+    private static void ApplyProcessMitigations()
+    {
+        try
+        {
+            uint disableExtensionPoints = 1;
+            SetProcessMitigationPolicy(ProcessExtensionPointDisablePolicy, ref disableExtensionPoints, sizeof(uint));
+        }
+        catch
+        {
+            // Mitigations are best effort.
+        }
+    }
+
     private static async Task<int> Main(string[] args)
     {
+        ApplyProcessMitigations();
         if (args.Any(argument => string.Equals(argument, "--detach", StringComparison.OrdinalIgnoreCase)))
         {
             return Detach(args);
@@ -27,6 +47,7 @@ internal static class Program
 
         Console.Title = "RemoteAdmin Client";
         var config = AgentConfig.Load(args);
+        config.ProtectSecrets();
 
         Mutex? singleInstance = null;
         if (!string.IsNullOrWhiteSpace(config.Mutex))
@@ -58,6 +79,7 @@ internal static class Program
             };
 
             var endpointIndex = 0;
+            var failures = 0;
             while (!shutdown.IsCancellationRequested)
             {
                 var (host, port) = endpoints[endpointIndex % endpoints.Length];
@@ -66,6 +88,7 @@ internal static class Program
                 try
                 {
                     await using var connection = await ClientConnection.ConnectAsync(config, host, port, shutdown.Token);
+                    failures = 0;
                     Console.WriteLine($"[+] Connected to {host}:{port}");
                     await connection.RunAsync();
                     Console.WriteLine("[-] Disconnected");
@@ -79,11 +102,34 @@ internal static class Program
                     Console.WriteLine($"[-] {host}:{port} - {exception.Message}");
                 }
 
-                try
+                // Kill switch: a changed server certificate must stop the agent, not loop forever.
+                if (ClientConnection.ServerCertificateMismatch)
                 {
-                    await Task.Delay(reconnectDelay, shutdown.Token);
+                    Console.WriteLine("[!] The server certificate changed - agent stopped.");
+                    try
+                    {
+                        File.WriteAllText(
+                            Path.Combine(AppContext.BaseDirectory, "certificate-mismatch.txt"),
+                            $"The pinned server certificate did not match at {DateTime.Now:O}.{Environment.NewLine}" +
+                            "Update client.json with the new fingerprint only if the change is legitimate." + Environment.NewLine);
+                    }
+                    catch
+                    {
+                        // Marker file is best effort.
+                    }
+
+                    return 2;
                 }
-                catch (OperationCanceledException)
+
+                // Exponential backoff with jitter, capped at one minute.
+                failures++;
+                var backoff = reconnectDelay.TotalMilliseconds * Math.Pow(2, Math.Min(failures - 1, 5));
+                var jittered = Math.Min(backoff, 60_000) * (0.75 + Random.Shared.NextDouble() * 0.5);
+                if (await DelayUnlessNetworkChangeAsync(TimeSpan.FromMilliseconds(jittered), shutdown.Token))
+                {
+                    Console.WriteLine("[*] Network interface changed - reconnecting now.");
+                }
+                else if (shutdown.IsCancellationRequested)
                 {
                     break;
                 }
@@ -94,6 +140,39 @@ internal static class Program
         finally
         {
             singleInstance?.Dispose();
+        }
+    }
+
+    /// <summary>Waits for the delay, but wakes up early when a network interface changes.</summary>
+    private static async Task<bool> DelayUnlessNetworkChangeAsync(TimeSpan delay, CancellationToken shutdown)
+    {
+        using var networkChanged = new CancellationTokenSource();
+        void OnAddressChanged(object? sender, EventArgs args)
+        {
+            try
+            {
+                networkChanged.Cancel();
+            }
+            catch
+            {
+                // Already cancelled.
+            }
+        }
+
+        System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged += OnAddressChanged;
+        try
+        {
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(shutdown, networkChanged.Token);
+            await Task.Delay(delay, linked.Token);
+            return false;
+        }
+        catch (OperationCanceledException)
+        {
+            return !shutdown.IsCancellationRequested;
+        }
+        finally
+        {
+            System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged -= OnAddressChanged;
         }
     }
 

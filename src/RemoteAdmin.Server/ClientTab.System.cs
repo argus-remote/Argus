@@ -28,14 +28,27 @@ public sealed partial class ClientTab
         var sessions = new Button { Text = "Sessions…", Width = 90 };
         sessions.Click += (_, _) => ShowSessionsDialog();
 
-        var copyInfo = new Button { Text = "Copy info", Width = 80 };
-        copyInfo.Click += (_, _) =>
+        var copyInfo = new Button { Text = "Copy info", Width = 80 };        copyInfo.Click += (_, _) =>
         {
             if (_systemInfo.TextLength > 0)
             {
                 Clipboard.SetText(_systemInfo.Text);
             }
         };
+
+        var hosts = new Button { Text = "Hosts file", Width = 80 };
+        hosts.Click += (_, _) => OpenEditor(
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), @"drivers\etc\hosts"),
+            false);
+
+        var logoffSession = new Button { Text = "Log off session…", Width = 110 };
+        logoffSession.Click += (_, _) => _ = LogoffSessionAsync();
+
+        var license = new Button { Text = "License", Width = 70 };
+        license.Click += (_, _) => _ = ShowLicenseAsync();
+
+        var editEnv = new Button { Text = "Edit env var…", Width = 105 };
+        editEnv.Click += (_, _) => _ = EditEnvironmentVariableAsync();
 
         _powerDelay.DropDownStyle = ComboBoxStyle.DropDownList;
         _powerDelay.Items.AddRange(new object[] { "Now", "30 s", "60 s", "5 min" });
@@ -57,10 +70,13 @@ public sealed partial class ClientTab
         var cancel = new Button { Text = "Cancel shutdown", Width = 105 };
         cancel.Click += (_, _) => _ = PowerAsync("cancel", null);
 
+        var shutdownAt = new Button { Text = "Shutdown at…", Width = 105 };
+        shutdownAt.Click += (_, _) => _ = ScheduleShutdownAsync();
+
         toolbar.Controls.AddRange(new Control[]
         {
-            refresh, message, clipboard, environment, sessions, copyInfo,
-            _powerDelay, lockMachine, logoff, restart, shutdown, cancel
+            refresh, message, clipboard, environment, sessions, copyInfo, hosts, logoffSession, license, editEnv,
+            _powerDelay, lockMachine, logoff, restart, shutdown, shutdownAt, cancel
         });
 
         _systemInfo.Dock = DockStyle.Fill;
@@ -195,6 +211,125 @@ public sealed partial class ClientTab
                 new[] { "Name", "Value" },
                 environment.Variables.Select(variable => new[] { variable.Name, variable.Value }).ToArray());
             dialog.ShowDialog(FindForm());
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private async Task ScheduleShutdownAsync()
+    {
+        var value = PromptForm.Show(FindForm(), "Shut down at", "Time (HH:mm):", DateTime.Now.AddMinutes(5).ToString("HH:mm"));
+        if (!TimeOnly.TryParse(value, out var time))
+        {
+            return;
+        }
+
+        var now = DateTime.Now;
+        var target = now.Date.Add(time.ToTimeSpan());
+        if (target <= now)
+        {
+            target = target.AddDays(1);
+        }
+
+        var seconds = (int)(target - now).TotalSeconds;
+        if (MessageBox.Show(
+                FindForm(),
+                $"Shut down the target at {target:HH:mm} (in {seconds / 60} min)?",
+                "Shut down",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        try
+        {
+            await RequestAsync(Commands.Power, new { action = "shutdown", delaySeconds = seconds }, 15);
+            _systemInfo.Text += $"{Environment.NewLine}Shutdown scheduled at {target:HH:mm}.";
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private async Task EditEnvironmentVariableAsync()
+    {
+        var scope = PromptForm.Show(FindForm(), "Edit environment variable", "Scope (Machine or User):", "User");
+        if (scope is null)
+        {
+            return;
+        }
+
+        var name = PromptForm.Show(FindForm(), "Edit environment variable", "Variable name:");
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return;
+        }
+
+        var value = PromptForm.Show(FindForm(), "Edit environment variable", $"Value of {name}:");
+        if (value is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await RequestAsync(Commands.AdminEnvSet, new { scope, name, value }, 30);
+            _systemInfo.Text += $"{Environment.NewLine}Environment variable set: {scope}\\{name}";
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private async Task LogoffSessionAsync()
+    {
+        var value = PromptForm.Show(FindForm(), "Log off a session", "Session ID (see Sessions…):");
+        if (!int.TryParse(value, out var id))
+        {
+            return;
+        }
+
+        if (MessageBox.Show(
+                FindForm(),
+                $"Log off session {id}? Unsaved work in that session will be lost.",
+                "Log off session",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        try
+        {
+            await RequestAsync(Commands.AdminSessionLogoff, new { id }, 30);
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private async Task ShowLicenseAsync()
+    {
+        try
+        {
+            var response = await RequestAsync(Commands.AdminLicense, null, 15);
+            var license = response.As<LicenseInfoDto>();
+            MessageBox.Show(
+                FindForm(),
+                $"Product : {license?.ProductName}{Environment.NewLine}" +
+                $"Edition : {license?.Edition}{Environment.NewLine}" +
+                $"Version : {license?.DisplayVersion} (build {license?.Build}){Environment.NewLine}" +
+                $"Owner   : {license?.Owner}{Environment.NewLine}{Environment.NewLine}" +
+                "Product key: masked",
+                "Windows license",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
         }
         catch (Exception exception)
         {

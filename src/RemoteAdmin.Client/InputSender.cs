@@ -182,4 +182,100 @@ internal static class InputSender
         0x6F or // numpad divide
         0x90 or 0x91 or // num lock / scroll lock
         0xA3 or 0xA5;   // right control / right alt
+
+    // ---------------------------------------------------------------- touch
+
+    private const uint PointerFlagInRange = 0x00000002;
+    private const uint PointerFlagInContact = 0x00000004;
+    private const uint PointerFlagFirstButton = 0x00000010;
+    private const uint PointerFlagDown = 0x00010000;
+    private const uint PointerFlagUpdate = 0x00020000;
+    private const uint PointerFlagUp = 0x00040000;
+    private const uint TouchMaskContactArea = 0x00000001;
+    private const int PointerTypeTouch = 2;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PointerInfo
+    {
+        public int PointerType;
+        public uint PointerId;
+        public uint FrameId;
+        public uint PointerFlags;
+        public IntPtr SourceDevice;
+        public IntPtr TargetWindow;
+        public Point PixelLocation;
+        public Point HimetricLocation;
+        public Point PixelLocationRaw;
+        public Point HimetricLocationRaw;
+        public uint Time;
+        public uint HistoryCount;
+        public int InputData;
+        public uint KeyStates;
+        public ulong PerformanceCount;
+        public int ButtonChangeType;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PointerTouchInfo
+    {
+        public PointerInfo PointerInfo;
+        public uint TouchFlags;
+        public uint TouchMask;
+        public Rectangle Contact;
+        public Rectangle ContactRaw;
+        public uint Orientation;
+        public uint Pressure;
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool InitializeTouchInjection(uint maxCount, uint mode);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool InjectTouchInput(uint count, PointerTouchInfo[] contacts);
+
+    private static readonly object TouchLock = new();
+    private static bool _touchInitialized;
+
+    /// <summary>Injects a touch contact (down, move or up) at the given screen pixels.</summary>
+    public static void Touch(int x, int y, string action)
+    {
+        lock (TouchLock)
+        {
+            if (!_touchInitialized)
+            {
+                _touchInitialized = InitializeTouchInjection(10, 1); // TOUCH_FEEDBACK_DEFAULT
+                if (!_touchInitialized)
+                {
+                    throw new InvalidOperationException("Touch injection is not available on this machine.");
+                }
+            }
+
+            var info = new PointerTouchInfo
+            {
+                PointerInfo = new PointerInfo
+                {
+                    PointerType = PointerTypeTouch,
+                    PointerId = 1,
+                    PixelLocation = new Point(x, y),
+                    PixelLocationRaw = new Point(x, y),
+                    HimetricLocation = new Point(x, y),
+                    HimetricLocationRaw = new Point(x, y),
+                    PointerFlags = action switch
+                    {
+                        "down" => PointerFlagDown | PointerFlagInRange | PointerFlagInContact | PointerFlagFirstButton,
+                        "up" => PointerFlagUp | PointerFlagInRange,
+                        _ => PointerFlagUpdate | PointerFlagInRange | PointerFlagInContact | PointerFlagFirstButton
+                    }
+                },
+                TouchMask = TouchMaskContactArea,
+                Contact = new Rectangle(x - 2, y - 2, 4, 4),
+                ContactRaw = new Rectangle(x - 2, y - 2, 4, 4)
+            };
+
+            if (!InjectTouchInput(1, new[] { info }))
+            {
+                throw new InvalidOperationException("Touch injection failed: " + Marshal.GetLastWin32Error());
+            }
+        }
+    }
 }

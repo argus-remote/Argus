@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using RemoteAdmin.Shared;
 
@@ -325,6 +326,37 @@ internal static class ServiceManager
         finally
         {
             CloseServiceHandle(scManager);
+        }
+    }
+
+    public static void Create(string name, string displayName, string binaryPath, string startupType)
+    {
+        var start = startupType switch
+        {
+            "Automatic" => "auto",
+            "Disabled" => "disabled",
+            _ => "demand"
+        };
+        RunSc($"create \"{name}\" binPath= \"{binaryPath}\" start= {start} DisplayName= \"{displayName}\"");
+    }
+
+    public static void Delete(string name) => RunSc($"delete \"{name}\"");
+
+    private static void RunSc(string arguments)
+    {
+        var startInfo = new ProcessStartInfo("sc.exe", arguments)
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true
+        };
+        using var process = Process.Start(startInfo) ?? throw new InvalidOperationException("Could not start sc.exe");
+        var output = process.StandardOutput.ReadToEnd() + process.StandardError.ReadToEnd();
+        process.WaitForExit(30000);
+        if (process.ExitCode != 0)
+        {
+            throw new InvalidOperationException(output.Trim());
         }
     }
 

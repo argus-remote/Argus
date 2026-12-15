@@ -1,3 +1,6 @@
+using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
@@ -18,13 +21,20 @@ public sealed class MainForm : Form
     private readonly Button _settingsButton = new();
     private readonly Button _themeButton = new();
     private readonly TextBox _filter = new();
+    private readonly ComboBox _filterPresets = new();
+    private readonly CheckBox _groupByTag = new();
+    private readonly PictureBox _thumbnail = new();
+    private readonly Label _thumbnailStatus = new();
+    private bool _thumbnailBusy;
     private readonly ToolStripStatusLabel _serverStatus = new("Server stopped");
     private readonly ToolStripStatusLabel _clientCount = new("0 clients");
     private readonly ServerConfig _config;
     private readonly string _certificatePath;
     private readonly List<(AgentConnection Connection, ListViewItem Item)> _clientEntries = new();
     private X509Certificate2 _certificate;
+    private X509Certificate2? _clientAuthority;
     private AgentListener? _listener;
+    private TcpListener? _honeypot;
     private NotifyIcon? _trayIcon;
 
     public MainForm()
@@ -38,10 +48,16 @@ public sealed class MainForm : Form
         _config = ServerConfig.Load();
         _certificatePath = Path.Combine(AppContext.BaseDirectory, "server.pfx");
         _certificate = Certificates.LoadOrCreate(_certificatePath);
+        if (_config.UseClientCa)
+        {
+            _clientAuthority = LoadOrCreateAuthority();
+        }
 
         Theme.SetDark(_config.DarkTheme);
         BuildUi();
         Theme.Apply(this);
+        Localization.Translate(this);
+        AppendLog($"Server certificate expires on {_certificate.NotAfter:yyyy-MM-dd}.");
 
         Shown += (_, _) =>
         {
@@ -91,7 +107,11 @@ public sealed class MainForm : Form
     {
         if (_trayIcon is null)
         {
-            _trayIcon = new NotifyIcon { Text = "RemoteAdmin Server", Icon = SystemIcons.Application };
+            _trayIcon = new NotifyIcon
+            {
+                Text = "RemoteAdmin Server",
+                Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? SystemIcons.Application
+            };
             var menu = new ContextMenuStrip();
             menu.Items.Add("Open dashboard", null, (_, _) => RestoreFromTray());
             menu.Items.Add(new ToolStripSeparator());
@@ -160,41 +180,19 @@ public sealed class MainForm : Form
         _settingsButton.AutoSize = true;
         _settingsButton.Click += (_, _) => OpenSettings();
 
-        var buildClientButton = new Button { Text = "🛠  Build client…", AutoSize = true };
-        buildClientButton.Click += (_, _) =>
-        {
-            using var builder = new ClientBuilderForm(
-                (int)_port.Value,
-                _config.Psk,
-                Certificates.Fingerprint(_certificate),
-                fingerprint =>
-                {
-                    if (_config.AllowedClientFingerprints.Contains(fingerprint, StringComparer.OrdinalIgnoreCase))
-                    {
-                        return;
-                    }
+        var upnpButton = new Button { Text = "UPnP port", AutoSize = true };
+        upnpButton.Click += (_, _) => OpenPortUpnp();
 
-                    _config.AllowedClientFingerprints.Add(fingerprint);
-                    _config.Save();
-                    AppendLog($"Client certificate registered: {fingerprint[..16]}… (restart the listener to apply).");
-                });
-            builder.ShowDialog(this);
-        };
+        var buildClientButton = new Button { Text = "🛠  Build client…", AutoSize = true };
+        buildClientButton.Click += (_, _) => OpenClientBuilder();
 
         _themeButton.Text = "🌓  Theme";
         _themeButton.AutoSize = true;
-        _themeButton.Click += (_, _) =>
-        {
-            Theme.Toggle();
-            _config.DarkTheme = Theme.IsDark;
-            _config.Save();
-            Theme.Apply(this);
-            RefreshServerStatus();
-        };
+        _themeButton.Click += (_, _) => ToggleTheme();
 
         toolbar.Controls.AddRange(new Control[]
         {
-            portLabel, _port, _startButton, _stopButton, _settingsButton, buildClientButton, _themeButton
+            portLabel, _port, _startButton, _stopButton, _settingsButton, buildClientButton, _themeButton, upnpButton
         });
         Controls.Add(toolbar);
 
@@ -219,6 +217,31 @@ public sealed class MainForm : Form
         _filter.Width = 200;
         _filter.PlaceholderText = "machine, user, address…";
         _filter.TextChanged += (_, _) => ApplyFilter();
+        _filter.KeyDown += (_, eventArgs) =>
+        {
+            if (eventArgs.KeyCode == Keys.Enter)
+            {
+                eventArgs.SuppressKeyPress = true;
+                RememberFilter(_filter.Text);
+            }
+        };
+
+        _filterPresets.Width = 160;
+        _filterPresets.DropDownStyle = ComboBoxStyle.DropDownList;
+        _filterPresets.SelectedIndexChanged += (_, _) =>
+        {
+            if (_filterPresets.SelectedItem is string preset)
+            {
+                _filter.Text = preset;
+                ApplyFilter();
+            }
+        };
+        LoadFilterPresets();
+
+        _groupByTag.Text = "Group by tag";
+        _groupByTag.AutoSize = true;
+        _groupByTag.Padding = new Padding(8, 6, 0, 0);
+        _groupByTag.CheckedChanged += (_, _) => ApplyFilter();
 
         var openButton = new Button { Text = "Open", Width = 70, Margin = new Padding(8, 0, 4, 0) };
         openButton.Click += (_, _) => OpenSelectedClient();
@@ -238,16 +261,47 @@ public sealed class MainForm : Form
         var exportButton = new Button { Text = "Export CSV", Width = 90, Margin = new Padding(4, 0, 4, 0) };
         exportButton.Click += (_, _) => ExportClients();
 
+        var exportLogButton = new Button { Text = "Export log", Width = 90, Margin = new Padding(4, 0, 4, 0) };
+        exportLogButton.Click += (_, _) => ExportServerLog();
+
         actions.Controls.AddRange(new Control[]
         {
-            filterLabel, _filter, openButton, disconnectButton, removeButton, uninstallButton, copyButton, exportButton
+            filterLabel, _filter, _filterPresets, _groupByTag, openButton, disconnectButton, removeButton, uninstallButton, copyButton, exportButton, exportLogButton
         });
         _clientsPage.Controls.Add(actions);
+
+        KeyPreview = true;
+        KeyDown += (_, eventArgs) =>
+        {
+            if (eventArgs.KeyCode == Keys.F5)
+            {
+                ApplyFilter();
+                eventArgs.Handled = true;
+            }
+            else if (eventArgs.Control && eventArgs.KeyCode == Keys.F)
+            {
+                _filter.Focus();
+                _filter.SelectAll();
+                eventArgs.Handled = true;
+            }
+            else if (eventArgs.Control && eventArgs.KeyCode == Keys.K)
+            {
+                ShowCommandPalette();
+                eventArgs.Handled = true;
+            }
+            else if (eventArgs.KeyCode == Keys.Escape && _filter.Focused)
+            {
+                _filter.Clear();
+                ApplyFilter();
+                eventArgs.Handled = true;
+            }
+        };
 
         _clients.View = View.Details;
         _clients.FullRowSelect = true;
         _clients.GridLines = true;
         _clients.HideSelection = false;
+        _clients.ShowItemToolTips = true;
         _clients.BorderStyle = BorderStyle.None;
         _clients.Dock = DockStyle.Fill;
         _clients.Columns.Add("Machine", 180);
@@ -257,6 +311,8 @@ public sealed class MainForm : Form
         _clients.Columns.Add("Version", 70);
         _clients.Columns.Add("Admin", 55);
         _clients.Columns.Add("Connected", 110);
+        _clients.Columns.Add("Tag", 70);
+        _clients.Columns.Add("Note", 140);
         _clients.DoubleClick += (_, _) => OpenSelectedClient();
 
         var clientMenu = new ContextMenuStrip();
@@ -267,11 +323,53 @@ public sealed class MainForm : Form
         clientMenu.Items.Add("Disconnect", null, (_, _) => DisconnectSelected());
         clientMenu.Items.Add("Remove from list", null, (_, _) => RemoveSelected());
         clientMenu.Items.Add("Uninstall client from target…", null, (_, _) => UninstallSelected());
+        clientMenu.Items.Add("Update agent…", null, (_, _) => _ = UpdateSelectedAgentAsync());
+        clientMenu.Items.Add("Edit tag / note…", null, (_, _) => EditSelectedMeta());
+        clientMenu.Items.Add("Revoke certificate", null, (_, _) => RevokeSelectedCertificate());
         _clients.ContextMenuStrip = clientMenu;
+        _clients.SelectedIndexChanged += (_, _) => _ = RefreshThumbnailAsync();
+
+        var thumbnailPanel = new Panel { Dock = DockStyle.Bottom, Height = 150 };
+        _thumbnail.Dock = DockStyle.Fill;
+        _thumbnail.SizeMode = PictureBoxSizeMode.Zoom;
+        _thumbnail.BackColor = Color.Black;
+        _thumbnailStatus.Dock = DockStyle.Bottom;
+        _thumbnailStatus.Height = 20;
+        _thumbnailStatus.TextAlign = ContentAlignment.MiddleLeft;
+        _thumbnailStatus.Padding = new Padding(6, 0, 0, 0);
+        _thumbnailStatus.Tag = "muted";
+        thumbnailPanel.Controls.Add(_thumbnail);
+        thumbnailPanel.Controls.Add(_thumbnailStatus);
+        _clientsPage.Controls.Add(thumbnailPanel);
 
         var tabMenu = new ContextMenuStrip();
+        tabMenu.Items.Add("Pin tab", null, (_, _) => PinTab(_tabs.SelectedTab));
+        tabMenu.Items.Add("Move left", null, (_, _) => MoveTab(_tabs.SelectedTab, -1));
+        tabMenu.Items.Add("Move right", null, (_, _) => MoveTab(_tabs.SelectedTab, 1));
+        tabMenu.Items.Add(new ToolStripSeparator());
+        tabMenu.Items.Add("Detach tab", null, (_, _) => DetachTab(_tabs.SelectedTab));
+        tabMenu.Items.Add("Duplicate tab", null, (_, _) => DuplicateTab(_tabs.SelectedTab));
+        tabMenu.Items.Add(new ToolStripSeparator());
         tabMenu.Items.Add("Close tab", null, (_, _) => CloseTab(_tabs.SelectedTab));
         _tabs.ContextMenuStrip = tabMenu;
+        _tabs.KeyDown += (_, eventArgs) =>
+        {
+            if (!eventArgs.Control || !eventArgs.Shift)
+            {
+                return;
+            }
+
+            if (eventArgs.KeyCode == Keys.Left)
+            {
+                MoveTab(_tabs.SelectedTab, -1);
+                eventArgs.Handled = true;
+            }
+            else if (eventArgs.KeyCode == Keys.Right)
+            {
+                MoveTab(_tabs.SelectedTab, 1);
+                eventArgs.Handled = true;
+            }
+        };
         _tabs.MouseDown += (_, eventArgs) =>
         {
             if (eventArgs.Button != MouseButtons.Middle)
@@ -319,7 +417,12 @@ public sealed class MainForm : Form
         try
         {
             _clients.Items.Clear();
-            foreach (var (_, item) in _clientEntries)
+            var entries = _groupByTag.Checked
+                ? _clientEntries
+                    .OrderBy(entry => ClientMetaStore.Get(entry.Connection.Hello?.Name ?? "").Tag, StringComparer.OrdinalIgnoreCase)
+                    .ThenBy(entry => entry.Item.Text, StringComparer.OrdinalIgnoreCase)
+                : (IEnumerable<(AgentConnection Connection, ListViewItem Item)>)_clientEntries;
+            foreach (var (_, item) in entries)
             {
                 if (text.Length == 0
                     || item.Text.Contains(text, StringComparison.OrdinalIgnoreCase)
@@ -333,6 +436,52 @@ public sealed class MainForm : Form
         finally
         {
             _clients.EndUpdate();
+        }
+    }
+
+    private void LoadFilterPresets()
+    {
+        try
+        {
+            var path = Path.Combine(AppContext.BaseDirectory, "filters.txt");
+            if (!File.Exists(path))
+            {
+                return;
+            }
+
+            foreach (var line in File.ReadAllLines(path).Where(line => line.Trim().Length > 0).Distinct())
+            {
+                _filterPresets.Items.Add(line.Trim());
+            }
+        }
+        catch
+        {
+            // Presets are best effort.
+        }
+    }
+
+    private void RememberFilter(string text)
+    {
+        text = text.Trim();
+        if (text.Length == 0)
+        {
+            return;
+        }
+
+        if (!_filterPresets.Items.Contains(text))
+        {
+            _filterPresets.Items.Add(text);
+        }
+
+        try
+        {
+            File.WriteAllLines(
+                Path.Combine(AppContext.BaseDirectory, "filters.txt"),
+                _filterPresets.Items.Cast<object>().Select(item => item.ToString() ?? ""));
+        }
+        catch
+        {
+            // Presets are best effort.
         }
     }
 
@@ -350,6 +499,40 @@ public sealed class MainForm : Form
         {
             _serverStatus.Text = $"Listening on port {_port.Value}";
             _serverStatus.ForeColor = Theme.IsDark ? Color.LightGreen : Color.DarkGreen;
+            var days = (_certificate.NotAfter - DateTime.Now).TotalDays;
+            if (days < 30)
+            {
+                _serverStatus.Text += $" - certificate expires in {Math.Max(0, (int)days)} day(s)";
+                _serverStatus.ForeColor = Color.OrangeRed;
+            }
+        }
+    }
+
+    private void OpenPortUpnp()
+    {
+        try
+        {
+            var natType = Type.GetTypeFromProgID("HNetCfg.NATUPnP")
+                          ?? throw new InvalidOperationException("UPnP is not available on this machine.");
+            dynamic nat = Activator.CreateInstance(natType)!;
+            dynamic? mappings = nat.StaticPortMappingCollection;
+            if (mappings is null)
+            {
+                throw new InvalidOperationException(
+                    "UPnP is not enabled on the router (or not supported). Open the port manually in the box settings.");
+            }
+
+            var port = (int)_port.Value;
+            var local = System.Net.Dns.GetHostAddresses(System.Net.Dns.GetHostName())
+                            .FirstOrDefault(address => address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+                        ?? throw new InvalidOperationException("No local IPv4 address found.");
+            mappings.Add(port, "TCP", port, local.ToString(), true, "RemoteAdmin Server");
+            AppendLog($"UPnP: external port {port} mapped to {local}:{port}.");
+            AuditLog.Write("upnp.open", $"{port} -> {local}");
+        }
+        catch (Exception exception)
+        {
+            MessageBox.Show(this, exception.Message, "UPnP", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
     }
 
@@ -364,12 +547,35 @@ public sealed class MainForm : Form
         var previousPort = _config.Port;
         var previousPsk = _config.Psk;
         var previousStartWithWindows = _config.StartWithWindows;
+        var previousClients = _config.AllowedClientFingerprints.ToArray();
+        var previousUseCa = _config.UseClientCa;
+        var previousHttpPort = _config.HttpPort;
+        var previousHoneypotPort = _config.HoneypotPort;
+        var previousRevoked = _config.RevokedClientFingerprints.ToArray();
 
         _config.Port = dialog.Port;
+        _config.HttpPort = dialog.HttpPort;
+        _config.HoneypotPort = dialog.HoneypotPort;
+        var previousLanguage = _config.Language;
+        _config.Language = dialog.Language;
+        _config.AccentColor = dialog.AccentColor;
         _config.Psk = dialog.Psk;
         _config.AutoStart = dialog.AutoStart;
         _config.OpenOnConnect = dialog.OpenOnConnect;
         _config.StartWithWindows = dialog.StartWithWindows;
+        _config.StrictVersions = dialog.StrictVersions;
+        _config.ReadOnly = dialog.ReadOnly;
+        RoleContext.ReadOnly = _config.ReadOnly;
+        _config.UseClientCa = dialog.UseClientCa;
+        if (_config.UseClientCa && _clientAuthority is null)
+        {
+            _clientAuthority = LoadOrCreateAuthority();
+        }
+
+        _config.AllowedClientFingerprints = dialog.AllowedClientFingerprints.ToList();
+        _config.RevokedClientFingerprints = dialog.RevokedClientFingerprints.ToList();
+        _config.DashboardPasswordHash = dialog.DashboardPasswordHash;
+        _config.DashboardTotpSecret = dialog.DashboardTotpSecret;
         _config.Save();
         _port.Value = Math.Clamp(dialog.Port, 1, 65535);
 
@@ -379,7 +585,14 @@ public sealed class MainForm : Form
         }
 
         var listenerNeedsRestart = _listener is not null
-            && (dialog.RegenerateCertificate || dialog.Port != previousPort || dialog.Psk != previousPsk);
+            && (dialog.RegenerateCertificate
+                || dialog.Port != previousPort
+                || dialog.HttpPort != previousHttpPort
+                || dialog.HoneypotPort != previousHoneypotPort
+                || dialog.Psk != previousPsk
+                || previousUseCa != _config.UseClientCa
+                || !previousRevoked.SequenceEqual(_config.RevokedClientFingerprints, StringComparer.OrdinalIgnoreCase)
+                || !previousClients.SequenceEqual(_config.AllowedClientFingerprints, StringComparer.OrdinalIgnoreCase));
 
         if (dialog.RegenerateCertificate)
         {
@@ -407,6 +620,11 @@ public sealed class MainForm : Form
             StopServer();
             MessageBox.Show(this, "Settings changed: the server was stopped. Press Start to listen again.", "Settings applied", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
+
+        if (!string.Equals(previousLanguage, _config.Language, StringComparison.OrdinalIgnoreCase))
+        {
+            MessageBox.Show(this, "Language change applies after restarting the dashboard.", "Language", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
     }
 
     private static bool PskMatches(string? expected, string? provided)
@@ -421,9 +639,18 @@ public sealed class MainForm : Form
             return false;
         }
 
-        return CryptographicOperations.FixedTimeEquals(
-            Encoding.UTF8.GetBytes(expected),
-            Encoding.UTF8.GetBytes(provided));
+        var expectedBytes = Encoding.UTF8.GetBytes(expected);
+        var providedBytes = Encoding.UTF8.GetBytes(provided);
+        try
+        {
+            return CryptographicOperations.FixedTimeEquals(expectedBytes, providedBytes);
+        }
+        finally
+        {
+            // Do not leave the secret in memory longer than needed.
+            CryptographicOperations.ZeroMemory(expectedBytes);
+            CryptographicOperations.ZeroMemory(providedBytes);
+        }
     }
 
     private void ApplyStartupShortcut(bool showError)
@@ -448,25 +675,163 @@ public sealed class MainForm : Form
         }
     }
 
+    /// <summary>Remembers hello nonces for a few minutes so a captured Hello cannot be replayed.</summary>
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> SeenNonces = new();
+
+    private static bool AcceptNonce(string nonce)
+    {
+        if (string.IsNullOrEmpty(nonce))
+        {
+            return true; // older agents do not send one
+        }
+
+        var now = Environment.TickCount64;
+        foreach (var entry in SeenNonces)
+        {
+            if (now - entry.Value > 600_000)
+            {
+                SeenNonces.TryRemove(entry.Key, out _);
+            }
+        }
+
+        return SeenNonces.TryAdd(nonce, now);
+    }
+
+    private static string ClientAuthorityPath => Path.Combine(AppContext.BaseDirectory, "client-ca.pfx");
+
+    /// <summary>Loads the internal client CA, creating it on first use.</summary>
+    private static X509Certificate2 LoadOrCreateAuthority()
+    {
+        if (File.Exists(ClientAuthorityPath))
+        {
+            return new X509Certificate2(ClientAuthorityPath, (string?)null, X509KeyStorageFlags.Exportable);
+        }
+
+        var authority = Certificates.CreateCertificateAuthority();
+        File.WriteAllBytes(ClientAuthorityPath, authority.Export(X509ContentType.Pfx));
+        return authority;
+    }
+
+    /// <summary>Decoy port: any connection is logged (and audited), nothing is answered.</summary>
+    private void StartHoneypot(int port)
+    {
+        if (port <= 0)
+        {
+            return;
+        }
+
+        try
+        {
+            _honeypot = new TcpListener(IPAddress.Any, port);
+            _honeypot.Start();
+            _ = Task.Run(() => HoneypotLoopAsync(_honeypot));
+            AppendLog($"Honeypot listening on port {port}.");
+        }
+        catch (Exception exception)
+        {
+            AppendLog("Honeypot unavailable: " + exception.Message);
+        }
+    }
+
+    private async Task HoneypotLoopAsync(TcpListener listener)
+    {
+        while (true)
+        {
+            TcpClient client;
+            try
+            {
+                client = await listener.AcceptTcpClientAsync();
+            }
+            catch
+            {
+                break;
+            }
+
+            try
+            {
+                var address = client.Client.RemoteEndPoint?.ToString() ?? "unknown";
+                AppendLog($"⚠ Honeypot hit from {address}.");
+                AuditLog.Write("honeypot", address);
+            }
+            catch
+            {
+                // Ignore and close.
+            }
+            finally
+            {
+                client.Close();
+            }
+        }
+    }
+
     private void StartServer()
     {
         try
         {
-            var psk = _config.Psk;
             var allowedClients = _config.AllowedClientFingerprints.ToArray();
+            var revokedClients = _config.RevokedClientFingerprints.ToArray();
+            var authority = _clientAuthority;
+            Func<X509Certificate2, bool>? clientValidator = null;
+            if (authority is not null || allowedClients.Length > 0)
+            {
+                clientValidator = certificate =>
+                {
+                    var fingerprint = Certificates.Fingerprint(certificate);
+                    if (revokedClients.Any(revoked =>
+                            string.Equals(revoked, fingerprint, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        return false;
+                    }
+
+                    if (authority is not null && Certificates.ChainsTo(certificate, authority))
+                    {
+                        return true;
+                    }
+
+                    if (allowedClients.Length == 0)
+                    {
+                        return false;
+                    }
+
+                    return allowedClients.Any(allowed =>
+                        string.Equals(allowed, fingerprint, StringComparison.OrdinalIgnoreCase));
+                };
+            }
+
             _listener = new AgentListener(
                 _certificate,
-                hello => PskMatches(psk, hello.Psk),
-                allowedClients.Length == 0
-                    ? null
-                    : certificate =>
+                hello =>
+                {
+                    if (_config.StrictVersions && !string.Equals(hello.Version, Versions.Agent, StringComparison.OrdinalIgnoreCase))
                     {
-                        var fingerprint = Certificates.Fingerprint(certificate);
-                        return allowedClients.Any(allowed =>
-                            string.Equals(allowed, fingerprint, StringComparison.OrdinalIgnoreCase));
-                    });
+                        AppendLog($"Agent {hello.Name} rejected: version {hello.Version} (expected {Versions.Agent}).");
+                        return false;
+                    }
+
+                    if (!AcceptNonce(hello.Nonce))
+                    {
+                        AppendLog($"Agent {hello.Name} rejected: replayed nonce.");
+                        return false;
+                    }
+
+                    return PskMatches(_config.Psk, hello.Psk);
+                },
+                clientValidator);
             _listener.AgentConnected += OnAgentConnected;
             _listener.Start((int)_port.Value);
+            StartHoneypot(_config.HoneypotPort);
+            if (_config.HttpPort > 0)
+            {
+                try
+                {
+                    _listener.StartWebSocket(_config.HttpPort);
+                    AppendLog($"WebSocket (HTTP) listener on port {_config.HttpPort}.");
+                }
+                catch (Exception exception)
+                {
+                    AppendLog($"WebSocket listener unavailable: {exception.Message}");
+                }
+            }
 
             _config.Port = (int)_port.Value;
             _config.Save();
@@ -487,6 +852,8 @@ public sealed class MainForm : Form
     {
         var listener = _listener;
         _listener = null;
+        _honeypot?.Stop();
+        _honeypot = null;
         if (listener is not null)
         {
             try
@@ -522,16 +889,47 @@ public sealed class MainForm : Form
 
             var hello = connection.Hello!;
             var item = new ListViewItem(hello.Name) { Tag = connection };
+            if (!string.Equals(hello.Version, Versions.Agent, StringComparison.OrdinalIgnoreCase))
+            {
+                item.ToolTipText = $"Agent version {hello.Version} (latest {Versions.Agent})";
+            }
+            else
+            {
+                item.ToolTipText = hello.Elevated ? "Elevated agent" : "Standard agent";
+            }
+
+            item.ToolTipText += hello.Verified ? " - binary verified" : " - BINARY NOT VERIFIED";
             item.SubItems.Add(hello.User);
             item.SubItems.Add(connection.RemoteAddress);
             item.SubItems.Add(hello.Os);
             item.SubItems.Add(hello.Version);
             item.SubItems.Add(hello.Elevated ? "yes" : "");
             item.SubItems.Add(DateTime.Now.ToString("HH:mm:ss"));
+            var meta = ClientMetaStore.Get(hello.Name);
+            item.Text = ClientPrefix(meta, hello) + hello.Name;
+            item.SubItems.Add(meta.Tag);
+            item.SubItems.Add(meta.Note);
+            if (ClientMetaForm.ParseColor(meta.Color) is { } metaColor)
+            {
+                item.ForeColor = metaColor;
+            }
             _clientEntries.Add((connection, item));
             ApplyFilter();
             UpdateClientCount();
             AppendLog($"{hello.Name} ({hello.User}) connected from {connection.RemoteAddress}.");
+            if (KnownAddressStore.Add(hello.Name, connection.RemoteAddress))
+            {
+                var known = KnownAddressStore.Get(hello.Name).Where(address => !string.Equals(address, connection.RemoteAddress, StringComparison.OrdinalIgnoreCase));
+                AppendLog($"⚠ {hello.Name} connected from a NEW address: {connection.RemoteAddress} (previously: {string.Join(", ", known)}).");
+                _trayIcon?.ShowBalloonTip(5000, "New connection address", $"{hello.Name}: {connection.RemoteAddress}", ToolTipIcon.Warning);
+            }
+
+            AuditLog.Write("agent.connect", $"{hello.Name} ({hello.User}) from {connection.RemoteAddress}");
+            _ = CheckDiskAlertsAsync(connection, hello.Name);
+            if (_trayIcon is not null)
+            {
+                _trayIcon.ShowBalloonTip(3000, "Client connected", $"{hello.Name} ({hello.User}) is online.", ToolTipIcon.Info);
+            }
 
             connection.Closed += _ =>
             {
@@ -547,9 +945,14 @@ public sealed class MainForm : Form
                         return;
                     }
 
-                    item.SubItems[5].Text = "disconnected";
+                    item.SubItems[6].Text = "disconnected";
                     item.ForeColor = Color.Gray;
                     AppendLog($"{hello.Name} disconnected.");
+                    AuditLog.Write("agent.disconnect", hello.Name);
+                    if (_trayIcon is not null)
+                    {
+                        _trayIcon.ShowBalloonTip(3000, "Client disconnected", hello.Name, ToolTipIcon.Warning);
+                    }
                 });
             };
 
@@ -558,6 +961,215 @@ public sealed class MainForm : Form
                 OpenClientTab(connection);
             }
         });
+    }
+
+    /// <summary>Captures one small screen frame for the selected client, unless a dashboard tab is open for it.</summary>
+    private async Task RefreshThumbnailAsync()
+    {
+        if (_thumbnailBusy)
+        {
+            return;
+        }
+
+        if (_clients.SelectedItems.Count == 0 || _clients.SelectedItems[0].Tag is not AgentConnection connection || connection.IsClosed)
+        {
+            SetThumbnail(null, "");
+            return;
+        }
+
+        if (_tabs.TabPages.Cast<TabPage>().Any(page => ReferenceEquals(page.Tag, connection)))
+        {
+            SetThumbnail(null, "Dashboard tab open for this client - close it to see a preview.");
+            return;
+        }
+
+        _thumbnailBusy = true;
+        try
+        {
+            var frame = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+            void OnBinary(int channel, byte[] data)
+            {
+                if (channel == Commands.ScreenChannel && data.Length > 0)
+                {
+                    frame.TrySetResult(data);
+                }
+            }
+
+            connection.BinaryReceived += OnBinary;
+            try
+            {
+                await connection.RequestAsync(
+                    Commands.ScreenStart,
+                    new { monitor = 0, maxWidth = 640, quality = 30, fps = 1 },
+                    TimeSpan.FromSeconds(10));
+                var jpeg = await frame.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                using var stream = new MemoryStream(jpeg);
+                var image = Image.FromStream(stream);
+                if (_clients.SelectedItems.Count > 0 && ReferenceEquals(_clients.SelectedItems[0].Tag, connection))
+                {
+                    SetThumbnail(image, $"{connection.Hello?.Name} - live preview");
+                }
+                else
+                {
+                    image.Dispose();
+                }
+            }
+            finally
+            {
+                connection.BinaryReceived -= OnBinary;
+                try
+                {
+                    await connection.RequestAsync(Commands.ScreenStop, null, TimeSpan.FromSeconds(3));
+                }
+                catch
+                {
+                    // The connection may have gone.
+                }
+            }
+        }
+        catch (Exception exception)
+        {
+            SetThumbnail(null, "Preview unavailable: " + exception.Message);
+        }
+        finally
+        {
+            _thumbnailBusy = false;
+        }
+    }
+
+    private void SetThumbnail(Image? image, string status)
+    {
+        var previous = _thumbnail.Image;
+        _thumbnail.Image = image;
+        previous?.Dispose();
+        _thumbnailStatus.Text = status;
+    }
+
+    /// <summary>Captures one small screen frame from the agent (screen stream started then stopped).</summary>
+    private static async Task<Image?> CaptureThumbnailAsync(AgentConnection connection, int maxWidth = 640, int quality = 30)
+    {
+        if (connection.IsClosed)
+        {
+            return null;
+        }
+
+        var frame = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        void OnBinary(int channel, byte[] data)
+        {
+            if (channel == Commands.ScreenChannel && data.Length > 0)
+            {
+                frame.TrySetResult(data);
+            }
+        }
+
+        connection.BinaryReceived += OnBinary;
+        try
+        {
+            await connection.RequestAsync(
+                Commands.ScreenStart,
+                new { monitor = 0, maxWidth, quality, fps = 1 },
+                TimeSpan.FromSeconds(10));
+            var jpeg = await frame.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            using var stream = new MemoryStream(jpeg);
+            return Image.FromStream(stream);
+        }
+        finally
+        {
+            connection.BinaryReceived -= OnBinary;
+            try
+            {
+                await connection.RequestAsync(Commands.ScreenStop, null, TimeSpan.FromSeconds(3));
+            }
+            catch
+            {
+                // The connection may have gone.
+            }
+        }
+    }
+
+    /// <summary>Window with one live-capture tile per connected client.</summary>
+    private void ShowScreensWall()
+    {
+        var wall = new Form
+        {
+            Text = "Screens",
+            Size = new Size(1000, 700),
+            StartPosition = FormStartPosition.CenterScreen
+        };
+
+        var refresh = new Button { Text = "Refresh all", Dock = DockStyle.Top, Height = 30 };
+        var panel = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoScroll = true,
+            Padding = new Padding(6)
+        };
+
+        var tiles = new List<(AgentConnection Connection, PictureBox Picture)>();
+        foreach (var (connection, _) in _clientEntries)
+        {
+            var tile = new Panel { Size = new Size(210, 150), Margin = new Padding(4) };
+            var picture = new PictureBox
+            {
+                Dock = DockStyle.Fill,
+                SizeMode = PictureBoxSizeMode.Zoom,
+                BackColor = Color.Black
+            };
+            var label = new Label
+            {
+                Dock = DockStyle.Bottom,
+                Height = 20,
+                Text = connection.Hello?.Name ?? "client"
+            };
+            tile.Controls.Add(picture);
+            tile.Controls.Add(label);
+            panel.Controls.Add(tile);
+            tiles.Add((connection, picture));
+        }
+
+        refresh.Click += async (_, _) =>
+        {
+            refresh.Enabled = false;
+            try
+            {
+                foreach (var (connection, picture) in tiles)
+                {
+                    if (connection.IsClosed
+                        || _tabs.TabPages.Cast<TabPage>().Any(page => ReferenceEquals(page.Tag, connection)))
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        var image = await CaptureThumbnailAsync(connection, 320, 25);
+                        if (image is not null && !wall.IsDisposed)
+                        {
+                            var previous = picture.Image;
+                            picture.Image = image;
+                            previous?.Dispose();
+                        }
+                        else
+                        {
+                            image?.Dispose();
+                        }
+                    }
+                    catch
+                    {
+                        // Skip a client that cannot be captured.
+                    }
+                }
+            }
+            finally
+            {
+                refresh.Enabled = true;
+            }
+        };
+
+        wall.Controls.Add(panel);
+        wall.Controls.Add(refresh);
+        wall.Show(this);
+        refresh.PerformClick();
     }
 
     private void OpenSelectedClient()
@@ -631,6 +1243,22 @@ public sealed class MainForm : Form
         File.WriteAllLines(dialog.FileName, lines);
     }
 
+    private void ExportServerLog()
+    {
+        using var dialog = new SaveFileDialog
+        {
+            Filter = "Text file|*.txt|Log file|*.log",
+            FileName = $"remoteadmin-{DateTime.Now:yyyyMMdd-HHmmss}.log"
+        };
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+        {
+            return;
+        }
+
+        File.WriteAllText(dialog.FileName, _serverLog.Text);
+        AppendLog($"Activity log exported to {Path.GetFileName(dialog.FileName)}.");
+    }
+
     private static string Csv(string value) => "\"" + value.Replace("\"", "\"\"") + "\"";
 
     private void DisconnectSelected()
@@ -686,6 +1314,12 @@ public sealed class MainForm : Form
         }
 
         var name = connection.Hello?.Name ?? "client";
+        if (RoleContext.ReadOnly)
+        {
+            MessageBox.Show(this, "Read-only mode: uninstall is blocked.", "Read-only", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
         if (MessageBox.Show(
                 this,
                 $"Uninstall the RemoteAdmin client from {name}?{Environment.NewLine}{Environment.NewLine}" +
@@ -700,6 +1334,7 @@ public sealed class MainForm : Form
         try
         {
             await connection.RequestAsync(Commands.SelfUninstall, timeout: TimeSpan.FromSeconds(10));
+            AuditLog.Write("agent.uninstall", name);
             AppendLog($"Uninstall requested on {name}.");
             _clientEntries.RemoveAll(entry => ReferenceEquals(entry.Connection, connection));
             ApplyFilter();
@@ -709,6 +1344,409 @@ public sealed class MainForm : Form
         {
             MessageBox.Show(this, exception.Message, "Uninstall failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
+    }
+
+    private void EditSelectedMeta()
+    {
+        if (_clients.SelectedItems.Count == 0 || _clients.SelectedItems[0].Tag is not AgentConnection connection)
+        {
+            return;
+        }
+
+        var name = connection.Hello?.Name ?? "client";
+        var meta = ClientMetaStore.Get(name);
+        using var dialog = new ClientMetaForm(name, meta.Tag, meta.Note, meta.Color, meta.Favorite);
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+        {
+            return;
+        }
+
+        ClientMetaStore.Set(name, dialog.Note, dialog.TagText, dialog.Color, dialog.Favorite);
+        var item = _clients.SelectedItems[0];
+        item.SubItems[7].Text = dialog.TagText;
+        item.SubItems[8].Text = dialog.Note;
+        item.ForeColor = ClientMetaForm.ParseColor(dialog.Color) ?? _clients.ForeColor;
+        item.Text = ClientPrefix(ClientMetaStore.Get(name), connection.Hello) + name;
+        ApplyFilter();
+    }
+
+    private void OpenClientBuilder()
+    {
+        using var builder = new ClientBuilderForm(
+            (int)_port.Value,
+            _config.Psk,
+            Certificates.Fingerprint(_certificate),
+            fingerprint =>
+            {
+                if (_config.AllowedClientFingerprints.Contains(fingerprint, StringComparer.OrdinalIgnoreCase))
+                {
+                    return;
+                }
+
+                _config.AllowedClientFingerprints.Add(fingerprint);
+                _config.Save();
+                AppendLog($"Client certificate registered: {fingerprint[..16]}… (restart the listener to apply).");
+            },
+            _config.UseClientCa ? _clientAuthority : null);
+        builder.ShowDialog(this);
+    }
+
+    private void ToggleTheme()
+    {
+        Theme.Toggle();
+        _config.DarkTheme = Theme.IsDark;
+        _config.Save();
+        Theme.Apply(this);
+        RefreshServerStatus();
+    }
+
+    private void ShowCommandPalette()
+    {
+        var actions = new List<(string Label, Action Run)>
+        {
+            ("Open selected client", OpenSelectedClient),
+            ("Disconnect selected client", DisconnectSelected),
+            ("Remove selected client", RemoveSelected),
+            ("Uninstall client from target", UninstallSelected),
+            ("Edit tag / note", EditSelectedMeta),
+            ("Copy client address", CopySelectedAddress),
+            ("Screens wall", ShowScreensWall),
+            ("Export clients (CSV)", ExportClients),
+            ("Export activity log", ExportServerLog),
+            ("Server settings", OpenSettings),
+            ("Open audit log", OpenAuditLog),
+            ("Export audit log (encrypted + signed)…", ExportAuditLog),
+            ("Toggle theme", ToggleTheme),
+            ("Keyboard shortcuts", ShowShortcuts),
+            ("Export settings…", ExportSettings),
+            ("Import settings…", ImportSettings),
+            ("Start server", StartServer),
+            ("Stop server", StopServer),
+            ("Build client", OpenClientBuilder)
+        };
+
+        using var palette = new CommandPaletteForm(actions);
+        if (palette.ShowDialog(this) == DialogResult.OK && palette.SelectedAction is { } action)
+        {
+            action();
+        }
+    }
+
+    private void PinTab(TabPage? page)
+    {
+        if (page is null || page == _clientsPage)
+        {
+            return;
+        }
+
+        var index = _tabs.TabPages.IndexOf(page);
+        if (index <= 1)
+        {
+            return;
+        }
+
+        _tabs.TabPages.Remove(page);
+        _tabs.TabPages.Insert(1, page);
+        _tabs.SelectedTab = page;
+    }
+
+    private void MoveTab(TabPage? page, int direction)
+    {
+        if (page is null || page == _clientsPage)
+        {
+            return;
+        }
+
+        var index = _tabs.TabPages.IndexOf(page);
+        var newIndex = Math.Clamp(index + direction, 1, _tabs.TabCount - 1);
+        if (newIndex == index)
+        {
+            return;
+        }
+
+        _tabs.TabPages.Remove(page);
+        _tabs.TabPages.Insert(newIndex, page);
+        _tabs.SelectedTab = page;
+    }
+
+    private void ShowShortcuts()
+    {
+        MessageBox.Show(
+            this,
+            "F5                 refresh the client list\r\n" +
+            "Ctrl+F             focus the filter\r\n" +
+            "Esc                clear the filter\r\n" +
+            "Ctrl+K             command palette\r\n" +
+            "Ctrl+Shift+← / →   reorder dashboard tabs\r\n" +
+            "Ctrl+wheel         zoom the remote desktop\r\n" +
+            "Ctrl+C / Ctrl+V    clipboard exchange (desktop, when enabled)\r\n" +
+            "Ctrl+F             search the shell output\r\n" +
+            "Space (PTT)        push-to-talk key (configurable)",
+            "Keyboard shortcuts",
+            MessageBoxButtons.OK,
+            MessageBoxIcon.Information);
+    }
+
+    private void ExportSettings()
+    {
+        using var dialog = new SaveFileDialog { Filter = "JSON file|*.json", FileName = "argus-server-settings.json" };
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+        {
+            return;
+        }
+
+        File.Copy(Path.Combine(AppContext.BaseDirectory, "server.json"), dialog.FileName, true);
+        AppendLog($"Settings exported to {Path.GetFileName(dialog.FileName)}.");
+    }
+
+    private void ImportSettings()
+    {
+        using var dialog = new OpenFileDialog { Filter = "JSON file|*.json" };
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+        {
+            return;
+        }
+
+        if (MessageBox.Show(
+                this,
+                "Replace server.json with this file? The dashboard must be restarted to apply it.",
+                "Import settings",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        File.Copy(dialog.FileName, Path.Combine(AppContext.BaseDirectory, "server.json"), true);
+        AppendLog("Settings imported - restart the dashboard to apply them.");
+    }
+
+    private void OpenAuditLog()
+    {
+        Process.Start(new ProcessStartInfo(AuditLog.FilePath) { UseShellExecute = true });
+    }
+
+    /// <summary>Exports audit.log DPAPI-encrypted (current user) with an RSA-SHA256 signature from server.pfx.</summary>
+    private void ExportAuditLog()
+    {
+        if (!File.Exists(AuditLog.FilePath))
+        {
+            MessageBox.Show(this, "No audit entry yet.", "Audit", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        using var dialog = new SaveFileDialog
+        {
+            Filter = "Audit export|*.audit",
+            FileName = $"argus-audit-{DateTime.Now:yyyyMMdd-HHmmss}.audit"
+        };
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+        {
+            return;
+        }
+
+        try
+        {
+            var encrypted = System.Security.Cryptography.ProtectedData.Protect(
+                File.ReadAllBytes(AuditLog.FilePath),
+                null,
+                System.Security.Cryptography.DataProtectionScope.CurrentUser);
+            File.WriteAllBytes(dialog.FileName, encrypted);
+
+            using var rsa = _certificate.GetRSAPrivateKey()
+                            ?? throw new InvalidOperationException("The server certificate has no RSA private key.");
+            var signature = rsa.SignData(encrypted, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+            File.WriteAllText(dialog.FileName + ".sig", Convert.ToHexString(signature));
+            AppendLog($"Audit log exported (encrypted + signed): {Path.GetFileName(dialog.FileName)}");
+        }
+        catch (Exception exception)
+        {
+            MessageBox.Show(this, exception.Message, "Audit export", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+
+    private async Task UpdateSelectedAgentAsync()
+    {
+        if (_clients.SelectedItems.Count == 0 || _clients.SelectedItems[0].Tag is not AgentConnection connection)
+        {
+            return;
+        }
+
+        using var dialog = new OpenFileDialog
+        {
+            Filter = "Agent executable|RemoteAdmin.Client.exe;*.exe",
+            Title = "New agent executable"
+        };
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+        {
+            return;
+        }
+
+        var name = connection.Hello?.Name ?? "client";
+        if (RoleContext.ReadOnly)
+        {
+            MessageBox.Show(this, "Read-only mode: agent update is blocked.", "Read-only", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        if (MessageBox.Show(
+                this,
+                $"Replace the agent on {name} with {Path.GetFileName(dialog.FileName)}?\n\nThe agent restarts with the new version (the old exe is kept as *.previous).",
+                "Update agent",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        try
+        {
+            string hash;
+            await using (var hashStream = File.OpenRead(dialog.FileName))
+            {
+                hash = Convert.ToHexString(await System.Security.Cryptography.SHA256.HashDataAsync(hashStream));
+            }
+
+            var channel = connection.AllocateChannel();
+            await connection.RequestAsync(
+                Commands.SelfUpdate,
+                new { channel, size = new FileInfo(dialog.FileName).Length, hash },
+                TimeSpan.FromSeconds(30));
+            await using var stream = File.OpenRead(dialog.FileName);
+            var buffer = new byte[64 * 1024];
+            int read;
+            while ((read = await stream.ReadAsync(buffer)) > 0)
+            {
+                await connection.SendBinaryAsync(channel, buffer.AsMemory(0, read));
+            }
+
+            await connection.SendBinaryAsync(channel, ReadOnlyMemory<byte>.Empty);
+            AuditLog.Write("agent.update", name);
+            AppendLog($"Agent update sent to {name}.");
+        }
+        catch (Exception exception)
+        {
+            MessageBox.Show(this, exception.Message, "Update failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+
+    private static string ClientPrefix(ClientMeta meta, ClientHello? hello)
+    {
+        var prefix = meta.Favorite ? "★ " : "";
+        if (hello is not null && !string.Equals(hello.Version, Versions.Agent, StringComparison.OrdinalIgnoreCase))
+        {
+            prefix += "⚠ ";
+        }
+
+        return prefix;
+    }
+
+    /// <summary>Warns (log + tray balloon) when a drive of the client has less than 10 % free space.</summary>
+    private async Task CheckDiskAlertsAsync(AgentConnection connection, string name)
+    {
+        try
+        {
+            var response = await connection.RequestAsync(Commands.FileDrives, null, TimeSpan.FromSeconds(10));
+            var drives = response.As<DriveListDto>();
+            if (drives is null)
+            {
+                return;
+            }
+
+            foreach (var drive in drives.Drives)
+            {
+                if (drive.TotalBytes <= 0)
+                {
+                    continue;
+                }
+
+                var freePercent = drive.FreeBytes * 100.0 / drive.TotalBytes;
+                if (freePercent >= 10)
+                {
+                    continue;
+                }
+
+                var gigabytes = drive.FreeBytes / (1024.0 * 1024 * 1024);
+                AppendLog($"⚠ {name}: low disk space on {drive.Name} ({freePercent:0}% free, {gigabytes:0.0} GB).");
+                _trayIcon?.ShowBalloonTip(5000, "Low disk space", $"{name} - {drive.Name}: {freePercent:0}% free", ToolTipIcon.Warning);
+            }
+        }
+        catch
+        {
+            // The alert check is best effort.
+        }
+    }
+
+    private void RevokeSelectedCertificate()
+    {
+        if (_clients.SelectedItems.Count == 0
+            || _clients.SelectedItems[0].Tag is not AgentConnection connection
+            || string.IsNullOrEmpty(connection.Hello?.CertificateFingerprint))
+        {
+            MessageBox.Show(this, "This client did not present a certificate fingerprint.", "Revoke", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        var name = connection.Hello!.Name;
+        var fingerprint = connection.Hello.CertificateFingerprint;
+        if (MessageBox.Show(
+                this,
+                $"Revoke the certificate of {name}?\n\n{fingerprint}\n\nIt will be rejected on its next connection.",
+                "Revoke certificate",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        if (!_config.RevokedClientFingerprints.Contains(fingerprint, StringComparer.OrdinalIgnoreCase))
+        {
+            _config.RevokedClientFingerprints.Add(fingerprint);
+            _config.Save();
+        }
+
+        AuditLog.Write("agent.revoke", $"{name} {fingerprint}");
+        AppendLog($"Certificate revoked for {name} (applies to its next connection).");
+    }
+
+    /// <summary>Moves the selected dashboard tab into its own window (no reattach).</summary>
+    private void DetachTab(TabPage? page)
+    {
+        if (page is null || page == _clientsPage || page.Controls.Count == 0)
+        {
+            return;
+        }
+
+        var content = page.Controls[0];
+        page.Controls.Remove(content);
+        var form = new Form
+        {
+            Text = page.Text,
+            Size = new Size(1100, 700),
+            StartPosition = FormStartPosition.CenterScreen
+        };
+        content.Dock = DockStyle.Fill;
+        form.Controls.Add(content);
+        _tabs.TabPages.Remove(page);
+        page.Dispose();
+        form.Show();
+    }
+
+    /// <summary>
+    /// Opens a second dashboard tab for the same client. Each tab has its own shell,
+    /// file browser and desktop view, so this is also a way to run several shells at once.
+    /// </summary>
+    private void DuplicateTab(TabPage? page)
+    {
+        if (page is null || page == _clientsPage || page.Tag is not AgentConnection connection)
+        {
+            return;
+        }
+
+        var tab = new TabPage(page.Text + " (2)") { Tag = connection };
+        tab.Controls.Add(new ClientTab(connection) { Dock = DockStyle.Fill });
+        _tabs.TabPages.Add(tab);
+        _tabs.SelectedTab = tab;
     }
 
     private void CloseTab(TabPage? page)

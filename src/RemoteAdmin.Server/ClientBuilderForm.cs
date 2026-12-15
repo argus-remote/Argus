@@ -27,6 +27,7 @@ public sealed class ClientBuilderForm : Form
     private readonly NumericUpDown _reconnectDelay = new();
     private readonly TextBox _fingerprint = new();
     private readonly TextBox _psk = new();
+    private readonly TextBox _clientProxy = new();
 
     // Publication
     private readonly TextBox _project = new();
@@ -47,14 +48,22 @@ public sealed class ClientBuilderForm : Form
     private readonly TextBox _installSubdirectory = new();
     private readonly TextBox _installName = new();
     private readonly TextBox _startupName = new();
+    private readonly RadioButton _startupFolderRadio = new();
+    private readonly RadioButton _runKeyRadio = new();
     private readonly TextBox _productName = new();
     private readonly TextBox _description = new();
     private readonly TextBox _company = new();
     private readonly TextBox _copyright = new();
     private readonly TextBox _fileVersion = new();
     private readonly TextBox _iconPath = new();
+    private readonly TextBox _signingCertificate = new();
+    private readonly TextBox _signingPassword = new();
+    private readonly CheckBox _requireAdmin = new();
+    private readonly NumericUpDown _startDelay = new();
+    private readonly ComboBox _profile = new();
     private readonly Label _installPreview = new();
     private readonly Action<string>? _registerClientCertificate;
+    private readonly X509Certificate2? _clientAuthority;
 
     // Layout
     private readonly FlowLayoutPanel _sections = new();
@@ -65,9 +74,15 @@ public sealed class ClientBuilderForm : Form
     private readonly Button[] _navButtons;
     private readonly Panel[] _pages;
 
-    public ClientBuilderForm(int port, string? psk, string fingerprint, Action<string>? registerClientCertificate = null)
+    public ClientBuilderForm(
+        int port,
+        string? psk,
+        string fingerprint,
+        Action<string>? registerClientCertificate = null,
+        X509Certificate2? clientAuthority = null)
     {
         _registerClientCertificate = registerClientCertificate;
+        _clientAuthority = clientAuthority;
         Text = "Client builder";
         StartPosition = FormStartPosition.CenterParent;
         MinimizeBox = false;
@@ -136,6 +151,7 @@ public sealed class ClientBuilderForm : Form
 
         Theme.Apply(this);
         LoadState();
+        RefreshProfileList();
         FormClosing += (_, _) => SaveState();
         ShowSection(0);
     }
@@ -241,6 +257,15 @@ public sealed class ClientBuilderForm : Form
 
         _hosts.Location = new Point(14, 62);
         _hosts.Size = new Size(330, 140);
+        _hosts.DoubleClick += (_, _) =>
+        {
+            // Double-click an entry to edit it: it goes back to the input.
+            if (_hosts.SelectedItem is string entry)
+            {
+                _hostInput.Text = entry;
+                _hosts.Items.RemoveAt(_hosts.SelectedIndex);
+            }
+        };
         page.Controls.Add(_hosts);
 
         page.Controls.Add(Caption("IP / hostname", 362, 60));
@@ -289,6 +314,10 @@ public sealed class ClientBuilderForm : Form
         clear.Click += (_, _) => _hosts.Items.Clear();
         page.Controls.Add(clear);
 
+        var test = new Button { Text = "Test", Location = new Point(472, 124), Size = new Size(100, 26) };
+        test.Click += async (_, _) => await TestConnectionAsync();
+        page.Controls.Add(test);
+
         page.Controls.Add(Caption("Reconnect delay", 14, 216, true));
         page.Controls.Add(Caption("Time to wait between attempts", 14, 240));
         _reconnectDelay.Location = new Point(14, 260);
@@ -305,6 +334,12 @@ public sealed class ClientBuilderForm : Form
         _psk.Width = 320;
         _psk.Text = psk ?? "";
         page.Controls.Add(_psk);
+
+        page.Controls.Add(Caption("HTTP proxy for the agent (optional, http://host:port)", 14, 344));
+        _clientProxy.Location = new Point(14, 362);
+        _clientProxy.Width = 320;
+        _clientProxy.PlaceholderText = "http://proxy:8080";
+        page.Controls.Add(_clientProxy);
 
         page.Controls.Add(Caption("Pinned fingerprint SHA-256 (optional but recommended)", 14, 300));
         _fingerprint.Location = new Point(14, 320);
@@ -434,11 +469,16 @@ public sealed class ClientBuilderForm : Form
 
         page.Controls.Add(Caption("Install name", 14, 126));
         _installName.Location = new Point(14, 144);
-        _installName.Width = 360;
+        _installName.Width = 280;
         _installName.PlaceholderText = "RemoteAdmin.Client.exe";
         _installName.TextChanged += (_, _) => UpdateInstallPreview();
         page.Controls.Add(_installName);
 
+        page.Controls.Add(Caption("Execution level", 310, 126));
+        _requireAdmin.Text = "Run as administrator (UAC)";
+        _requireAdmin.Location = new Point(310, 146);
+        _requireAdmin.AutoSize = true;
+        page.Controls.Add(_requireAdmin);
         _installPreview.Location = new Point(14, 168);
         _installPreview.AutoSize = true;
         _installPreview.Tag = "muted";
@@ -461,9 +501,28 @@ public sealed class ClientBuilderForm : Form
 
         page.Controls.Add(Caption("Startup name", 14, 238));
         _startupName.Location = new Point(110, 236);
-        _startupName.Width = 220;
+        _startupName.Width = 180;
         _startupName.PlaceholderText = "RemoteAdmin Client.lnk";
         page.Controls.Add(_startupName);
+
+        _startupFolderRadio.Text = "Startup folder";
+        _startupFolderRadio.Location = new Point(296, 238);
+        _startupFolderRadio.AutoSize = true;
+        _startupFolderRadio.Checked = true;
+        page.Controls.Add(_startupFolderRadio);
+
+        _runKeyRadio.Text = "Run key";
+        _runKeyRadio.Location = new Point(390, 238);
+        _runKeyRadio.AutoSize = true;
+        page.Controls.Add(_runKeyRadio);
+
+        page.Controls.Add(Caption("Delay (s)", 340, 238));
+        _startDelay.Location = new Point(400, 236);
+        _startDelay.Width = 60;
+        _startDelay.Minimum = 0;
+        _startDelay.Maximum = 3600;
+        _startDelay.Value = 0;
+        page.Controls.Add(_startDelay);
 
         _keepAlive.Text = "Keepalive (restarts the client if it stops, background)";
         _keepAlive.Location = new Point(14, 262);
@@ -514,6 +573,28 @@ public sealed class ClientBuilderForm : Form
         };
         page.Controls.Add(browse);
 
+        page.Controls.Add(Caption("Signing cert (.pfx)", 14, 414));
+        _signingCertificate.Location = new Point(140, 412);
+        _signingCertificate.Width = 220;
+        page.Controls.Add(_signingCertificate);
+
+        var browseSigning = new Button { Text = "Browse…", Location = new Point(366, 410), Size = new Size(70, 26) };
+        browseSigning.Click += (_, _) =>
+        {
+            using var dialog = new OpenFileDialog { Filter = "Certificate|*.pfx" };
+            if (dialog.ShowDialog(this) == DialogResult.OK)
+            {
+                _signingCertificate.Text = dialog.FileName;
+            }
+        };
+        page.Controls.Add(browseSigning);
+
+        page.Controls.Add(Caption("Password", 14, 438));
+        _signingPassword.Location = new Point(140, 436);
+        _signingPassword.Width = 120;
+        _signingPassword.UseSystemPasswordChar = true;
+        page.Controls.Add(_signingPassword);
+
         UpdateInstallPreview();
         return page;
     }
@@ -555,14 +636,197 @@ public sealed class ClientBuilderForm : Form
         page.Controls.Add(Hint("The client.json that will be written plus the build plan.", 14, 34));
 
         _summary.Location = new Point(14, 64);
-        _summary.Size = new Size(560, 370);
+        _summary.Size = new Size(560, 330);
         _summary.Multiline = true;
         _summary.ReadOnly = true;
         _summary.ScrollBars = ScrollBars.Both;
         _summary.WordWrap = false;
         _summary.Font = new Font("Consolas", 9f);
         page.Controls.Add(_summary);
+
+        _profile.Location = new Point(14, 400);
+        _profile.Width = 140;
+        _profile.DropDownStyle = ComboBoxStyle.DropDown;
+        var profileMenu = new ContextMenuStrip();
+        profileMenu.Items.Add("Export profile…", null, (_, _) => ExportProfile());
+        profileMenu.Items.Add("Import profile…", null, (_, _) => ImportProfile());
+        _profile.ContextMenuStrip = profileMenu;
+        page.Controls.Add(_profile);
+
+        var saveProfile = new Button { Text = "Save profile", Location = new Point(158, 398), Size = new Size(75, 26) };
+        saveProfile.Click += (_, _) => SaveProfile();
+        page.Controls.Add(saveProfile);
+
+        var loadProfile = new Button { Text = "Load", Location = new Point(237, 398), Size = new Size(50, 26) };
+        loadProfile.Click += (_, _) => LoadProfile();
+        page.Controls.Add(loadProfile);
+
+        var deleteProfile = new Button { Text = "Delete", Location = new Point(291, 398), Size = new Size(55, 26) };
+        deleteProfile.Click += (_, _) => DeleteProfile();
+        page.Controls.Add(deleteProfile);
+
+        var verifyOutput = new Button { Text = "Verify output", Location = new Point(350, 398), Size = new Size(85, 26) };
+        verifyOutput.Click += (_, _) => VerifyOutput();
+        page.Controls.Add(verifyOutput);
+
+        var openOutput = new Button { Text = "Open folder", Location = new Point(439, 398), Size = new Size(80, 26) };
+        openOutput.Click += (_, _) =>
+        {
+            var output = _output.Text.Trim();
+            if (Directory.Exists(output))
+            {
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(output) { UseShellExecute = true });
+            }
+        };
+        page.Controls.Add(openOutput);
+
         return page;
+    }
+
+    /// <summary>Checks that every file expected in a deployable package exists in the output folder.</summary>
+    private void VerifyOutput()
+    {
+        var output = _output.Text.Trim();
+        string[] expected =
+        {
+            "RemoteAdmin.Client.exe", "client.json", "client.pfx", "keepalive.vbs",
+            "install-client.vbs", "uninstall-client.vbs", "start-client-hidden.vbs", "agent.sha256"
+        };
+        var missing = expected.Where(file => !File.Exists(Path.Combine(output, file))).ToArray();
+        Log(missing.Length == 0
+            ? "Vérification : tous les fichiers attendus sont présents."
+            : "Vérification : manquants -> " + string.Join(", ", missing));
+    }
+
+    private static string ProfilesDirectory => Path.Combine(AppContext.BaseDirectory, "builder-profiles");
+
+    private void RefreshProfileList()
+    {
+        var current = _profile.Text;
+        _profile.Items.Clear();
+        try
+        {
+            if (Directory.Exists(ProfilesDirectory))
+            {
+                foreach (var file in Directory.EnumerateFiles(ProfilesDirectory, "*.json").OrderBy(file => file, StringComparer.OrdinalIgnoreCase))
+                {
+                    _profile.Items.Add(Path.GetFileNameWithoutExtension(file));
+                }
+            }
+        }
+        catch
+        {
+            // Profiles are best effort.
+        }
+
+        _profile.Text = current;
+    }
+
+    private void SaveProfile()
+    {
+        var name = _profile.Text.Trim();
+        if (name.Length == 0)
+        {
+            name = PromptForm.Show(this, "Save profile", "Profile name")?.Trim() ?? "";
+        }
+
+        if (name.Length == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            SaveState();
+            Directory.CreateDirectory(ProfilesDirectory);
+            File.Copy(StatePath, Path.Combine(ProfilesDirectory, name + ".json"), true);
+            RefreshProfileList();
+            _profile.Text = name;
+            Log($"Profil enregistré : {name}");
+        }
+        catch (Exception exception)
+        {
+            Log("Profil non enregistré : " + exception.Message);
+        }
+    }
+
+    private void LoadProfile()
+    {
+        var name = _profile.Text.Trim();
+        var path = Path.Combine(ProfilesDirectory, name + ".json");
+        if (name.Length == 0 || !File.Exists(path))
+        {
+            return;
+        }
+
+        try
+        {
+            File.Copy(path, StatePath, true);
+            LoadState();
+            UpdateSummary();
+            Log($"Profil chargé : {name}");
+        }
+        catch (Exception exception)
+        {
+            Log("Profil non chargé : " + exception.Message);
+        }
+    }
+
+    private void ExportProfile()
+    {
+        var name = _profile.Text.Trim();
+        var path = Path.Combine(ProfilesDirectory, name + ".json");
+        if (name.Length == 0 || !File.Exists(path))
+        {
+            Log("Aucun profil à exporter (sélectionne-en un).");
+            return;
+        }
+
+        using var dialog = new SaveFileDialog { Filter = "JSON file|*.json", FileName = name + ".json" };
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+        {
+            return;
+        }
+
+        File.Copy(path, dialog.FileName, true);
+        Log($"Profil exporté : {dialog.FileName}");
+    }
+
+    private void ImportProfile()
+    {
+        using var dialog = new OpenFileDialog { Filter = "JSON file|*.json" };
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+        {
+            return;
+        }
+
+        var name = Path.GetFileNameWithoutExtension(dialog.FileName);
+        Directory.CreateDirectory(ProfilesDirectory);
+        File.Copy(dialog.FileName, Path.Combine(ProfilesDirectory, name + ".json"), true);
+        RefreshProfileList();
+        _profile.Text = name;
+        Log($"Profil importé : {name}");
+    }
+
+    private void DeleteProfile()    {
+        var name = _profile.Text.Trim();
+        var path = Path.Combine(ProfilesDirectory, name + ".json");
+        if (name.Length == 0 || !File.Exists(path))
+        {
+            return;
+        }
+
+        try
+        {
+            File.Delete(path);
+            RefreshProfileList();
+            _profile.Text = "";
+            Log($"Profil supprimé : {name}");
+        }
+        catch (Exception exception)
+        {
+            Log("Profil non supprimé : " + exception.Message);
+        }
     }
 
     private void UpdateSummary()
@@ -595,11 +859,69 @@ public sealed class ClientBuilderForm : Form
         _summary.Text = plan;
     }
 
-    private void AddHost()
+    /// <summary>Quick TCP check of the first configured host (or the input) before building.</summary>
+    private async Task TestConnectionAsync()
     {
+        var entry = _hosts.SelectedItem?.ToString()
+                    ?? _hosts.Items.Cast<object>().FirstOrDefault()?.ToString();
+        if (string.IsNullOrEmpty(entry))
+        {
+            entry = _hostInput.Text.Trim();
+            if (entry.Length == 0)
+            {
+                Log("Test : aucun hôte configuré.");
+                return;
+            }
+
+            if (!entry.StartsWith("ws://", StringComparison.OrdinalIgnoreCase)
+                && !entry.StartsWith("wss://", StringComparison.OrdinalIgnoreCase))
+            {
+                entry = EndpointParser.Format(entry, (int)_port.Value);
+            }
+        }
+
+        try
+        {
+            using var client = new System.Net.Sockets.TcpClient();
+            if ((entry.StartsWith("ws://", StringComparison.OrdinalIgnoreCase)
+                 || entry.StartsWith("wss://", StringComparison.OrdinalIgnoreCase))
+                && Uri.TryCreate(entry, UriKind.Absolute, out var uri))
+            {
+                await client.ConnectAsync(uri.Host, uri.Port).WaitAsync(TimeSpan.FromSeconds(5));
+                Log($"Test {entry} : port {uri.Port} joignable.");
+            }
+            else if (EndpointParser.TryParse(entry, out var host, out var port))
+            {
+                await client.ConnectAsync(host, port).WaitAsync(TimeSpan.FromSeconds(5));
+                Log($"Test {entry} : port {port} joignable.");
+            }
+            else
+            {
+                Log($"Test : adresse invalide '{entry}'.");
+            }
+        }
+        catch (Exception exception)
+        {
+            Log($"Test {entry} : ECHEC ({exception.Message})");
+        }
+    }
+
+    private void AddHost()    {
         var host = _hostInput.Text.Trim();
         if (host.Length == 0)
         {
+            return;
+        }
+
+        // Full WebSocket URL: no port appended.
+        if (host.StartsWith("ws://", StringComparison.OrdinalIgnoreCase)
+            || host.StartsWith("wss://", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!_hosts.Items.Contains(host))
+            {
+                _hosts.Items.Add(host);
+            }
+
             return;
         }
 
@@ -666,9 +988,11 @@ public sealed class ClientBuilderForm : Form
                     break;
             }
 
+            await SignOutputAsync(output);
+            VerifyBinaryVersion(output);
             WriteClientConfig(output);
             WriteClientCertificate(output);
-
+            WriteIntegrityRecord(output);
             if (mode != 3)
             {
                 if (_launcher.Checked)
@@ -701,6 +1025,7 @@ public sealed class ClientBuilderForm : Form
             }
 
             Log("Terminé.");
+            WriteBuildReport(output);
         }
         catch (Exception exception)
         {
@@ -754,6 +1079,14 @@ public sealed class ClientBuilderForm : Form
             startInfo.ArgumentList.Add("-p:IncludeNativeLibrariesForSelfExtract=true");
         }
 
+        if (_requireAdmin.Checked)
+        {
+            var manifestPath = Path.Combine(output, "client.manifest");
+            File.WriteAllText(manifestPath, BuildManifest("requireAdministrator"));
+            startInfo.ArgumentList.Add($"-p:ApplicationManifest={manifestPath}");
+            Log("Manifeste d'exécution : requireAdministrator (UAC)");
+        }
+
         using var process = new Process { StartInfo = startInfo };
         process.OutputDataReceived += (_, eventArgs) =>
         {
@@ -800,6 +1133,25 @@ public sealed class ClientBuilderForm : Form
             yield return ("ApplicationIcon", _iconPath.Text.Trim());
         }
     }
+
+    /// <summary>Application manifest requesting the chosen execution level.</summary>
+    private static string BuildManifest(string level) =>
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n" +
+        "<assembly manifestVersion=\"1.0\" xmlns=\"urn:schemas-microsoft-com:asm.v1\">\r\n" +
+        "  <assemblyIdentity version=\"1.0.0.0\" name=\"RemoteAdmin.Client\"/>\r\n" +
+        "  <trustInfo xmlns=\"urn:schemas-microsoft-com:asm.v2\">\r\n" +
+        "    <security>\r\n" +
+        "      <requestedPrivileges xmlns=\"urn:schemas-microsoft-com:asm.v3\">\r\n" +
+        $"        <requestedExecutionLevel level=\"{level}\" uiAccess=\"false\" />\r\n" +
+        "      </requestedPrivileges>\r\n" +
+        "    </security>\r\n" +
+        "  </trustInfo>\r\n" +
+        "  <application xmlns=\"urn:schemas-microsoft-com:asm.v3\">\r\n" +
+        "    <windowsSettings>\r\n" +
+        "      <dpiAware xmlns=\"http://schemas.microsoft.com/SMI/2005/WindowsSettings\">true</dpiAware>\r\n" +
+        "    </windowsSettings>\r\n" +
+        "  </application>\r\n" +
+        "</assembly>\r\n";
 
     private async Task CopyExistingAsync(string output)
     {
@@ -899,6 +1251,11 @@ public sealed class ClientBuilderForm : Form
             config["psk"] = _psk.Text.Trim();
         }
 
+        if (_clientProxy.Text.Trim().Length > 0)
+        {
+            config["proxy"] = _clientProxy.Text.Trim();
+        }
+
         if (_name.Text.Trim().Length > 0)
         {
             config["name"] = _name.Text.Trim();
@@ -913,6 +1270,75 @@ public sealed class ClientBuilderForm : Form
         Log("client.json écrit.");
     }
 
+    /// <summary>Signs the published agent with the optional Authenticode certificate.</summary>
+    private async Task SignOutputAsync(string output)
+    {
+        var certificate = _signingCertificate.Text.Trim();
+        if (certificate.Length == 0)
+        {
+            return;
+        }
+
+        var executable = Path.Combine(output, "RemoteAdmin.Client.exe");
+        if (!File.Exists(certificate) || !File.Exists(executable))
+        {
+            Log("Signature ignorée : certificat ou exécutable introuvable.");
+            return;
+        }
+
+        var scriptPath = Path.Combine(Path.GetTempPath(), $"argus-sign-{Guid.NewGuid():N}.ps1");
+        File.WriteAllText(
+            scriptPath,
+            "$password = $env:ARGUS_SIGN_PASSWORD\r\n" +
+            "$cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new('" + certificate.Replace("'", "''") + "', $password)\r\n" +
+            "$result = Set-AuthenticodeSignature -FilePath '" + executable.Replace("'", "''") + "' -Certificate $cert -HashAlgorithm SHA256\r\n" +
+            "Write-Output $result.Status\r\n");
+
+        try
+        {
+            var startInfo = new ProcessStartInfo("powershell.exe", $"-NoProfile -ExecutionPolicy Bypass -File \"{scriptPath}\"")
+            {
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            };
+            startInfo.Environment["ARGUS_SIGN_PASSWORD"] = _signingPassword.Text;
+            using var process = Process.Start(startInfo) ?? throw new InvalidOperationException("Could not start powershell.exe");
+            var stdout = process.StandardOutput.ReadToEnd();
+            var stderr = process.StandardError.ReadToEnd();
+            await process.WaitForExitAsync();
+            Log($"Signature : {stdout.Trim()} {stderr.Trim()}".Trim());
+        }
+        finally
+        {
+            try
+            {
+                File.Delete(scriptPath);
+            }
+            catch
+            {
+                // Temp cleanup is best effort.
+            }
+        }
+    }
+
+    /// <summary>Records the SHA-256 of the shipped executable so the agent can detect a modified binary.</summary>
+    private void WriteIntegrityRecord(string output)
+    {
+        var executable = Path.Combine(output, "RemoteAdmin.Client.exe");
+        if (!File.Exists(executable))
+        {
+            Log("agent.sha256 ignoré : RemoteAdmin.Client.exe absent.");
+            return;
+        }
+
+        using var stream = File.OpenRead(executable);
+        var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(stream));
+        File.WriteAllText(Path.Combine(output, "agent.sha256"), hash);
+        Log("agent.sha256 écrit.");
+    }
+
     /// <summary>Creates (or reuses) the per-client certificate and registers it with the server.</summary>
     private void WriteClientCertificate(string output)
     {
@@ -921,19 +1347,37 @@ public sealed class ClientBuilderForm : Form
         if (File.Exists(path))
         {
             certificate = new X509Certificate2(path, (string?)null, X509KeyStorageFlags.Exportable);
-            Log("client.pfx existant réutilisé.");
+            if (_clientAuthority is not null && !Certificates.ChainsTo(certificate, _clientAuthority))
+            {
+                certificate.Dispose();
+                certificate = Certificates.CreateClientCertificateSignedBy(_clientAuthority);
+                File.WriteAllBytes(path, certificate.Export(X509ContentType.Pfx));
+                Log("client.pfx re-signé par la CA interne.");
+            }
+            else
+            {
+                Log("client.pfx existant réutilisé.");
+            }
         }
         else
         {
-            certificate = Certificates.CreateClientCertificate();
+            certificate = _clientAuthority is not null
+                ? Certificates.CreateClientCertificateSignedBy(_clientAuthority)
+                : Certificates.CreateClientCertificate();
             File.WriteAllBytes(path, certificate.Export(X509ContentType.Pfx));
-            Log("client.pfx créé (certificat client mTLS).");
+            Log(_clientAuthority is not null
+                ? "client.pfx créé (signé par la CA interne)."
+                : "client.pfx créé (certificat client mTLS).");
         }
 
         using (certificate)
         {
             var fingerprint = Certificates.Fingerprint(certificate);
-            _registerClientCertificate?.Invoke(fingerprint);
+            if (_clientAuthority is null)
+            {
+                _registerClientCertificate?.Invoke(fingerprint);
+            }
+
             Log($"Empreinte du certificat client : {fingerprint}");
         }
     }
@@ -956,22 +1400,29 @@ public sealed class ClientBuilderForm : Form
     {
         var launchTarget = _keepAlive.Checked ? "keepalive.vbs" : "start-client-hidden.vbs";
         var shortcutName = StartupShortcutNameValue;
+        var runKey = @"HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Argus Client";
+        var installBody = _runKeyRadio.Checked
+            ? "shell.RegWrite \"" + runKey + "\", \"\"\"\" & wscriptExe & \"\"\"\" & \" \" & \"\"\"\" & folder & \"\\" + launchTarget + "\"\"\"\", \"REG_SZ\"\r\n" +
+              "WScript.Echo \"Autostart installe (cle Run).\"\r\n"
+            : "Set lnk = shell.CreateShortcut(startup & \"\\" + shortcutName + "\")\r\n" +
+              "lnk.TargetPath = wscriptExe\r\n" +
+              "lnk.Arguments = \"\"\"\" & folder & \"\\" + launchTarget + "\"\"\"\"\r\n" +
+              "lnk.WorkingDirectory = folder\r\n" +
+              "lnk.WindowStyle = 7\r\n" +
+              "lnk.Description = \"RemoteAdmin Client\"\r\n" +
+              "lnk.Save\r\n" +
+              "WScript.Echo \"Autostart installe : \" & startup & \"\\" + shortcutName + "\"\r\n";
+
         var installVbs = "' Installe " + launchTarget + " au demarrage de session.\r\n" +
                          "Option Explicit\r\n" +
-                         "Dim shell, fso, folder, startup, lnk\r\n" +
+                         "Dim shell, fso, folder, startup, wscriptExe, lnk\r\n" +
                          "Set shell = CreateObject(\"WScript.Shell\")\r\n" +
                          "Set fso = CreateObject(\"Scripting.FileSystemObject\")\r\n" +
                          "folder = fso.GetParentFolderName(WScript.ScriptFullName)\r\n" +
                          "startup = shell.SpecialFolders(\"Startup\")\r\n" +
+                         "wscriptExe = shell.ExpandEnvironmentStrings(\"%SystemRoot%\") & \"\\System32\\wscript.exe\"\r\n" +
                          "\r\n" +
-                         "Set lnk = shell.CreateShortcut(startup & \"\\" + shortcutName + "\")\r\n" +
-                         "lnk.TargetPath = shell.ExpandEnvironmentStrings(\"%SystemRoot%\") & \"\\System32\\wscript.exe\"\r\n" +
-                         "lnk.Arguments = \"\"\"\" & folder & \"\\" + launchTarget + "\"\"\"\"\r\n" +
-                         "lnk.WorkingDirectory = folder\r\n" +
-                         "lnk.WindowStyle = 7\r\n" +
-                         "lnk.Description = \"RemoteAdmin Client\"\r\n" +
-                         "lnk.Save\r\n" +
-                         "WScript.Echo \"Autostart installe : \" & startup & \"\\" + shortcutName + "\"\r\n";
+                         installBody;
         File.WriteAllText(Path.Combine(output, "install-autostart.vbs"), installVbs);
 
         var remove = "' Retire RemoteAdmin Client du demarrage de session.\r\n" +
@@ -983,12 +1434,13 @@ public sealed class ClientBuilderForm : Form
                      "path = startup & \"\\" + shortcutName + "\"\r\n" +
                      "If fso.FileExists(path) Then\r\n" +
                      "    fso.DeleteFile path, True\r\n" +
-                     "    WScript.Echo \"Autostart retire.\"\r\n" +
-                     "Else\r\n" +
-                     "    WScript.Echo \"Aucun autostart a retirer.\"\r\n" +
-                     "End If\r\n";
+                     "End If\r\n" +
+                     "On Error Resume Next\r\n" +
+                     "shell.RegDelete \"" + runKey + "\"\r\n" +
+                     "On Error GoTo 0\r\n" +
+                     "WScript.Echo \"Autostart retire.\"\r\n";
         File.WriteAllText(Path.Combine(output, "remove-autostart.vbs"), remove);
-        Log($"install-autostart.vbs / remove-autostart.vbs créés (cible : {launchTarget}).");
+        Log($"install-autostart.vbs / remove-autostart.vbs créés (cible : {launchTarget}, méthode : {(_runKeyRadio.Checked ? "clé Run" : "dossier Démarrage")}).");
     }
 
     private void WriteMinimizedLauncher(string output)
@@ -1056,7 +1508,8 @@ public sealed class ClientBuilderForm : Form
         install = install.Replace("@@HIDE_EXTRA@@", extra);
         File.WriteAllText(Path.Combine(output, "install-client.vbs"), install);
         File.WriteAllText(Path.Combine(output, "uninstall-client.vbs"), FillScript(ReadResourceScript("uninstall-client.vbs")));
-        Log("install-client.vbs / uninstall-client.vbs créés.");
+        File.WriteAllText(Path.Combine(output, "rollback-client.vbs"), FillScript(ReadResourceScript("rollback-client.vbs")));
+        Log("install-client.vbs / uninstall-client.vbs / rollback-client.vbs créés.");
     }
 
     /// <summary>Replaces the installation tokens of a script template with the current page values.</summary>
@@ -1066,7 +1519,21 @@ public sealed class ClientBuilderForm : Form
         .Replace("@@SUBDIR@@", InstallSubdirectoryValue)
         .Replace("@@EXE@@", InstallExeNameValue)
         .Replace("@@SHORTCUT@@", StartupShortcutNameValue)
+        .Replace("@@START_DELAY@@", _startDelay.Value > 0 ? $"WScript.Sleep {(_startDelay.Value * 1000):0}" : "")
+        .Replace("@@AUTOSTART@@", BuildAutostartBlock())
         .Replace("\n", "\r\n");
+
+    /// <summary>Shortcut in the Startup folder (default) or HKCU Run key value.</summary>
+    private string BuildAutostartBlock() =>
+        _runKeyRadio.Checked
+            ? "shell.RegWrite \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\Argus Client\", \"\"\"\" & wscriptExe & \"\"\"\" & \" \" & \"\"\"\" & keepAlive & \"\"\"\", \"REG_SZ\""
+            : "Set lnk = shell.CreateShortcut(startup & \"\\" + StartupShortcutNameValue + "\")\n" +
+              "lnk.TargetPath = wscriptExe\n" +
+              "lnk.Arguments = \"\"\"\" & keepAlive & \"\"\"\"\n" +
+              "lnk.WorkingDirectory = target\n" +
+              "lnk.WindowStyle = 7\n" +
+              "lnk.Description = \"RemoteAdmin Client\"\n" +
+              "lnk.Save";
 
     /// <summary>Reads a script embedded as a resource, so the builder and the deployed files never diverge.</summary>
     private static string ReadResourceScript(string fileName)
@@ -1076,6 +1543,62 @@ public sealed class ClientBuilderForm : Form
                            ?? throw new FileNotFoundException($"Ressource introuvable : {fileName}");
         using var reader = new StreamReader(stream);
         return reader.ReadToEnd();
+    }
+
+    /// <summary>Warns when the published agent does not carry the dashboard's version.</summary>
+    private void VerifyBinaryVersion(string output)
+    {
+        var executable = Path.Combine(output, "RemoteAdmin.Client.exe");
+        if (!File.Exists(executable))
+        {
+            return;
+        }
+
+        try
+        {
+            var version = FileVersionInfo.GetVersionInfo(executable).ProductVersion ?? "";
+            Log(version.StartsWith(Versions.Agent, StringComparison.Ordinal)
+                ? $"Version du binaire : {version}"
+                : $"⚠ Le binaire publié est en version '{version}' alors que le serveur attend {Versions.Agent}.");
+        }
+        catch (Exception exception)
+        {
+            Log("Version non vérifiée : " + exception.Message);
+        }
+    }
+
+    /// <summary>Writes a JSON report of the generated package for traceability.</summary>
+    private void WriteBuildReport(string output)
+    {
+        try
+        {
+            var files = Directory.EnumerateFiles(output)
+                .Select(file =>
+                {
+                    var info = new FileInfo(file);
+                    return new { name = info.Name, size = info.Length };
+                })
+                .OrderBy(entry => entry.name)
+                .ToArray();
+            var report = new
+            {
+                generated = DateTimeOffset.Now,
+                output,
+                executable = InstallExeNameValue,
+                installTarget = InstallBaseVariable() + "\\" + InstallSubdirectoryValue,
+                hosts = _hosts.Items.Cast<object>().Select(item => item.ToString()).ToArray(),
+                requireAdministrator = _requireAdmin.Checked,
+                files
+            };
+            File.WriteAllText(
+                Path.Combine(output, "build-report.json"),
+                JsonSerializer.Serialize(report, new JsonSerializerOptions(JsonSerializerDefaults.Web) { WriteIndented = true }));
+            Log("build-report.json écrit.");
+        }
+        catch (Exception exception)
+        {
+            Log("Rapport non écrit : " + exception.Message);
+        }
     }
 
     private void CreateZip(string output)
@@ -1144,10 +1667,14 @@ public sealed class ClientBuilderForm : Form
         public bool KeepAlive { get; set; }
         public bool HideFolder { get; set; }
         public bool HideExe { get; set; }
+        public bool RequireAdmin { get; set; }
         public int InstallLocation { get; set; }
         public string? InstallSubdirectory { get; set; }
         public string? InstallName { get; set; }
         public string? StartupName { get; set; }
+        public int AutostartMethod { get; set; }
+        public string? Proxy { get; set; }
+        public int StartDelay { get; set; }
         public string? ProductName { get; set; }
         public string? Description { get; set; }
         public string? Company { get; set; }
@@ -1211,6 +1738,7 @@ public sealed class ClientBuilderForm : Form
             _keepAlive.Checked = state.KeepAlive;
             _hideFolder.Checked = state.HideFolder;
             _hideExe.Checked = state.HideExe;
+            _requireAdmin.Checked = state.RequireAdmin;
 
             var radio = state.InstallLocation switch
             {
@@ -1224,6 +1752,10 @@ public sealed class ClientBuilderForm : Form
             _installSubdirectory.Text = state.InstallSubdirectory ?? "";
             _installName.Text = state.InstallName ?? "";
             _startupName.Text = state.StartupName ?? "";
+            _runKeyRadio.Checked = state.AutostartMethod == 1;
+            _startupFolderRadio.Checked = state.AutostartMethod != 1;
+            _clientProxy.Text = state.Proxy ?? "";
+            _startDelay.Value = Math.Clamp(state.StartDelay, 0, 3600);
             _productName.Text = state.ProductName ?? "";
             _description.Text = state.Description ?? "";
             _company.Text = state.Company ?? "";
@@ -1264,10 +1796,14 @@ public sealed class ClientBuilderForm : Form
                 KeepAlive = _keepAlive.Checked,
                 HideFolder = _hideFolder.Checked,
                 HideExe = _hideExe.Checked,
+                RequireAdmin = _requireAdmin.Checked,
                 InstallLocation = _installProgramFiles.Checked ? 2 : _installSystem.Checked ? 3 : _installRoamingAppData.Checked ? 1 : 0,
                 InstallSubdirectory = _installSubdirectory.Text,
                 InstallName = _installName.Text,
                 StartupName = _startupName.Text,
+                AutostartMethod = _runKeyRadio.Checked ? 1 : 0,
+                Proxy = _clientProxy.Text,
+                StartDelay = (int)_startDelay.Value,
                 ProductName = _productName.Text,
                 Description = _description.Text,
                 Company = _company.Text,

@@ -19,6 +19,9 @@ internal sealed class AgentConfig
 
     public string? PinnedFingerprint { get; set; }
     public string? Psk { get; set; }
+
+    /// <summary>DPAPI-protected PSK (written by the agent itself on the target machine).</summary>
+    public string? PskProtected { get; set; }
     public string Name { get; set; } = Environment.MachineName;
 
     /// <summary>Optional named mutex that keeps a single agent instance running.</summary>
@@ -26,6 +29,18 @@ internal sealed class AgentConfig
 
     /// <summary>Client certificate (mTLS) presented to the server; defaults to client.pfx next to the executable.</summary>
     public string? ClientCertificate { get; set; }
+
+    /// <summary>Force IPv6 for every connection (no IPv4 fallback).</summary>
+    public bool Ipv6Only { get; set; }
+
+    /// <summary>Guest mode: only read-only system information commands are accepted.</summary>
+    public bool GuestMode { get; set; }
+
+    /// <summary>Optional outbound HTTP proxy (http://host:port, optional user:password).</summary>
+    public string? Proxy { get; set; }
+
+    /// <summary>Optional DNS-over-HTTPS endpoint (e.g. https://cloudflare-dns.com/dns-query).</summary>
+    public string? DohServer { get; set; }
 
     private static string ConfigPath => Path.Combine(AppContext.BaseDirectory, "client.json");
 
@@ -48,6 +63,17 @@ internal sealed class AgentConfig
         var endpoints = new List<(string Host, int Port)>();
         foreach (var entry in Hosts ?? Array.Empty<string>())
         {
+            if (entry.StartsWith("ws://", StringComparison.OrdinalIgnoreCase)
+                || entry.StartsWith("wss://", StringComparison.OrdinalIgnoreCase))
+            {
+                if (Uri.TryCreate(entry, UriKind.Absolute, out var uri))
+                {
+                    endpoints.Add((entry, uri.Port));
+                }
+
+                continue;
+            }
+
             if (TryParseEndpoint(entry, out var host, out var port))
             {
                 endpoints.Add((host, port));
@@ -58,7 +84,6 @@ internal sealed class AgentConfig
         {
             endpoints.Add((ServerHost, ServerPort));
         }
-
         return endpoints.ToArray();
     }
 
@@ -82,12 +107,25 @@ internal sealed class AgentConfig
             }
         }
 
-        for (var i = 0; i < args.Length; i++)
+        if (!string.IsNullOrEmpty(config.PskProtected) && string.IsNullOrEmpty(config.Psk))
         {
+            config.Psk = Unprotect(config.PskProtected);
+        }
+
+        for (var i = 0; i < args.Length; i++)        {
             switch (args[i])
             {
                 case "--server" when i + 1 < args.Length:
-                    if (TryParseEndpoint(args[++i], out var host, out var port))
+                {
+                    var server = args[++i];
+                    if (server.StartsWith("ws://", StringComparison.OrdinalIgnoreCase)
+                        || server.StartsWith("wss://", StringComparison.OrdinalIgnoreCase))
+                    {
+                        config.ServerHost = server;
+                        config.ServerPort = 0;
+                        config.Hosts = Array.Empty<string>();
+                    }
+                    else if (TryParseEndpoint(server, out var host, out var port))
                     {
                         config.ServerHost = host;
                         config.ServerPort = port;
@@ -95,6 +133,7 @@ internal sealed class AgentConfig
                     }
 
                     break;
+                }
 
                 case "--fingerprint" when i + 1 < args.Length:
                     config.PinnedFingerprint = args[++i];
@@ -114,6 +153,22 @@ internal sealed class AgentConfig
 
                 case "--client-cert" when i + 1 < args.Length:
                     config.ClientCertificate = args[++i];
+                    break;
+
+                case "--ipv6-only":
+                    config.Ipv6Only = true;
+                    break;
+
+                case "--guest":
+                    config.GuestMode = true;
+                    break;
+
+                case "--proxy" when i + 1 < args.Length:
+                    config.Proxy = args[++i];
+                    break;
+
+                case "--doh" when i + 1 < args.Length:
+                    config.DohServer = args[++i];
                     break;
 
                 case "--reconnect-delay" when i + 1 < args.Length && int.TryParse(args[i + 1], out var delay):
@@ -136,6 +191,65 @@ internal sealed class AgentConfig
         catch
         {
             // Saving the pin is best effort.
+        }
+    }
+
+    /// <summary>Replaces the plaintext PSK in client.json with a DPAPI-protected value (current user).</summary>
+    public void ProtectSecrets()
+    {
+        if (string.IsNullOrEmpty(Psk) || !File.Exists(ConfigPath))
+        {
+            return;
+        }
+
+        try
+        {
+            var text = File.ReadAllText(ConfigPath);
+            if (!text.Contains("\"psk\"", StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            var protectedValue = Protect(Psk);
+            if (Unprotect(protectedValue) != Psk)
+            {
+                return; // never rewrite if the round trip fails
+            }
+
+            var node = System.Text.Json.Nodes.JsonNode.Parse(text)?.AsObject();
+            if (node is null)
+            {
+                return;
+            }
+
+            node.Remove("psk");
+            node["pskProtected"] = protectedValue;
+            File.WriteAllText(ConfigPath, node.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+        }
+        catch
+        {
+            // Protection is best effort.
+        }
+    }
+
+    private static string Protect(string value) =>
+        Convert.ToBase64String(System.Security.Cryptography.ProtectedData.Protect(
+            System.Text.Encoding.UTF8.GetBytes(value),
+            null,
+            System.Security.Cryptography.DataProtectionScope.CurrentUser));
+
+    private static string? Unprotect(string value)
+    {
+        try
+        {
+            return System.Text.Encoding.UTF8.GetString(System.Security.Cryptography.ProtectedData.Unprotect(
+                Convert.FromBase64String(value),
+                null,
+                System.Security.Cryptography.DataProtectionScope.CurrentUser));
+        }
+        catch
+        {
+            return null;
         }
     }
 }

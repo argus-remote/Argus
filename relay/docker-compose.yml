@@ -1,0 +1,8 @@
+services:
+  rathole:
+    build: .
+    container_name: argus-relay
+    restart: unless-stopped
+    ports:
+      - "2333:2333"
+      - "4444:4444"

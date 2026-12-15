@@ -70,6 +70,9 @@ internal static class Program
             Console.WriteLine($"Connected: {connection.Hello?.Name} from {connection.RemoteAddress}");
             await RunChecksAsync(connection, root, port);
             await CheckMtlsAsync(root, clientExe, certificate);
+            await CheckWebSocketAsync(clientExe, certificate);
+            await CheckSelfUpdateAsync(root, clientExe, certificate);
+            await CheckGuestModeAsync(clientExe, certificate);
         }
         catch (Exception exception)
         {
@@ -182,6 +185,64 @@ internal static class Program
             Assert(!Directory.Exists(directory), "delete failed");
         });
 
+        await CheckAsync("fs.delete (recycle bin)", async () =>
+        {
+            var file = Path.Combine(root, "trash-me.txt");
+            await File.WriteAllTextAsync(file, "x");
+            await connection.RequestAsync(Commands.FileDelete, new { path = file, permanent = false });
+            Assert(!File.Exists(file), "file still exists after recycle delete");
+        });
+
+        await CheckAsync("fs.extract", async () =>
+        {
+            var source = Path.Combine(root, "extract-src");
+            Directory.CreateDirectory(source);
+            await File.WriteAllTextAsync(Path.Combine(source, "a.txt"), "a");
+            var archive = Path.Combine(root, "extract.zip");
+            System.IO.Compression.ZipFile.CreateFromDirectory(source, archive);
+            var destination = Path.Combine(root, "extract-dst");
+            await connection.RequestAsync(Commands.FileExtract, new { path = archive, destination });
+            Assert(File.Exists(Path.Combine(destination, "a.txt")), "extracted file missing");
+        });
+
+        await CheckAsync("fs.locks", async () =>
+        {
+            var file = Path.Combine(root, "locked.bin");
+            await File.WriteAllBytesAsync(file, new byte[10]);
+            using var handle = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            var response = await connection.RequestAsync(Commands.FileLocks, new { path = file }, TimeSpan.FromSeconds(60));
+            var locks = response.As<FileLockListDto>() ?? throw new InvalidOperationException("no locks payload");
+            Assert(
+                locks.Processes.Any(name => name.Contains("RemoteAdmin.IntegrationTest", StringComparison.OrdinalIgnoreCase)),
+                $"test process not listed: {string.Join(", ", locks.Processes)}");
+        });
+
+        await CheckAsync("fs.acl", async () =>
+        {
+            var response = await connection.RequestAsync(Commands.FileAcl, new { path = root });
+            var acl = response.As<FileAclDto>() ?? throw new InvalidOperationException("no ACL payload");
+            Assert(acl.Entries.Length > 0, "no ACL entries");
+            Assert(acl.Owner.Length > 0, "no owner");
+        });
+
+        await CheckAsync("fs.extract tar.gz", async () =>
+        {
+            var source = Path.Combine(root, "tar-src");
+            Directory.CreateDirectory(source);
+            await File.WriteAllTextAsync(Path.Combine(source, "b.txt"), "b");
+            var archive = Path.Combine(root, "extract.tar.gz");
+            await using (var file = File.Create(archive))
+            await using (var gzip = new System.IO.Compression.GZipStream(file, System.IO.Compression.CompressionLevel.Fastest))
+            await using (var tar = new System.Formats.Tar.TarWriter(gzip, System.Formats.Tar.TarEntryFormat.Pax))
+            {
+                tar.WriteEntry(Path.Combine(source, "b.txt"), "b.txt");
+            }
+
+            var destination = Path.Combine(root, "tar-dst");
+            await connection.RequestAsync(Commands.FileExtract, new { path = archive, destination });
+            Assert(File.Exists(Path.Combine(destination, "b.txt")), "tar.gz extracted file missing");
+        });
+
         await CheckAsync("fs.copy/properties/search", async () =>
         {
             var source = Path.Combine(root, "copy-source.txt");
@@ -236,6 +297,29 @@ internal static class Program
             await finished.Task.WaitAsync(TimeSpan.FromSeconds(10));
             var bytes = memory.ToArray();
             Assert(bytes.Length > 2 && bytes[0] == 0x50 && bytes[1] == 0x4B, "zip download failed");
+        });
+
+        await CheckAsync("fs.readText paging", async () =>
+        {
+            var file = Path.Combine(root, "paging.txt");
+            await File.WriteAllTextAsync(file, new string('A', 5000));
+            var first = (await connection.RequestAsync(Commands.FileReadText, new { path = file, maxBytes = 2000, offset = 0 })).As<TextFileDto>()!;
+            var second = (await connection.RequestAsync(Commands.FileReadText, new { path = file, maxBytes = 2000, offset = 2000 })).As<TextFileDto>()!;
+            var last = (await connection.RequestAsync(Commands.FileReadText, new { path = file, maxBytes = 2000, offset = 4000 })).As<TextFileDto>()!;
+            Assert(first.Text.Length == 2000 && first.Truncated, "first page wrong");
+            Assert(second.Text.Length == 2000 && second.Truncated, "second page wrong");
+            Assert(last.Text.Length == 1000 && !last.Truncated, "last page wrong");
+        });
+
+        await CheckAsync("fs.grep", async () =>
+        {
+            var folder = Path.Combine(root, "grep");
+            Directory.CreateDirectory(folder);
+            await File.WriteAllTextAsync(Path.Combine(folder, "a.txt"), "hello\nneedle here\nbye");
+            await File.WriteAllTextAsync(Path.Combine(folder, "b.txt"), "nothing");
+            var response = await connection.RequestAsync(Commands.FileGrep, new { path = folder, pattern = "needle", maxResults = 10 });
+            var result = response.As<GrepResultDto>() ?? throw new InvalidOperationException("no grep payload");
+            Assert(result.Matches.Length == 1 && result.Matches[0].Line == 2, $"unexpected matches: {result.Matches.Length}");
         });
 
         await CheckAsync("fs.hash", async () =>
@@ -387,6 +471,37 @@ internal static class Program
             await connection.RequestAsync(Commands.ShellStop, new { shellId = started.ShellId });
         });
 
+        await CheckAsync("shell exit code", async () =>
+        {
+            int? exitCode = null;
+            Action<RemoteAdmin.Shared.Message> onEvent = message =>
+            {
+                if (message.Command == Commands.ShellExit && message.As<ShellExitDto>() is { } exit)
+                {
+                    exitCode = exit.ExitCode;
+                }
+            };
+
+            connection.EventReceived += onEvent;
+            try
+            {
+                var response = await connection.RequestAsync(Commands.ShellStart, new { shellType = "cmd" });
+                var started = response.As<ShellStartDto>() ?? throw new InvalidOperationException("no payload");
+                await connection.RequestAsync(Commands.ShellStop, new { shellId = started.ShellId });
+                var deadline = DateTime.UtcNow.AddSeconds(10);
+                while (exitCode is null && DateTime.UtcNow < deadline)
+                {
+                    await Task.Delay(100);
+                }
+
+                Assert(exitCode is not null, "no shell exit event");
+            }
+            finally
+            {
+                connection.EventReceived -= onEvent;
+            }
+        });
+
         await CheckAsync("fs.download", async () =>
         {
             var source = Path.Combine(root, "download-source.txt");
@@ -443,7 +558,8 @@ internal static class Program
                 var info = response.As<ScreenInfoDto>() ?? throw new InvalidOperationException("no payload");
                 var jpeg = await frame.Task.WaitAsync(TimeSpan.FromSeconds(10));
                 Assert(info.Width > 0 && info.Height > 0, "screen size invalid");
-                Assert(jpeg.Length > 2 && jpeg[0] == 0xFF && jpeg[1] == 0xD8, "frame is not a JPEG");
+                var offset = (jpeg[0] & 1) == 1 ? 17 : 1;
+                Assert(jpeg.Length > offset + 2 && jpeg[offset] == 0xFF && jpeg[offset + 1] == 0xD8, "frame is not a JPEG");
 
                 var allResponse = await connection.RequestAsync(
                     Commands.ScreenStart,
@@ -490,7 +606,7 @@ internal static class Program
             {
                 var response = await connection.RequestAsync(Commands.AudioStart, new { system = true, microphone = false });
                 var format = response.As<AudioFormatDto>() ?? throw new InvalidOperationException("no audio format");
-                Assert(format.SampleRate > 0 && format.Channels == 1 && format.System, "system audio did not start");
+                Assert(format.SampleRate > 0 && format.Channels >= 1 && format.System, "system audio did not start");
                 var deadline = DateTime.UtcNow.AddSeconds(8);
                 while (DateTime.UtcNow < deadline && Volatile.Read(ref received) < 16000)
                 {
@@ -561,6 +677,186 @@ internal static class Program
             var result = response.As<AdminShellResultDto>() ?? throw new InvalidOperationException("no shell result");
             Assert(result.Output.Contains('2'), $"unexpected output: {result.Output}");
             Assert(result.ExitCode == 0, $"unexpected exit code {result.ExitCode}");
+        });
+
+        await CheckAsync("admin firewall/rdp", async () =>
+        {
+            var stateResponse = await connection.RequestAsync(Commands.AdminFirewallState);
+            _ = stateResponse.As<FirewallStateDto>() ?? throw new InvalidOperationException("no firewall state");
+            var rulesResponse = await connection.RequestAsync(Commands.AdminFirewallRules, timeout: TimeSpan.FromSeconds(60));
+            var rules = rulesResponse.As<FirewallRuleListDto>() ?? throw new InvalidOperationException("no firewall rules");
+            Assert(rules.Rules.Length > 0, "no firewall rules");
+            var rdpResponse = await connection.RequestAsync(Commands.AdminRdpState);
+            _ = rdpResponse.As<RdpStateDto>() ?? throw new InvalidOperationException("no RDP state");
+        });
+
+        await CheckAsync("proc.modules/memoryMap", async () =>
+        {
+            var pid = Environment.ProcessId;
+            var modulesResponse = await connection.RequestAsync(Commands.ProcessModules, new { pid }, timeout: TimeSpan.FromSeconds(60));
+            var modules = modulesResponse.As<ProcessModuleListDto>() ?? throw new InvalidOperationException("no modules payload");
+            Assert(modules.Modules.Length > 0, "no modules reported");
+            var mapResponse = await connection.RequestAsync(Commands.ProcessMemoryMap, new { pid }, timeout: TimeSpan.FromSeconds(60));
+            var map = mapResponse.As<MemoryMapDto>() ?? throw new InvalidOperationException("no memory map payload");
+            Assert(map.Regions.Length > 0, "no memory regions reported");
+        });
+
+        await CheckAsync("admin job object", async () =>
+        {
+            var response = await connection.RequestAsync(
+                Commands.AdminJobRun,
+                new { fileName = "cmd.exe", arguments = "/c exit 0", memoryLimitMb = 256 },
+                TimeSpan.FromSeconds(60));
+            var result = response.As<ProcessRunDto>() ?? throw new InvalidOperationException("no process payload");
+            Assert(result.Pid > 0, "no pid");
+        });
+
+        await CheckAsync("admin background job", async () =>
+        {
+            var startResponse = await connection.RequestAsync(
+                Commands.AdminJobStart,
+                new { command = "echo job-output-test", shellType = "cmd" });
+            var started = startResponse.As<JobInfoDto>() ?? throw new InvalidOperationException("no job payload");
+            JobOutputDto? output = null;
+            var deadline = DateTime.UtcNow.AddSeconds(10);
+            while (DateTime.UtcNow < deadline)
+            {
+                var outputResponse = await connection.RequestAsync(Commands.AdminJobOutput, new { id = started.Id });
+                output = outputResponse.As<JobOutputDto>();
+                if (output is { Running: false } && output.Output.Contains("job-output-test"))
+                {
+                    break;
+                }
+
+                await Task.Delay(250);
+            }
+
+            Assert(output is not null && output.Output.Contains("job-output-test"), $"job output missing: {output?.Output}");
+            var listResponse = await connection.RequestAsync(Commands.AdminJobList);
+            _ = listResponse.As<JobListDto>() ?? throw new InvalidOperationException("no job list");
+        });
+
+        await CheckAsync("mtls CA chain", () =>
+        {
+            using var authority = Certificates.CreateCertificateAuthority();
+            using var signed = Certificates.CreateClientCertificateSignedBy(authority);
+            using var other = Certificates.CreateClientCertificate();
+            Assert(Certificates.ChainsTo(signed, authority), "signed certificate does not chain to its CA");
+            Assert(!Certificates.ChainsTo(other, authority), "unrelated certificate chains to the CA");
+            return Task.CompletedTask;
+        });
+
+        await CheckAsync("avi recorder", () =>
+        {
+            var path = Path.Combine(root, "record.avi");
+            using (var recorder = new AviRecorder(path, 10, 320, 200))
+            {
+                var jpeg = new byte[] { 0xFF, 0xD8, 0xFF, 0xD9 };
+                recorder.WriteFrame(jpeg);
+                recorder.WriteFrame(jpeg);
+            }
+
+            var bytes = File.ReadAllBytes(path);
+            Assert(bytes.Length > 200, "avi too small");
+            Assert(bytes[0] == (byte)'R' && bytes[1] == (byte)'I' && bytes[2] == (byte)'F' && bytes[3] == (byte)'F', "not a RIFF file");
+            return Task.CompletedTask;
+        });
+
+        await CheckAsync("admin disks", async () =>
+        {
+            var response = await connection.RequestAsync(Commands.AdminDisksList, timeout: TimeSpan.FromSeconds(60));
+            _ = response.As<DiskListDto>() ?? throw new InvalidOperationException("no disk payload");
+        });
+
+        await CheckAsync("socks5 proxy", async () =>
+        {
+            using var proxy = new SocksProxy(connection, GetFreePort());
+            using var tcp = new TcpClient();
+            await tcp.ConnectAsync(IPAddress.Loopback, proxy.Port);
+            var stream = tcp.GetStream();
+
+            await stream.WriteAsync(new byte[] { 5, 1, 0 });
+            var greeting = new byte[2];
+            await stream.ReadExactlyAsync(greeting);
+            Assert(greeting[0] == 5 && greeting[1] == 0, "bad greeting reply");
+
+            // CONNECT to the integration listener on this machine.
+            await stream.WriteAsync(new byte[] { 5, 1, 0, 1, 127, 0, 0, 1, (byte)(port >> 8), (byte)(port & 0xFF) });
+            var reply = new byte[10];
+            await stream.ReadExactlyAsync(reply);
+            Assert(reply[0] == 5 && reply[1] == 0, $"connect failed: code {reply[1]}");
+        });
+
+        await CheckAsync("opus codec", () =>
+        {
+            var encoder = Concentus.OpusCodecFactory.CreateEncoder(16000, 1, Concentus.Enums.OpusApplication.OPUS_APPLICATION_AUDIO, null!);
+            var decoder = Concentus.OpusCodecFactory.CreateDecoder(16000, 1, null!);
+            var pcm = new short[320];
+            for (var i = 0; i < pcm.Length; i++)
+            {
+                pcm[i] = (short)(Math.Sin(i / 10.0) * 8000);
+            }
+
+            var encoded = new byte[1000];
+            var written = encoder.Encode(pcm, pcm.Length, encoded, encoded.Length);
+            Assert(written > 0, "nothing encoded");
+            var decoded = new short[320];
+            var samples = decoder.Decode(encoded.AsSpan(0, written), decoded.AsSpan(), decoded.Length, false);
+            Assert(samples == 320, $"decoded {samples} samples");
+            return Task.CompletedTask;
+        });
+
+        await CheckAsync("read-only role", () =>
+        {
+            Assert(RoleContext.IsWriteCommand(Commands.FileDelete), "fs.delete should be a write command");
+            Assert(RoleContext.IsWriteCommand(Commands.ProcessKill), "proc.kill should be a write command");
+            Assert(RoleContext.IsWriteCommand(Commands.SelfUninstall), "self.uninstall should be a write command");
+            Assert(!RoleContext.IsWriteCommand(Commands.FileList), "fs.list must not be a write command");
+            Assert(!RoleContext.IsWriteCommand(Commands.ScreenStart), "screen.start must not be a write command");
+            return Task.CompletedTask;
+        });
+
+        await CheckAsync("totp", () =>
+        {
+            var secret = Totp.GenerateSecret();
+            var code = Totp.Compute(secret);
+            Assert(code.Length == 6, "code length");
+            Assert(Totp.Validate(secret, code), "valid code rejected");
+            Assert(!Totp.Validate(secret, "12"), "short code accepted");
+            Assert(!Totp.Validate(Totp.GenerateSecret(), code), "code accepted for another secret");
+            return Task.CompletedTask;
+        });
+
+        await CheckAsync("admin start process", async () =>
+        {
+            var response = await connection.RequestAsync(
+                Commands.AdminStartProcess,
+                new { path = "cmd.exe", arguments = "/c exit 0" },
+                TimeSpan.FromSeconds(30));
+            var result = response.As<ProcessRunDto>() ?? throw new InvalidOperationException("no process payload");
+            Assert(result.Pid > 0, "no pid");
+        });
+
+        await CheckAsync("webdav server", async () =>
+        {
+            var folder = Path.Combine(root, "webdav");
+            Directory.CreateDirectory(folder);
+            await File.WriteAllTextAsync(Path.Combine(folder, "hello.txt"), "webdav-content");
+            using var webDav = new WebDavServer(connection, GetFreePort(), folder);
+            using var http = new HttpClient { BaseAddress = new Uri(webDav.Url) };
+
+            var options = await http.SendAsync(new HttpRequestMessage(HttpMethod.Options, "/"));
+            Assert(options.StatusCode == HttpStatusCode.OK, $"options: {options.StatusCode}");
+
+            var propFindRequest = new HttpRequestMessage(new HttpMethod("PROPFIND"), "/");
+            propFindRequest.Headers.Add("Depth", "1");
+            var propFind = await http.SendAsync(propFindRequest);
+            var xml = await propFind.Content.ReadAsStringAsync();
+            Assert((int)propFind.StatusCode == 207, $"propfind: {propFind.StatusCode}");
+            Assert(xml.Contains("hello.txt"), "file missing in propfind");
+
+            var content = await http.GetStringAsync("/hello.txt");
+            Assert(content == "webdav-content", $"get returned '{content}'");
         });
 
         await CheckAsync("startup shortcut", () =>
@@ -654,8 +950,140 @@ internal static class Program
         });
     }
 
-    private static Process StartClient(string clientExe, string arguments) =>
-        Process.Start(new ProcessStartInfo(clientExe, arguments)
+    private static async Task CheckWebSocketAsync(string clientExe, X509Certificate2 serverCertificate)
+    {
+        await CheckAsync("websocket transport", async () =>
+        {
+            var httpPort = GetFreePort();
+            await using var listener = new AgentListener(serverCertificate, _ => true);
+            var connected = new TaskCompletionSource<AgentConnection>(TaskCreationOptions.RunContinuationsAsynchronously);
+            listener.AgentConnected += connection => connected.TrySetResult(connection);
+            listener.Start(GetFreePort());
+            listener.StartWebSocket(httpPort);
+
+            using var client = StartClient(clientExe, $"--server ws://localhost:{httpPort}/");
+            try
+            {
+                var connection = await connected.Task.WaitAsync(TimeSpan.FromSeconds(20));
+                Console.WriteLine($"      websocket connected: {connection.Hello?.Name}");
+                await connection.DisposeAsync();
+            }
+            finally
+            {
+                client.Kill(true);
+            }
+        });
+    }
+
+    private static async Task CheckSelfUpdateAsync(string root, string clientExe, X509Certificate2 serverCertificate)
+    {
+        await CheckAsync("agent self update", async () =>
+        {
+            var folder = Path.Combine(root, "update-agent");
+            Directory.CreateDirectory(folder);
+            var sourceFolder = Path.GetDirectoryName(clientExe)!;
+            foreach (var file in Directory.EnumerateFiles(sourceFolder, "*", SearchOption.AllDirectories))
+            {
+                var relative = Path.GetRelativePath(sourceFolder, file);
+                var destination = Path.Combine(folder, relative);
+                Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+                File.Copy(file, destination, true);
+            }
+
+            var copyExe = Path.Combine(folder, "RemoteAdmin.Client.exe");
+
+            var port = GetFreePort();
+            await using var listener = new AgentListener(serverCertificate, _ => true);
+            var connected = new TaskCompletionSource<AgentConnection>(TaskCreationOptions.RunContinuationsAsynchronously);
+            listener.AgentConnected += connection => connected.TrySetResult(connection);
+            listener.Start(port);
+
+            using var client = StartClient(
+                copyExe,
+                $"--server 127.0.0.1:{port} --fingerprint {Certificates.Fingerprint(serverCertificate)}");
+            var connection = await connected.Task.WaitAsync(TimeSpan.FromSeconds(20));
+
+            // Fake new build: a valid PE signature and more than 1 MB.
+            var payload = new byte[2 * 1024 * 1024];
+            payload[0] = (byte)'M';
+            payload[1] = (byte)'Z';
+
+            var channel = connection.AllocateChannel();
+            await connection.RequestAsync(Commands.SelfUpdate, new { channel, size = (long)payload.Length }, TimeSpan.FromSeconds(30));
+            await connection.SendBinaryAsync(channel, payload);
+            await connection.SendBinaryAsync(channel, ReadOnlyMemory<byte>.Empty);
+
+            // The updater waits ~4 s, swaps the exe and kills the agent.
+            var deadline = DateTime.UtcNow.AddSeconds(30);
+            long length = 0;
+            while (DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(500);
+                try
+                {
+                    using var handle = File.Open(copyExe, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                    length = handle.Length;
+                }
+                catch
+                {
+                    continue;
+                }
+
+                if (length == payload.Length)
+                {
+                    break;
+                }
+            }
+
+            Assert(length == payload.Length, $"agent not replaced (size {length}, expected {payload.Length})");
+            client.Kill(true);
+        });
+    }
+
+    private static async Task CheckGuestModeAsync(string clientExe, X509Certificate2 serverCertificate)
+    {
+        await CheckAsync("guest agent mode", async () =>
+        {
+            var port = GetFreePort();
+            await using var listener = new AgentListener(serverCertificate, _ => true);
+            var connected = new TaskCompletionSource<AgentConnection>(TaskCreationOptions.RunContinuationsAsynchronously);
+            listener.AgentConnected += connection => connected.TrySetResult(connection);
+            listener.Start(port);
+
+            using var client = StartClient(
+                clientExe,
+                $"--server 127.0.0.1:{port} --fingerprint {Certificates.Fingerprint(serverCertificate)} --guest");
+            try
+            {
+                var connection = await connected.Task.WaitAsync(TimeSpan.FromSeconds(20));
+                try
+                {
+                    await connection.RequestAsync(Commands.SystemInfo);
+                    var refused = false;
+                    try
+                    {
+                        await connection.RequestAsync(Commands.ProcessList);
+                    }
+                    catch (RemoteException)
+                    {
+                        refused = true;
+                    }
+
+                    Assert(refused, "guest agent accepted a non-guest command");
+                }
+                finally
+                {
+                    await connection.DisposeAsync();
+                }
+            }
+            finally
+            {
+                client.Kill(true);
+            }
+        });
+    }
+
+    private static Process StartClient(string clientExe, string arguments) =>        Process.Start(new ProcessStartInfo(clientExe, arguments)
         {
             UseShellExecute = false,
             RedirectStandardOutput = true,

@@ -42,7 +42,16 @@ public sealed partial class ClientTab
         var applyStartup = new Button { Text = "Set startup", Width = 90 };
         applyStartup.Click += (_, _) => _ = ControlServiceAsync("config");
 
-        toolbar.Controls.AddRange(new Control[] { refresh, start, stop, restart, details, _serviceFilter, _serviceStartup, applyStartup });
+        var createService = new Button { Text = "Create…", Width = 75 };
+        createService.Click += (_, _) => _ = CreateServiceAsync();
+
+        var deleteService = new Button { Text = "Delete", Width = 65 };
+        deleteService.Click += (_, _) => _ = DeleteServiceAsync();
+
+        var scheduleRestart = new Button { Text = "Restart at…", Width = 90 };
+        scheduleRestart.Click += (_, _) => _ = ScheduleRestartAsync();
+
+        toolbar.Controls.AddRange(new Control[] { refresh, start, stop, restart, details, createService, deleteService, scheduleRestart, _serviceFilter, _serviceStartup, applyStartup });
 
         _serviceGrid.Dock = DockStyle.Fill;
         _serviceGrid.ReadOnly = true;
@@ -106,6 +115,90 @@ public sealed partial class ClientTab
         finally
         {
             _servicesBusy = false;
+        }
+    }
+
+    private async Task CreateServiceAsync()
+    {
+        var values = Prompt(
+            "Create service",
+            ("Name", ""),
+            ("Display name", ""),
+            ("Binary path", ""),
+            ("Startup (Automatic, Manual, Disabled)", "Manual"));
+        if (values is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await RequestAsync(
+                Commands.ServicesCreate,
+                new { name = values[0], displayName = values[1], binaryPath = values[2], startupType = values[3] },
+                60);
+            await LoadServicesAsync();
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private async Task DeleteServiceAsync()
+    {
+        if (_serviceGrid.SelectedRows.Count == 0 || _serviceGrid.SelectedRows[0].Tag is not ServiceEntryDto service)
+        {
+            return;
+        }
+
+        if (MessageBox.Show(
+                FindForm(),
+                $"Delete service {service.Name}? This removes its registration.",
+                "Delete service",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        try
+        {
+            await RequestAsync(Commands.ServicesDelete, new { name = service.Name }, 60);
+            await LoadServicesAsync();
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private async Task ScheduleRestartAsync()
+    {
+        if (_serviceGrid.SelectedRows.Count == 0 || _serviceGrid.SelectedRows[0].Tag is not ServiceEntryDto service)
+        {
+            return;
+        }
+
+        var values = Prompt("Schedule a service restart", ("Time (HH:mm)", "03:00"));
+        if (values is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await RequestAsync(Commands.AdminServiceSchedule, new { name = service.Name, time = values[0] }, 60);
+            MessageBox.Show(
+                FindForm(),
+                $"Task 'Argus-Restart-{service.Name}' created for {values[0]}.",
+                "Scheduled",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
         }
     }
 

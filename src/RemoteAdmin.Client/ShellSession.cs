@@ -41,7 +41,20 @@ internal sealed class ShellSession : IDisposable
                 _ = connection.SendShellOutputAsync(id, eventArgs.Data + "\r\n", true);
             }
         };
-        _process.Exited += (_, _) => _ = connection.SendShellExitAsync(id);
+        _process.Exited += (_, _) =>
+        {
+            var exitCode = -1;
+            try
+            {
+                exitCode = _process.ExitCode;
+            }
+            catch
+            {
+                // Process handle already released.
+            }
+
+            _ = connection.SendShellExitAsync(id, exitCode);
+        };
 
         _process.Start();
         _process.BeginOutputReadLine();

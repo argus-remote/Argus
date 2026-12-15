@@ -9,6 +9,10 @@ public sealed partial class ClientTab
     private readonly TextBox _networkHost = new();
     private readonly NumericUpDown _networkPort = new();
     private readonly RichTextBox _networkOutput = new();
+    private readonly NumericUpDown _socksPort = new();
+    private readonly Button _socksButton = new();
+    private readonly Label _socksStatus = new();
+    private SocksProxy? _socks;
 
     private TabPage CreateNetworkTab()
     {
@@ -41,9 +45,21 @@ public sealed partial class ClientTab
         var clear = new Button { Text = "Clear output", Width = 90 };
         clear.Click += (_, _) => _networkOutput.Clear();
 
+        _socksPort.Width = 60;
+        _socksPort.Minimum = 1;
+        _socksPort.Maximum = 65535;
+        _socksPort.Value = 1080;
+        _socksButton.Text = "Start SOCKS5";
+        _socksButton.Width = 95;
+        _socksButton.Click += (_, _) => ToggleSocksProxy();
+        _socksStatus.AutoSize = true;
+        _socksStatus.Padding = new Padding(8, 7, 0, 0);
+        _socksStatus.Text = "SOCKS5 stopped";
+
         toolbar.Controls.AddRange(new Control[]
         {
-            refresh, _networkHost, _networkPort, ping, resolve, testPort, trace, clear
+            refresh, _networkHost, _networkPort, ping, resolve, testPort, trace, clear,
+            _socksPort, _socksButton, _socksStatus
         });
 
         _networkGrid.Dock = DockStyle.Fill;
@@ -119,6 +135,35 @@ public sealed partial class ClientTab
         {
             ShowError(exception);
         }
+    }
+
+    private void ToggleSocksProxy()
+    {
+        if (_socks is not null)
+        {
+            _socks.Dispose();
+            _socks = null;
+            _socksButton.Text = "Start SOCKS5";
+            _socksStatus.Text = "SOCKS5 stopped";
+            return;
+        }
+
+        try
+        {
+            _socks = new SocksProxy(_connection, (int)_socksPort.Value);
+            _socksButton.Text = "Stop SOCKS5";
+            _socksStatus.Text = $"SOCKS5 on 127.0.0.1:{_socks.Port}";
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private void CleanupNetwork()
+    {
+        _socks?.Dispose();
+        _socks = null;
     }
 
     private async void PingHostButton(object? sender, EventArgs e)

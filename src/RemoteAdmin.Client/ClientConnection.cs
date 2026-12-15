@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO.Compression;
+using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
@@ -15,10 +16,12 @@ namespace RemoteAdmin.Client;
 /// <summary>Encrypted connection to the management server plus the handlers for every command.</summary>
 internal sealed class ClientConnection : IAsyncDisposable
 {
-    private const string Version = "2.0.0";
+    private const string Version = Versions.Agent;
 
-    private readonly TcpClient _tcp;
-    private readonly SslStream _ssl;
+    /// <summary>Set when the pinned server certificate does not match: the agent must not keep retrying.</summary>
+    public static bool ServerCertificateMismatch { get; private set; }
+
+    private readonly TcpClient? _tcp;
     private readonly FrameChannel _channel;
     private readonly AgentConfig _config;
     private readonly CancellationTokenSource _cts;
@@ -29,37 +32,97 @@ internal sealed class ClientConnection : IAsyncDisposable
     private readonly Dictionary<int, ShellSession> _shells = new();
     private int _nextShellId;
     private ScreenStreamer? _screen;
+    private ConsentBanner? _consent;
     private MonitorDto? _activeMonitor;
     private AudioStreamer? _audio;
     private MediaPlayerHost? _media;
     private X509Certificate2? _clientCertificate;
     private bool _disposed;
 
-    private ClientConnection(TcpClient tcp, SslStream ssl, AgentConfig config, CancellationToken cancellationToken)
+    private ClientConnection(Stream stream, TcpClient? tcp, AgentConfig config, CancellationToken cancellationToken)
     {
         _tcp = tcp;
-        _ssl = ssl;
         _config = config;
-        _channel = new FrameChannel(ssl);
+        _channel = new FrameChannel(stream);
         _cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
     }
 
     public static async Task<ClientConnection> ConnectAsync(AgentConfig config, string host, int port, CancellationToken cancellationToken)
     {
+        if (host.StartsWith("ws://", StringComparison.OrdinalIgnoreCase)
+            || host.StartsWith("wss://", StringComparison.OrdinalIgnoreCase))
+        {
+            return await ConnectWebSocketAsync(config, host, cancellationToken);
+        }
+
         host = host.Trim();
         if (host.Length > 1 && host[0] == '[' && host[^1] == ']')
         {
             host = host[1..^1];
         }
 
-        var tcp = host.Contains(':')
-            ? new TcpClient(AddressFamily.InterNetworkV6)
-            : new TcpClient();
-        await tcp.ConnectAsync(host, port, cancellationToken);
+        TcpClient tcp;
+        Stream networkStream;
+        var dohAddresses = string.IsNullOrWhiteSpace(config.DohServer) || IPAddress.TryParse(host, out _)
+            ? null
+            : await ResolveWithDohAsync(config.DohServer, host, cancellationToken);
+        if (!string.IsNullOrWhiteSpace(config.Proxy))
+        {
+            // Outbound HTTP proxy: open a CONNECT tunnel, then run TLS inside it.
+            var proxy = new Uri(config.Proxy);
+            tcp = new TcpClient();
+            await tcp.ConnectAsync(proxy.Host, proxy.Port, cancellationToken);
+            networkStream = tcp.GetStream();
+            await NegotiateProxyTunnelAsync(networkStream, host, port, proxy, cancellationToken);
+        }
+        else if (config.Ipv6Only)
+        {
+            var addresses = await Dns.GetHostAddressesAsync(host, cancellationToken);
+            var ipv6 = addresses.FirstOrDefault(address => address.AddressFamily == AddressFamily.InterNetworkV6)
+                       ?? throw new InvalidOperationException($"No IPv6 address for {host}");
+            tcp = new TcpClient(AddressFamily.InterNetworkV6);
+            await tcp.ConnectAsync(new IPEndPoint(ipv6, port), cancellationToken);
+            networkStream = tcp.GetStream();
+        }
+        else
+        {
+            tcp = host.Contains(':')
+                ? new TcpClient(AddressFamily.InterNetworkV6)
+                : new TcpClient();
+            if (dohAddresses is { Length: > 0 })
+            {
+                Exception? lastError = null;
+                foreach (var address in dohAddresses)
+                {
+                    try
+                    {
+                        await tcp.ConnectAsync(new IPEndPoint(address, port), cancellationToken);
+                        lastError = null;
+                        break;
+                    }
+                    catch (Exception exception)
+                    {
+                        lastError = exception;
+                    }
+                }
+
+                if (lastError is not null)
+                {
+                    throw lastError;
+                }
+            }
+            else
+            {
+                await tcp.ConnectAsync(host, port, cancellationToken);
+            }
+
+            networkStream = tcp.GetStream();
+        }
+
         tcp.NoDelay = true;
         SocketTuning.EnableKeepAlive(tcp.Client);
-        var ssl = new SslStream(tcp.GetStream(), false);
-        var connection = new ClientConnection(tcp, ssl, config, cancellationToken);
+        var ssl = new SslStream(networkStream, false);
+        var connection = new ClientConnection(ssl, tcp, config, cancellationToken);
         try
         {
             var options = new SslClientAuthenticationOptions
@@ -88,6 +151,138 @@ internal sealed class ClientConnection : IAsyncDisposable
         return connection;
     }
 
+    /// <summary>Resolves A and AAAA records through a DNS-over-HTTPS JSON endpoint.</summary>
+    private static async Task<IPAddress[]> ResolveWithDohAsync(string dohServer, string host, CancellationToken cancellationToken)
+    {
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+        http.DefaultRequestHeaders.Add("accept", "application/dns-json");
+        var addresses = new List<IPAddress>();
+        foreach (var type in new[] { "A", "AAAA" })
+        {
+            var url = $"{dohServer.TrimEnd('/')}?name={Uri.EscapeDataString(host)}&type={type}";
+            using var response = await http.GetAsync(url, cancellationToken);
+            response.EnsureSuccessStatusCode();
+            using var document = System.Text.Json.JsonDocument.Parse(
+                await response.Content.ReadAsStringAsync(cancellationToken));
+            if (!document.RootElement.TryGetProperty("Answer", out var answers))
+            {
+                continue;
+            }
+
+            foreach (var answer in answers.EnumerateArray())
+            {
+                if (answer.TryGetProperty("data", out var data) && IPAddress.TryParse(data.GetString(), out var address))
+                {
+                    addresses.Add(address);
+                }
+            }
+        }
+
+        return addresses.ToArray();
+    }
+
+    /// <summary>Opens an HTTP CONNECT tunnel through an outbound proxy.</summary>
+    private static async Task NegotiateProxyTunnelAsync(Stream stream, string host, int port, Uri proxy, CancellationToken cancellationToken)
+    {
+        var request = new System.Text.StringBuilder();
+        request.Append($"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n");
+        if (!string.IsNullOrEmpty(proxy.UserInfo))
+        {
+            var credentials = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(Uri.UnescapeDataString(proxy.UserInfo)));
+            request.Append($"Proxy-Authorization: Basic {credentials}\r\n");
+        }
+
+        request.Append("\r\n");
+        await stream.WriteAsync(System.Text.Encoding.ASCII.GetBytes(request.ToString()), cancellationToken);
+
+        var response = new System.Text.StringBuilder();
+        var single = new byte[1];
+        while (!response.ToString().EndsWith("\r\n\r\n", StringComparison.Ordinal))
+        {
+            if (await stream.ReadAsync(single, cancellationToken) == 0)
+            {
+                throw new IOException("The proxy closed the connection.");
+            }
+
+            response.Append((char)single[0]);
+            if (response.Length > 8192)
+            {
+                throw new IOException("Proxy response too large.");
+            }
+        }
+
+        var statusLine = response.ToString().Split('\r')[0];
+        if (!statusLine.Contains(" 200", StringComparison.Ordinal))
+        {
+            throw new IOException("Proxy refused the tunnel: " + statusLine);
+        }
+    }
+
+    /// <summary>
+    /// Connects over a WebSocket URL (ws/wss): used through HTTP tunnels such as ngrok.
+    /// The tunnel provides the transport encryption for wss; the PSK/mTLS still gate access.
+    /// </summary>
+    private static async Task<ClientConnection> ConnectWebSocketAsync(AgentConfig config, string url, CancellationToken cancellationToken)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
+        {
+            throw new UriFormatException($"Invalid WebSocket address: {url}");
+        }
+
+        var socket = new System.Net.WebSockets.ClientWebSocket();
+        if (!string.IsNullOrWhiteSpace(config.Proxy))
+        {
+            socket.Options.Proxy = new WebProxy(config.Proxy);
+        }
+
+        try
+        {
+            await socket.ConnectAsync(uri, cancellationToken);
+        }
+        catch
+        {
+            socket.Dispose();
+            throw;
+        }
+
+        return new ClientConnection(new WebSocketStream(socket), null, config, cancellationToken);
+    }
+
+    /// <summary>
+    /// Compares the running executable with the agent.sha256 record next to it
+    /// (written on first run or by an update). Detects a modified or corrupted binary.
+    /// </summary>
+    private static bool VerifyBinary()
+    {
+        try
+        {
+            var executable = Environment.ProcessPath;
+            if (executable is null)
+            {
+                return false;
+            }
+
+            string hash;
+            using (var stream = File.OpenRead(executable))
+            {
+                hash = Convert.ToHexString(SHA256.HashData(stream));
+            }
+
+            var record = Path.Combine(AppContext.BaseDirectory, "agent.sha256");
+            if (!File.Exists(record))
+            {
+                File.WriteAllText(record, hash);
+                return true;
+            }
+
+            return string.Equals(File.ReadAllText(record).Trim(), hash, StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     /// <summary>Certificate pinning: trust the pinned SHA-256 fingerprint, or pin on first use.</summary>
     private bool ValidateServerCertificate(object sender, X509Certificate? certificate, X509Chain? chain, SslPolicyErrors errors)
     {
@@ -111,6 +306,7 @@ internal sealed class ClientConnection : IAsyncDisposable
         }
 
         Console.WriteLine($"[!] Server certificate mismatch (expected {_config.PinnedFingerprint}, got {fingerprint})");
+        ServerCertificateMismatch = true;
         return false;
     }
 
@@ -128,7 +324,10 @@ internal sealed class ClientConnection : IAsyncDisposable
                 RuntimeInformation.ProcessArchitecture.ToString(),
                 Version,
                 _config.Psk,
-                AdminTools.IsElevated));
+                AdminTools.IsElevated,
+                Guid.NewGuid().ToString("N"),
+                VerifyBinary(),
+                _clientCertificate is null ? "" : Certificates.Fingerprint(_clientCertificate)));
 
         var acknowledgement = await SendAndWaitAsync(hello, TimeSpan.FromSeconds(10), _cts.Token);
         if (acknowledgement.Kind == "error")
@@ -222,6 +421,11 @@ internal sealed class ClientConnection : IAsyncDisposable
     {
         try
         {
+            if (_config.GuestMode && !IsGuestAllowed(request.Command))
+            {
+                throw new UnauthorizedAccessException("Guest mode: command not allowed.");
+            }
+
             switch (request.Command)
             {
                 case Commands.FileDownload:
@@ -232,6 +436,9 @@ internal sealed class ClientConnection : IAsyncDisposable
                     return;
                 case Commands.FileUpload:
                     await PrepareUploadAsync(request);
+                    return;
+                case Commands.SelfUpdate:
+                    await PrepareUpdateAsync(request);
                     return;
             }
 
@@ -251,6 +458,18 @@ internal sealed class ClientConnection : IAsyncDisposable
         }
     }
 
+    /// <summary>Commands a guest agent still answers: read-only system information.</summary>
+    private static readonly HashSet<string> GuestCommands = new(StringComparer.Ordinal)
+    {
+        Commands.SystemInfo,
+        Commands.SystemHardware,
+        Commands.SystemPing,
+        Commands.MonitorsList,
+        Commands.SoftwareList
+    };
+
+    private static bool IsGuestAllowed(string command) => GuestCommands.Contains(command);
+
     private object? Dispatch(Message request) => request.Command switch
     {
         Commands.SystemInfo => GetSystemInfo(),
@@ -262,20 +481,28 @@ internal sealed class ClientConnection : IAsyncDisposable
         Commands.MessageShow => ShowMessage(request),
         Commands.ClipboardGet => new ClipboardDto(ClipboardTools.GetText()),
         Commands.ClipboardSet => SetClipboard(request),
-        Commands.MonitorsList => new MonitorListDto(HardwareInfo.GetMonitors()),
+        Commands.MonitorsList => new MonitorListDto(
+            HardwareInfo.GetMonitors(),
+            ActiveMonitorIndex(HardwareInfo.GetMonitors())),
         Commands.ScreenStart => StartScreen(request),
         Commands.ScreenStop => StopScreen(),
         Commands.AudioStart => StartAudio(request),
         Commands.AudioStop => StopAudio(),
+        Commands.AudioDevices => AudioStreamer.ListDevices(),
         Commands.MediaPlay => PlayMedia(request),
         Commands.MediaStop => StopMedia(),
-        Commands.SelfUninstall => UninstallSelf(),
-        Commands.InputMouse => HandleMouse(request),
+        Commands.SocksConnect => ConnectSocks(request),
+        Commands.SelfUninstall => UninstallSelf(),        Commands.InputMouse => HandleMouse(request),
+        Commands.InputTouch => HandleTouch(request),
         Commands.InputKey => HandleKey(request),
         Commands.InputText => HandleText(request),
         Commands.FileDrives => new DriveListDto(FileTools.GetDrives()),
         Commands.FileList => FileTools.List(GetPath(request)),
         Commands.FileDelete => DeleteFile(request),
+        Commands.FileExtract => ExtractArchive(request),
+        Commands.FileLocks => LockingProcesses(request),
+        Commands.FileAcl => FileTools.Acl(GetPath(request)),
+        Commands.FileAclTakeOwnership => FileTools.TakeOwnership(GetPath(request)),
         Commands.FileMkdir => MakeDirectory(request),
         Commands.FileRename => RenamePath(request),
         Commands.FileSearch => SearchFiles(request),
@@ -283,16 +510,22 @@ internal sealed class ClientConnection : IAsyncDisposable
         Commands.FileProperties => FileTools.Properties(GetPath(request)),
         Commands.FileReadText => ReadText(request),
         Commands.FileWriteText => WriteText(request),
-        Commands.FileHash => FileTools.Hash(GetPath(request)),
+        Commands.FileHash => HashFile(request),
+        Commands.FileGrep => GrepFiles(request),
         Commands.FileFolderSizes => FileTools.FolderSizes(GetPath(request)),
         Commands.ProcessList => ProcessTools.List(),
         Commands.ProcessKill => KillProcess(request),
         Commands.ProcessPriority => SetPriority(request),
         Commands.ProcessSuspend => ToggleSuspend(request, true),
         Commands.ProcessResume => ToggleSuspend(request, false),
+        Commands.ProcessModules => ProcessTools.Modules(PidOf(request)),
+        Commands.ProcessMemoryMap => ProcessTools.MemoryMap(PidOf(request)),
+        Commands.ProcessWindow => WindowAction(request),
         Commands.ServicesList => new ServiceListDto(ServiceManager.List()),
         Commands.ServicesControl => ControlService(request),
         Commands.ServicesDetails => ShowServiceDetails(request),
+        Commands.ServicesCreate => CreateService(request),
+        Commands.ServicesDelete => DeleteService(request),
         Commands.StartupList => StartupManager.List(),
         Commands.StartupDelete => DeleteStartup(request),
         Commands.SoftwareList => SoftwareInventory.List(),
@@ -309,6 +542,7 @@ internal sealed class ClientConnection : IAsyncDisposable
         Commands.RegistryDeleteValue => DeleteRegistryValue(request),
         Commands.RegistryCreateKey => CreateRegistryKey(request),
         Commands.RegistryDeleteKey => DeleteRegistryKey(request),
+        Commands.RegistrySearch => SearchRegistry(request),
         Commands.AdminUsersList => AdminTools.ListUsers(),
         Commands.AdminUserCreate => AdminTools.CreateUser(request.As<UserCreateRequest>() ?? throw new InvalidDataException("Invalid user payload")),
         Commands.AdminUserDelete => AdminTools.DeleteUser(request.As<UserNameRequest>() ?? throw new InvalidDataException("Invalid user payload")),
@@ -320,6 +554,37 @@ internal sealed class ClientConnection : IAsyncDisposable
         Commands.AdminTaskCreate => AdminTools.CreateTask(request.As<ScheduledTaskCreateRequest>() ?? throw new InvalidDataException("Invalid task payload")),
         Commands.AdminEventsList => AdminTools.ListEvents(request.As<EventLogRequest>() ?? new EventLogRequest("System", 100)),
         Commands.AdminShell => AdminTools.RunPowerShell(request.As<AdminShellRequest>() ?? throw new InvalidDataException("Invalid shell payload")),
+        Commands.AdminGroupsList => AdminTools.ListGroups(),
+        Commands.AdminDriversList => AdminTools.ListDrivers(),
+        Commands.AdminFirewallState => AdminTools.FirewallState(),
+        Commands.AdminFirewallSet => AdminTools.SetFirewallState(request.As<FirewallSetRequest>() ?? throw new InvalidDataException("Invalid firewall payload")),
+        Commands.AdminFirewallRules => AdminTools.FirewallRules(),
+        Commands.AdminRdpState => AdminTools.RdpState(),
+        Commands.AdminRdpSet => AdminTools.SetRdpState(request.As<RdpStateDto>() ?? throw new InvalidDataException("Invalid RDP payload")),
+        Commands.AdminPrintersList => AdminTools.ListPrinters(),
+        Commands.AdminDisksList => AdminTools.ListDisks(),
+        Commands.AdminDevicesList => AdminTools.ListDevices(),
+        Commands.AdminDriverSet => AdminTools.SetDriverStart(request.As<DriverStartRequest>() ?? throw new InvalidDataException("Invalid driver payload")),
+        Commands.AdminCleanup => AdminTools.Cleanup(),
+        Commands.AdminSessionLogoff => AdminTools.LogoffSession(request.As<SessionIdRequest>() ?? throw new InvalidDataException("Invalid session payload")),
+        Commands.AdminLicense => AdminTools.LicenseInfo(),
+        Commands.AdminMsiInstall => AdminTools.InstallMsi(request.As<MsiInstallRequest>() ?? throw new InvalidDataException("Invalid MSI payload")),
+        Commands.AdminEnvSet => AdminTools.SetEnvironment(request.As<EnvSetRequest>() ?? throw new InvalidDataException("Invalid environment payload")),
+        Commands.AdminPageFileList => AdminTools.ListPageFiles(),
+        Commands.AdminPageFileSet => AdminTools.SetPageFile(request.As<PageFileSetRequest>() ?? throw new InvalidDataException("Invalid pagefile payload")),
+        Commands.AdminRestorePoint => AdminTools.CreateRestorePoint(request.As<RestorePointRequest>() ?? throw new InvalidDataException("Invalid restore payload")),
+        Commands.AdminStartProcess => AdminTools.StartProcess(request.As<StartProcessRequest>() ?? throw new InvalidDataException("Invalid start payload")),
+        Commands.AdminSoftwareUninstall => AdminTools.UninstallSoftware(request.As<SoftwareUninstallRequest>() ?? throw new InvalidDataException("Invalid uninstall payload")),
+        Commands.AdminRunAs => AdminTools.RunAs(request.As<RunAsRequest>() ?? throw new InvalidDataException("Invalid run-as payload")),
+        Commands.AdminJobRun => AdminTools.RunInJob(request.As<JobRunRequest>() ?? throw new InvalidDataException("Invalid job payload")),
+        Commands.AdminJobStart => AdminTools.StartBackgroundJob(request.As<JobStartRequest>() ?? throw new InvalidDataException("Invalid job payload")),
+        Commands.AdminJobList => AdminTools.ListBackgroundJobs(),
+        Commands.AdminJobOutput => AdminTools.ReadJobOutput(request.As<JobIdRequest>() ?? throw new InvalidDataException("Invalid job payload")),
+        Commands.AdminJobStop => AdminTools.StopBackgroundJob(request.As<JobIdRequest>() ?? throw new InvalidDataException("Invalid job payload")),
+        Commands.AdminWslList => AdminTools.WslList(),
+        Commands.AdminWslShutdown => AdminTools.WslShutdown(),
+        Commands.AdminUpdatesList => AdminTools.ListUpdates(),
+        Commands.AdminServiceSchedule => AdminTools.ScheduleServiceRestart(request.As<ServiceScheduleRequest>() ?? throw new InvalidDataException("Invalid schedule payload")),
         _ => throw new NotSupportedException($"Unknown command '{request.Command}'")
     };
 
@@ -341,6 +606,21 @@ internal sealed class ClientConnection : IAsyncDisposable
         GetSystemMetrics(SmCyScreen),
         TimeSpan.FromMilliseconds(Environment.TickCount64).TotalSeconds,
         Version);
+
+    private static int ActiveMonitorIndex(MonitorDto[] monitors)
+    {
+        var cursor = Cursor.Position;
+        for (var index = 0; index < monitors.Length; index++)
+        {
+            var monitor = monitors[index];
+            if (new Rectangle(monitor.X, monitor.Y, monitor.Width, monitor.Height).Contains(cursor))
+            {
+                return index;
+            }
+        }
+
+        return 0;
+    }
 
     private static object ShowMessage(Message request)
     {
@@ -406,7 +686,9 @@ internal sealed class ClientConnection : IAsyncDisposable
         var monitor = HardwareInfo.GetMonitor(options.Monitor);
         _screen?.Dispose();
         _activeMonitor = monitor;
-        _screen = new ScreenStreamer(this, monitor, options.MaxWidth, options.Quality, options.Fps);
+        _screen = new ScreenStreamer(this, monitor, options.MaxWidth, options.Quality, options.Fps, options.MaxKbps);
+        _consent?.Dispose();
+        _consent = new ConsentBanner("Remote administration session in progress");
         return _screen.Info;
     }
 
@@ -415,6 +697,8 @@ internal sealed class ClientConnection : IAsyncDisposable
         _screen?.Dispose();
         _screen = null;
         _activeMonitor = null;
+        _consent?.Dispose();
+        _consent = null;
         return new { };
     }
 
@@ -425,8 +709,8 @@ internal sealed class ClientConnection : IAsyncDisposable
         var payload = request.As<AudioStartRequest>() ?? new AudioStartRequest(false, false);
         _audio?.Dispose();
         _audio = new AudioStreamer(this);
-        var (system, microphone) = _audio.Configure(payload.System, payload.Microphone);
-        return new AudioFormatDto(AudioStreamer.SampleRate, AudioStreamer.BitsPerSample, AudioStreamer.Channels, system, microphone);
+        var (system, microphone, codec, systemChannels, microphoneChannels) = _audio.Configure(payload.System, payload.Microphone, payload.Codec, payload.SystemDevice, payload.MicrophoneDevice);
+        return new AudioFormatDto(AudioStreamer.SampleRate, AudioStreamer.BitsPerSample, systemChannels, system, microphone, codec, microphoneChannels);
     }
 
     private object StopAudio()
@@ -454,8 +738,241 @@ internal sealed class ClientConnection : IAsyncDisposable
         return new { };
     }
 
-    // ---------------------------------------------------------------- uninstall
+    // ---------------------------------------------------------------- socks relay
 
+    /// <summary>Dials a remote host for the dashboard's SOCKS5 proxy and relays bytes on the channel.</summary>
+    private object ConnectSocks(Message request)
+    {
+        var payload = request.As<SocksConnectRequest>() ?? throw new InvalidDataException("Invalid socks payload");
+        var tcp = new TcpClient();
+        tcp.ConnectAsync(payload.Host, payload.Port, _cts.Token).GetAwaiter().GetResult();
+        var stream = tcp.GetStream();
+
+        lock (_handlerLock)
+        {
+            _binaryHandlers[payload.Channel] = data =>
+            {
+                if (data is null || data.Length == 0)
+                {
+                    lock (_handlerLock)
+                    {
+                        _binaryHandlers.Remove(payload.Channel);
+                    }
+
+                    try
+                    {
+                        tcp.Close();
+                    }
+                    catch
+                    {
+                        // Already closed.
+                    }
+
+                    return;
+                }
+
+                try
+                {
+                    stream.Write(data, 0, data.Length);
+                }
+                catch
+                {
+                    tcp.Close();
+                }
+            };
+        }
+        _ = Task.Run(async () =>
+        {
+            var buffer = new byte[16 * 1024];
+            try
+            {
+                int read;
+                while ((read = await stream.ReadAsync(buffer, _cts.Token).ConfigureAwait(false)) > 0)
+                {
+                    await _channel.WriteBinaryAsync(payload.Channel, buffer.AsMemory(0, read), _cts.Token).ConfigureAwait(false);
+                }
+            }
+            catch
+            {
+                // Socket closed.
+            }
+            finally
+            {
+                lock (_handlerLock)
+                {
+                    _binaryHandlers.Remove(payload.Channel);
+                }
+
+                try
+                {
+                    await _channel.WriteBinaryAsync(payload.Channel, ReadOnlyMemory<byte>.Empty, CancellationToken.None).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Connection already gone.
+                }
+
+                tcp.Dispose();
+            }
+        });
+
+        return new { };
+    }
+
+    // ---------------------------------------------------------------- self update
+
+    /// <summary>Receives a new agent executable on a binary channel, then swaps it in and restarts.</summary>
+    private async Task PrepareUpdateAsync(Message request)
+    {
+        var payload = request.As<UpdateRequest>() ?? throw new InvalidDataException("Invalid update payload");
+        var pendingHash = payload.Hash ?? "";
+        var updatePath = Path.Combine(Path.GetTempPath(), $"argus-update-{Guid.NewGuid():N}.exe");
+        var stream = new FileStream(updatePath, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.Asynchronous);
+
+        lock (_handlerLock)
+        {
+            _binaryHandlers[payload.Channel] = data =>
+            {
+                if (data is null || data.Length == 0)
+                {
+                    lock (_handlerLock)
+                    {
+                        _binaryHandlers.Remove(payload.Channel);
+                    }
+
+                    try
+                    {
+                        stream.Dispose();
+                        if (LooksLikeExecutable(updatePath) && HashMatches(updatePath, pendingHash))
+                        {
+                            if (!string.IsNullOrEmpty(pendingHash))
+                            {
+                                File.WriteAllText(Path.Combine(AppContext.BaseDirectory, "agent.sha256"), pendingHash);
+                            }
+
+                            LaunchUpdater(updatePath);
+                        }
+                        else
+                        {
+                            File.Delete(updatePath);
+                        }
+                    }
+                    catch
+                    {
+                        // Keep the current agent if the update cannot be applied.
+                    }
+
+                    return;
+                }
+
+                try
+                {
+                    stream.Write(data, 0, data.Length);
+                }
+                catch
+                {
+                    // Disk error: the handler is cleaned up on the end frame.
+                }
+            };
+        }
+
+        lock (_resources)
+        {
+            _resources.Add(stream);
+        }
+
+        await _channel.WriteJsonAsync(Messages.Response(request.Id, new { }), _cts.Token);
+    }
+
+    private static bool LooksLikeExecutable(string path)
+    {
+        try
+        {
+            if (new FileInfo(path).Length < 1024 * 1024)
+            {
+                return false;
+            }
+
+            using var stream = File.OpenRead(path);
+            return stream.ReadByte() == 'M' && stream.ReadByte() == 'Z';
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool HashMatches(string path, string expected)
+    {
+        if (string.IsNullOrEmpty(expected))
+        {
+            return true; // older server without a hash
+        }
+
+        try
+        {
+            using var stream = File.OpenRead(path);
+            return string.Equals(Convert.ToHexString(SHA256.HashData(stream)), expected, StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Detached cmd that replaces the running exe (old one kept as *.previous) and restarts the keepalive.</summary>
+    private static void LaunchUpdater(string updatePath)
+    {
+        var folder = AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar);
+        var exe = Environment.ProcessPath ?? Path.Combine(folder, "RemoteAdmin.Client.exe");
+        var exeName = Path.GetFileName(exe);
+        StopKeepAlive();
+        var command =
+            "ping -n 4 127.0.0.1 >nul & " +
+            $"move /y \"{exe}\" \"{folder}\\{exeName}.previous\" & " +
+            $"taskkill /PID {Environment.ProcessId} /F & " +
+            $"move /y \"{updatePath}\" \"{exe}\" & " +
+            $"if exist \"{folder}\\keepalive.vbs\" start \"\" wscript.exe \"{folder}\\keepalive.vbs\"";
+        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", "/c " + command)
+        {
+            CreateNoWindow = true,
+            UseShellExecute = false
+        });
+    }
+
+    /// <summary>Stops keepalive.vbs processes so they do not restart the old agent during the swap.</summary>
+    private static void StopKeepAlive()
+    {
+        try
+        {
+            using var searcher = new System.Management.ManagementObjectSearcher(
+                "SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name = 'wscript.exe'");
+            foreach (System.Management.ManagementObject process in searcher.Get())
+            {
+                using (process)
+                {
+                    var commandLine = process["CommandLine"]?.ToString() ?? "";
+                    if (commandLine.Contains("keepalive.vbs", StringComparison.OrdinalIgnoreCase))
+                    {
+                        try
+                        {
+                            process.InvokeMethod("Terminate", null);
+                        }
+                        catch
+                        {
+                            // Already gone.
+                        }
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Keepalive is best effort.
+        }
+    }
+
+    // ---------------------------------------------------------------- uninstall
     /// <summary>
     /// Schedules the removal of the agent on this machine: the shipped uninstall script stops
     /// the keepalive, removes autostart and deletes the installation folder.
@@ -514,8 +1031,18 @@ internal sealed class ClientConnection : IAsyncDisposable
             SystemInformation.VirtualScreen);
     }
 
-    private static object HandleKey(Message request)
+    private object HandleTouch(Message request)
     {
+        var payload = request.As<TouchInputRequest>() ?? throw new InvalidDataException("Invalid touch payload");
+        var monitors = HardwareInfo.GetMonitors();
+        var monitor = _activeMonitor ?? monitors.FirstOrDefault(candidate => candidate.Primary) ?? monitors[0];
+        var x = monitor.X + (int)(Math.Clamp(payload.X, 0, 1) * monitor.Width);
+        var y = monitor.Y + (int)(Math.Clamp(payload.Y, 0, 1) * monitor.Height);
+        InputSender.Touch(x, y, payload.Action);
+        return new { };
+    }
+
+    private static object HandleKey(Message request)    {
         var payload = request.As<KeyInputRequest>() ?? throw new InvalidDataException("Invalid key payload");
         InputSender.Key(payload.Vk, payload.Down);
         return new { };
@@ -545,8 +1072,34 @@ internal sealed class ClientConnection : IAsyncDisposable
 
     private static object DeleteFile(Message request)
     {
-        FileTools.Delete(GetPath(request));
+        var payload = request.As<DeleteRequest>() ?? throw new InvalidDataException("Invalid delete payload");
+        FileTools.Delete(payload.Path, payload.Permanent);
         return new { };
+    }
+
+    private static object ExtractArchive(Message request)
+    {
+        var payload = request.As<ExtractRequest>() ?? throw new InvalidDataException("Invalid extract payload");
+        FileTools.Extract(payload.Path, payload.Destination);
+        return new { };
+    }
+
+    private static object LockingProcesses(Message request)
+    {
+        var path = GetPath(request);
+        return new FileLockListDto(path, FileLockTools.WhoLocks(path));
+    }
+
+    private static object HashFile(Message request)
+    {
+        var payload = request.As<HashRequest>() ?? throw new InvalidDataException("Invalid hash payload");
+        return FileTools.Hash(payload.Path, payload.Algorithm);
+    }
+
+    private static object GrepFiles(Message request)
+    {
+        var payload = request.As<GrepRequest>() ?? throw new InvalidDataException("Invalid grep payload");
+        return FileTools.Grep(payload.Path, payload.Pattern, payload.MaxResults);
     }
 
     private static object MakeDirectory(Message request)
@@ -644,7 +1197,7 @@ internal sealed class ClientConnection : IAsyncDisposable
     private static object ReadText(Message request)
     {
         var payload = request.As<ReadTextRequest>() ?? throw new InvalidDataException("Invalid read payload");
-        return FileTools.ReadText(payload.Path, payload.MaxBytes);
+        return FileTools.ReadText(payload.Path, payload.MaxBytes, payload.Offset);
     }
 
     private static object WriteText(Message request)
@@ -657,7 +1210,13 @@ internal sealed class ClientConnection : IAsyncDisposable
     private async Task PrepareUploadAsync(Message request)
     {
         var payload = request.As<UploadRequest>() ?? throw new InvalidDataException("Invalid upload payload");
-        var stream = new FileStream(payload.Path, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.Asynchronous);
+        var stream = new FileStream(
+            payload.Path,
+            payload.Offset > 0 ? FileMode.Append : FileMode.Create,
+            FileAccess.Write,
+            FileShare.None,
+            64 * 1024,
+            FileOptions.Asynchronous);
         lock (_handlerLock)
         {
             _binaryHandlers[payload.Channel] = data =>
@@ -728,6 +1287,15 @@ internal sealed class ClientConnection : IAsyncDisposable
         return new { };
     }
 
+    private static int PidOf(Message request) =>
+        (request.As<PidRequest>() ?? throw new InvalidDataException("Invalid pid payload")).Pid;
+
+    private static object WindowAction(Message request)
+    {
+        var payload = request.As<WindowActionRequest>() ?? throw new InvalidDataException("Invalid window payload");
+        return ProcessTools.Window(payload.Pid, payload.Action);
+    }
+
     // ---------------------------------------------------------------- services / startup
 
     private static object ControlService(Message request)
@@ -741,6 +1309,20 @@ internal sealed class ClientConnection : IAsyncDisposable
     {
         var payload = request.As<ServiceDetailsRequest>() ?? throw new InvalidDataException("Invalid service payload");
         return ServiceManager.Details(payload.Name);
+    }
+
+    private static object CreateService(Message request)
+    {
+        var payload = request.As<ServiceCreateRequest>() ?? throw new InvalidDataException("Invalid service payload");
+        ServiceManager.Create(payload.Name, payload.DisplayName, payload.BinaryPath, payload.StartupType);
+        return new { };
+    }
+
+    private static object DeleteService(Message request)
+    {
+        var payload = request.As<UserNameRequest>() ?? throw new InvalidDataException("Invalid service payload");
+        ServiceManager.Delete(payload.Name);
+        return new { };
     }
 
     private static object DeleteStartup(Message request)
@@ -829,7 +1411,7 @@ internal sealed class ClientConnection : IAsyncDisposable
         }
     }
 
-    public async Task SendShellExitAsync(int shellId)
+    public async Task SendShellExitAsync(int shellId, int exitCode)
     {
         if (_disposed)
         {
@@ -838,7 +1420,7 @@ internal sealed class ClientConnection : IAsyncDisposable
 
         try
         {
-            await _channel.WriteJsonAsync(Messages.Event(Commands.ShellExit, new ShellExitDto(shellId)), _cts.Token);
+            await _channel.WriteJsonAsync(Messages.Event(Commands.ShellExit, new ShellExitDto(shellId, exitCode)), _cts.Token);
         }
         catch
         {
@@ -854,8 +1436,13 @@ internal sealed class ClientConnection : IAsyncDisposable
             : baseKey.OpenSubKey(path, writable)
               ?? throw new DirectoryNotFoundException($"Registry key not found: {baseKey.Name}\\{path}");
 
-    private static object QueryRegistry(Message request)
+    private static object SearchRegistry(Message request)
     {
+        var payload = request.As<RegistrySearchRequest>() ?? throw new InvalidDataException("Invalid search payload");
+        return RegistryHelper.Search(payload);
+    }
+
+    private static object QueryRegistry(Message request)    {
         var payload = request.As<RegistryRequest>() ?? throw new InvalidDataException("Invalid registry payload");
         using var baseKey = RegistryHelper.OpenBase(payload.Hive);
         using var key = ResolveKey(baseKey, payload.Path, false);
@@ -931,6 +1518,8 @@ internal sealed class ClientConnection : IAsyncDisposable
 
         _screen?.Dispose();
         _screen = null;
+        _consent?.Dispose();
+        _consent = null;
         _audio?.Dispose();
         _audio = null;
         _media?.Dispose();
@@ -957,7 +1546,10 @@ internal sealed class ClientConnection : IAsyncDisposable
 
         try
         {
-            _tcp.Close();
+            if (_tcp is not null)
+            {
+                _tcp.Close();
+            }
         }
         catch
         {

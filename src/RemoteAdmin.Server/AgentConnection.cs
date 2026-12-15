@@ -9,9 +9,10 @@ namespace RemoteAdmin.Server;
 /// <summary>The dashboard's handle on one connected client agent: request/response, events and binary streams.</summary>
 public sealed class AgentConnection : IAsyncDisposable
 {
-    private readonly TcpClient _tcp;
+    private readonly TcpClient? _tcp;
     private readonly FrameChannel _channel;
     private readonly Func<ClientHello, bool> _authenticate;
+    private readonly string _remoteAddress;
     private readonly CancellationTokenSource _cts = new();
     private readonly ConcurrentDictionary<string, TaskCompletionSource<Message>> _pending = new();
     private readonly Dictionary<int, Action<byte[]?>> _binaryHandlers = new();
@@ -21,35 +22,47 @@ public sealed class AgentConnection : IAsyncDisposable
     private int _closed;
 
     public AgentConnection(TcpClient tcp, SslStream ssl, Func<ClientHello, bool> authenticate)
+        : this(ssl, DescribeRemoteEndPoint(tcp), authenticate)
     {
         _tcp = tcp;
-        _channel = new FrameChannel(ssl);
-        _authenticate = authenticate;
         SocketTuning.EnableKeepAlive(tcp.Client);
+    }
+
+    /// <summary>Connection over any stream (e.g. WebSocket through an HTTP tunnel).</summary>
+    public AgentConnection(Stream stream, string remoteAddress, Func<ClientHello, bool> authenticate)
+    {
+        _channel = new FrameChannel(stream);
+        _authenticate = authenticate;
+        _remoteAddress = remoteAddress;
     }
 
     public ClientHello? Hello { get; private set; }
 
-    public string RemoteAddress
+    public string RemoteAddress => _remoteAddress;
+
+    private static string DescribeRemoteEndPoint(TcpClient tcp)
     {
-        get
+        if (tcp.Client.RemoteEndPoint is not IPEndPoint endpoint)
         {
-            if (_tcp.Client.RemoteEndPoint is not IPEndPoint endpoint)
-            {
-                return "unknown";
-            }
-
-            var address = endpoint.Address;
-            if (address.IsIPv4MappedToIPv6)
-            {
-                address = address.MapToIPv4();
-            }
-
-            return new IPEndPoint(address, endpoint.Port).ToString();
+            return "unknown";
         }
+
+        var address = endpoint.Address;
+        if (address.IsIPv4MappedToIPv6)
+        {
+            address = address.MapToIPv4();
+        }
+
+        return new IPEndPoint(address, endpoint.Port).ToString();
     }
 
     public bool IsClosed => Volatile.Read(ref _closed) == 1;
+
+    /// <summary>Bytes sent to this agent so far.</summary>
+    public long BytesSent => _channel.BytesWritten;
+
+    /// <summary>Bytes received from this agent so far.</summary>
+    public long BytesReceived => _channel.BytesRead;
 
     public event Action<AgentConnection>? Closed;
     public event Action<int, byte[]>? BinaryReceived;
@@ -261,13 +274,16 @@ public sealed class AgentConnection : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         _cts.Cancel();
-        try
+        if (_tcp is not null)
         {
-            _tcp.Close();
-        }
-        catch
-        {
-            // Already closed.
+            try
+            {
+                _tcp.Close();
+            }
+            catch
+            {
+                // Already closed.
+            }
         }
 
         if (_receiveLoop is not null)

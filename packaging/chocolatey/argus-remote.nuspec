@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">
+  <metadata>
+    <id>argus-remote</id>
+    <version>2.0.0</version>
+    <title>Argus Remote Administration</title>
+    <authors>Argus contributors</authors>
+    <projectUrl>https://github.com/evannn212012-tech/Argus</projectUrl>
+    <packageSourceUrl>https://github.com/evannn212012-tech/Argus</packageSourceUrl>
+    <description>Self-hosted remote administration for Windows: dashboard plus agent (screen, files, shell, registry, processes, services, audio, admin tools) over an encrypted TLS connection.</description>
+    <summary>Self-hosted remote administration suite for Windows.</summary>
+    <tags>remote-administration admin windows management tls agent dashboard</tags>
+    <license type="expression">Proprietary</license>
+    <requireLicenseAcceptance>false</requireLicenseAcceptance>
+  </metadata>
+  <files>
+    <file src="tools\**" target="tools" />
+  </files>
+</package>

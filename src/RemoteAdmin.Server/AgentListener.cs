@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
@@ -14,8 +15,12 @@ public sealed class AgentListener : IAsyncDisposable
     private readonly Func<ClientHello, bool> _authenticate;
     private readonly Func<X509Certificate2, bool>? _authenticateClient;
     private readonly CancellationTokenSource _cts = new();
+    private readonly ConcurrentDictionary<IPAddress, (int Count, long WindowStart)> _attempts = new();
+    private const int MaxAttemptsPerMinute = 20;
     private TcpListener? _listener;
+    private HttpListener? _httpListener;
     private Task? _acceptLoop;
+    private Task? _webSocketLoop;
 
     public AgentListener(
         X509Certificate2 certificate,
@@ -48,6 +53,93 @@ public sealed class AgentListener : IAsyncDisposable
         _acceptLoop = Task.Run(() => AcceptLoopAsync(_cts.Token));
     }
 
+    /// <summary>
+    /// Also accepts agents over WebSocket on an HTTP port, so an HTTP tunnel
+    /// (ngrok, Cloudflare…) can carry the protocol. No TLS here: the tunnel does it.
+    /// </summary>
+    public void StartWebSocket(int port)
+    {
+        var listener = new HttpListener();
+        listener.Prefixes.Add($"http://localhost:{port}/");
+        listener.Start();
+        _httpListener = listener;
+        _webSocketLoop = Task.Run(() => WebSocketLoopAsync(_cts.Token));
+    }
+
+    private async Task WebSocketLoopAsync(CancellationToken cancellationToken)
+    {
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            HttpListenerContext context;
+            try
+            {
+                context = await _httpListener!.GetContextAsync();
+            }
+            catch
+            {
+                break;
+            }
+
+            _ = HandleWebSocketAsync(context, cancellationToken);
+        }
+    }
+
+    private async Task HandleWebSocketAsync(HttpListenerContext context, CancellationToken cancellationToken)
+    {
+        if (!context.Request.IsWebSocketRequest)
+        {
+            context.Response.StatusCode = 400;
+            context.Response.Close();
+            return;
+        }
+
+        if (IsRateLimited(context.Request.RemoteEndPoint.Address))
+        {
+            context.Response.StatusCode = 429;
+            context.Response.Close();
+            return;
+        }
+
+        AgentConnection? connection = null;
+        var handedOff = false;
+        using var handshakeTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        handshakeTimeout.CancelAfter(TimeSpan.FromSeconds(15));
+        try
+        {
+            var wsContext = await context.AcceptWebSocketAsync(null);
+            var stream = new WebSocketStream(wsContext.WebSocket);
+            connection = new AgentConnection(stream, "websocket:" + context.Request.RemoteEndPoint, _authenticate);
+            await connection.HandshakeAsync(handshakeTimeout.Token);
+            AgentConnected?.Invoke(connection);
+            handedOff = true;
+        }
+        catch
+        {
+            // Rejected client or failed handshake; cleaned up below.
+        }
+        finally
+        {
+            if (!handedOff)
+            {
+                if (connection is not null)
+                {
+                    await connection.DisposeAsync();
+                }
+                else
+                {
+                    try
+                    {
+                        context.Response.Abort();
+                    }
+                    catch
+                    {
+                        // Already closed.
+                    }
+                }
+            }
+        }
+    }
+
     private async Task AcceptLoopAsync(CancellationToken cancellationToken)
     {
         while (!cancellationToken.IsCancellationRequested)
@@ -70,8 +162,41 @@ public sealed class AgentListener : IAsyncDisposable
                 continue;
             }
 
+            if (IsRateLimited((tcp.Client.RemoteEndPoint as IPEndPoint)?.Address))
+            {
+                tcp.Dispose();
+                continue;
+            }
+
             _ = HandleClientAsync(tcp, cancellationToken);
         }
+    }
+
+    /// <summary>Simple per-address throttle so a flood cannot keep the handshake path busy.</summary>
+    private bool IsRateLimited(IPAddress? address)
+    {
+        if (address is null)
+        {
+            return false;
+        }
+
+        if (address.IsIPv4MappedToIPv6)
+        {
+            address = address.MapToIPv4();
+        }
+
+        var now = Environment.TickCount64;
+        var entry = _attempts.AddOrUpdate(
+            address,
+            _ => (1, now),
+            (_, existing) => now - existing.WindowStart > 60_000 ? (1, now) : (existing.Count + 1, existing.WindowStart));
+
+        if (_attempts.Count > 10_000)
+        {
+            _attempts.Clear();
+        }
+
+        return entry.Count > MaxAttemptsPerMinute;
     }
 
     private async Task HandleClientAsync(TcpClient tcp, CancellationToken cancellationToken)
@@ -140,15 +265,29 @@ public sealed class AgentListener : IAsyncDisposable
     {
         _cts.Cancel();
         _listener?.Stop();
-        if (_acceptLoop is not null)
+        try
         {
+            _httpListener?.Stop();
+        }
+        catch
+        {
+            // Already stopped.
+        }
+
+        foreach (var loop in new[] { _acceptLoop, _webSocketLoop })
+        {
+            if (loop is null)
+            {
+                continue;
+            }
+
             try
             {
-                await _acceptLoop;
+                await loop;
             }
             catch
             {
-                // Listener already stopped.
+                // Loop already stopped.
             }
         }
 

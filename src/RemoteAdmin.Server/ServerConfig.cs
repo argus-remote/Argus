@@ -23,6 +23,39 @@ internal sealed class ServerConfig
     /// <summary>Optional pre-shared key; when set, clients must supply the same value.</summary>
     public string? Psk { get; set; }
 
+    /// <summary>Reject agents whose version differs from the dashboard's version.</summary>
+    public bool StrictVersions { get; set; }
+
+    /// <summary>Validate client certificates against an internal CA (client-ca.pfx) instead of the fingerprint allow-list.</summary>
+    public bool UseClientCa { get; set; }
+
+    /// <summary>HTTP port accepting WebSocket agents (0 = disabled).</summary>
+    public int HttpPort { get; set; }
+
+    /// <summary>UI language: "en" (default) or "fr".</summary>
+    public string Language { get; set; } = "en";
+
+    /// <summary>Optional accent color (HTML, e.g. "#00A0D2") for the dashboard.</summary>
+    public string? AccentColor { get; set; }
+
+    /// <summary>Read-only role: destructive actions are blocked in the dashboard.</summary>
+    public bool ReadOnly { get; set; }
+
+    /// <summary>Decoy TCP port that logs connection attempts (0 = disabled).</summary>
+    public int HoneypotPort { get; set; }
+
+    /// <summary>SHA-256 (hex) of the dashboard password; null means no password.</summary>
+    public string? DashboardPasswordHash { get; set; }
+
+    /// <summary>Base32 TOTP secret for a second factor at dashboard startup; null disables 2FA.</summary>
+    public string? DashboardTotpSecret { get; set; }
+
+    /// <summary>Client certificate fingerprints rejected even when they chain to the CA.</summary>
+    public List<string> RevokedClientFingerprints { get; set; } = new();
+
+    public static string HashPassword(string password) =>
+        Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(password)));
+
     /// <summary>
     /// SHA-256 fingerprints of client certificates allowed to connect (mTLS).
     /// Empty means client certificates are not required (legacy PSK-only mode).

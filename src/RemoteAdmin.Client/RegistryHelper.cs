@@ -36,4 +36,75 @@ internal static class RegistryHelper
         RegistryValueKind.MultiString => data.Replace("\r\n", "\n").Split('\n'),
         _ => data
     };
+
+    /// <summary>Breadth-first search of value names and data under a hive path.</summary>
+    public static RemoteAdmin.Shared.RegistrySearchResultDto Search(RemoteAdmin.Shared.RegistrySearchRequest request)
+    {
+        var pattern = request.Pattern ?? "";
+        if (pattern.Length == 0)
+        {
+            throw new ArgumentException("A search pattern is required.");
+        }
+
+        var max = Math.Clamp(request.MaxResults <= 0 ? 200 : request.MaxResults, 1, 1000);
+        var matches = new List<RemoteAdmin.Shared.RegistrySearchMatchDto>();
+        using var baseKey = OpenBase(request.Hive);
+        var pending = new Stack<string>();
+        pending.Push(request.Path ?? "");
+
+        while (pending.Count > 0 && matches.Count < max)
+        {
+            var path = pending.Pop();
+            RegistryKey? key = null;
+            try
+            {
+                key = path.Length == 0 ? baseKey : baseKey.OpenSubKey(path);
+                if (key is null)
+                {
+                    continue;
+                }
+
+                foreach (var name in key.GetValueNames())
+                {
+                    try
+                    {
+                        var data = Format(key.GetValueKind(name), key.GetValue(name));
+                        if (!name.Contains(pattern, StringComparison.OrdinalIgnoreCase)
+                            && !data.Contains(pattern, StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+
+                        matches.Add(new RemoteAdmin.Shared.RegistrySearchMatchDto(path, name, data));
+                        if (matches.Count >= max)
+                        {
+                            break;
+                        }
+                    }
+                    catch
+                    {
+                        // Value unreadable.
+                    }
+                }
+
+                foreach (var subName in key.GetSubKeyNames())
+                {
+                    pending.Push(path.Length == 0 ? subName : path + "\\" + subName);
+                }
+            }
+            catch
+            {
+                // Key unreadable.
+            }
+            finally
+            {
+                if (key is not null && !ReferenceEquals(key, baseKey))
+                {
+                    key.Dispose();
+                }
+            }
+        }
+
+        return new RemoteAdmin.Shared.RegistrySearchResultDto(matches.ToArray(), matches.Count >= max);
+    }
 }

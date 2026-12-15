@@ -57,7 +57,10 @@ public sealed partial class ClientTab
         _registryFilter.PlaceholderText = "Filter…";
         _registryFilter.TextChanged += (_, _) => ApplyRegistryFilter();
 
-        toolbar.Controls.AddRange(new Control[] { _registryHive, _registryPath, go, up, _registryFilter });
+        var search = new Button { Text = "Search…", Width = 75 };
+        search.Click += (_, _) => _ = SearchRegistryAsync();
+
+        toolbar.Controls.AddRange(new Control[] { _registryHive, _registryPath, go, up, _registryFilter, search });
 
         var actions = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 34, WrapContents = false };
         var newKey = new Button { Text = "New key", Width = 80 };
@@ -132,6 +135,39 @@ public sealed partial class ClientTab
             _registrySubKeyCache = key.SubKeys;
             _registryValueCache = key.Values;
             ApplyRegistryFilter();
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private async Task SearchRegistryAsync()
+    {
+        var pattern = PromptForm.Show(FindForm(), "Search registry", "Text to search (value names and data):");
+        if (string.IsNullOrWhiteSpace(pattern))
+        {
+            return;
+        }
+
+        try
+        {
+            var response = await RequestAsync(
+                Commands.RegistrySearch,
+                new
+                {
+                    hive = _registryHive.SelectedItem?.ToString() ?? "HKEY_CURRENT_USER",
+                    path = _registryPath.Text.Trim(),
+                    pattern,
+                    maxResults = 300
+                },
+                300);
+            var result = response.As<RegistrySearchResultDto>() ?? throw new InvalidDataException("Invalid search response");
+            using var dialog = new TextListForm(
+                $"Registry search '{pattern}' - {result.Matches.Length} match(es){(result.Truncated ? " (truncated)" : "")}",
+                new[] { "Path", "Name", "Data" },
+                result.Matches.Select(match => new[] { match.Path, match.Name, match.Data }).ToArray());
+            dialog.ShowDialog(FindForm());
         }
         catch (Exception exception)
         {

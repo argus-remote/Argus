@@ -14,6 +14,15 @@ public sealed partial class ClientTab
     private readonly Dictionary<string, int> _fileIconIndex = new();
     private readonly List<DriveInfoDto> _drives = new();
     private readonly List<string> _fileHistory = new();
+    private readonly ComboBox _favoriteFolders = new();
+    private readonly TextBox _localPath = new();
+    private readonly ListView _localList = new();
+    private readonly Button _localUpload = new();
+    private readonly NumericUpDown _webDavPort = new();
+    private readonly Button _webDavButton = new();
+    private WebDavServer? _webDav;
+    private readonly ListView _transfers = new();
+    private readonly List<string> _operationHistory = new();
     private FileEntryDto[] _currentEntries = Array.Empty<FileEntryDto>();
     private int _sortColumn = -1;
     private bool _sortAscending = true;
@@ -106,6 +115,37 @@ public sealed partial class ClientTab
         var uploadFolder = new Button { Text = "Upload folder", Width = 100 };
         uploadFolder.Click += UploadFolder;
 
+        var syncFolder = new Button { Text = "Sync folder", Width = 90 };
+        syncFolder.Click += SyncFolder;
+
+        var findInFiles = new Button { Text = "Find in files…", Width = 100 };
+        findInFiles.Click += (_, _) => _ = FindInFilesAsync();
+
+        _favoriteFolders.DropDownStyle = ComboBoxStyle.DropDownList;
+        _favoriteFolders.Width = 150;
+        _favoriteFolders.SelectedIndexChanged += (_, _) =>
+        {
+            if (_favoriteFolders.SelectedItem is string favorite && favorite.Length > 0)
+            {
+                _ = LoadFilesAsync(favorite);
+            }
+        };
+        LoadFavoriteFolders();
+
+        var addFavorite = new Button { Text = "★", Width = 30 };
+        addFavorite.Click += (_, _) => ToggleFavoriteFolder();
+
+        var history = new Button { Text = "History", Width = 65 };
+        history.Click += (_, _) => ShowOperationHistory();
+
+        _webDavPort.Width = 60;
+        _webDavPort.Minimum = 1;
+        _webDavPort.Maximum = 65535;
+        _webDavPort.Value = 8181;
+        _webDavButton.Text = "WebDAV";
+        _webDavButton.Width = 90;
+        _webDavButton.Click += (_, _) => ToggleWebDav();
+
         _fileFilter.Width = 120;
         _fileFilter.PlaceholderText = "Filter…";
         _fileFilter.TextChanged += (_, _) => RefreshFileList();
@@ -113,7 +153,7 @@ public sealed partial class ClientTab
         toolbar.Controls.AddRange(new Control[]
         {
             _filePath, go, back, up, refresh, _driveCombo, _fileFilter,
-            download, play, upload, uploadFolder, newFolder, rename, edit, newFile, find, delete
+            download, play, upload, uploadFolder, syncFolder, findInFiles, _favoriteFolders, addFavorite, history, _webDavPort, _webDavButton, newFolder, rename, edit, newFile, find, delete
         });
 
         _fileList.View = View.Details;
@@ -168,6 +208,9 @@ public sealed partial class ClientTab
         fileMenu.Items.Add("Copy", null, (_, _) => CopySelected(null, EventArgs.Empty));
         fileMenu.Items.Add("Properties", null, (_, _) => ShowSelectedProperties(null, EventArgs.Empty));
         fileMenu.Items.Add("SHA-256 hash", null, (_, _) => ComputeHash(null, EventArgs.Empty));
+        fileMenu.Items.Add("MD5 hash", null, (_, _) => _ = ComputeHashAsync("MD5"));
+        fileMenu.Items.Add("SHA-1 hash", null, (_, _) => _ = ComputeHashAsync("SHA-1"));
+        fileMenu.Items.Add("SHA-512 hash", null, (_, _) => _ = ComputeHashAsync("SHA-512"));
         fileMenu.Items.Add(new ToolStripSeparator());
         fileMenu.Items.Add("Copy selected path", null, (_, _) =>
         {
@@ -175,6 +218,14 @@ public sealed partial class ClientTab
             if (entries.Length > 0)
             {
                 Clipboard.SetText(Path.Combine(_currentPath, entries[0].Name));
+            }
+        });
+        fileMenu.Items.Add("Copy selected paths", null, (_, _) =>
+        {
+            var entries = SelectedEntries();
+            if (entries.Length > 0)
+            {
+                Clipboard.SetText(string.Join(Environment.NewLine, entries.Select(entry => Path.Combine(_currentPath, entry.Name))));
             }
         });
         fileMenu.Items.Add("Copy current folder path", null, (_, _) =>
@@ -185,19 +236,82 @@ public sealed partial class ClientTab
             }
         });
         fileMenu.Items.Add(new ToolStripSeparator());
-        fileMenu.Items.Add("Delete", null, (_, _) => DeleteSelected(null, EventArgs.Empty));
+        fileMenu.Items.Add("Disk usage of this folder…", null, (_, _) => _ = ShowDiskUsageAsync());
+        fileMenu.Items.Add("Delete (recycle bin)", null, (_, _) => DeleteSelected(null, EventArgs.Empty));
+        fileMenu.Items.Add("Delete permanently", null, (_, _) => DeletePermanentlySelected(null, EventArgs.Empty));
+        fileMenu.Items.Add("Extract here", null, (_, _) => ExtractSelected(null, EventArgs.Empty));
+        fileMenu.Items.Add("Who locks this file?", null, (_, _) => FindFileLocks(null, EventArgs.Empty));
+        fileMenu.Items.Add("Preview image", null, (_, _) => PreviewSelected(null, EventArgs.Empty));
+        fileMenu.Items.Add("Permissions…", null, (_, _) => _ = ShowAclAsync());
+        fileMenu.Items.Add("Install MSI silently", null, (_, _) => _ = InstallMsiAsync());
+        fileMenu.Items.Add("Open locally", null, (_, _) => _ = OpenLocallyAsync());
         _fileList.ContextMenuStrip = fileMenu;
 
-        _filesStatus.Dock = DockStyle.Bottom;
-        _filesStatus.Height = 22;
+        _filesStatus.Dock = DockStyle.Bottom;        _filesStatus.Height = 22;
         _filesStatus.TextAlign = ContentAlignment.MiddleLeft;
         _filesStatus.Padding = new Padding(6, 0, 0, 0);
         _filesStatus.Text = "Open the tab to connect, then press Go.";
 
-        page.Controls.Add(_fileList);
-        page.Controls.Add(toolbar);
-        page.Controls.Add(_filesStatus);
+        _transfers.View = View.Details;
+        _transfers.Dock = DockStyle.Bottom;
+        _transfers.Height = 110;
+        _transfers.FullRowSelect = true;
+        _transfers.GridLines = true;
+        _transfers.Columns.Add("Name", 220);
+        _transfers.Columns.Add("Direction", 70);
+        _transfers.Columns.Add("Size", 90);
+        _transfers.Columns.Add("Status", 220);
 
+        var split = new SplitContainer { Dock = DockStyle.Fill, SplitterDistance = 380 };
+
+        _localPath.Dock = DockStyle.Top;
+        _localPath.Text = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+        _localPath.KeyDown += (_, eventArgs) =>
+        {
+            if (eventArgs.KeyCode == Keys.Enter)
+            {
+                eventArgs.SuppressKeyPress = true;
+                LoadLocalFiles();
+            }
+        };
+        _localList.Dock = DockStyle.Fill;
+        _localList.View = View.Details;
+        _localList.FullRowSelect = true;
+        _localList.GridLines = true;
+        _localList.Columns.Add("Local name", 240);
+        _localList.Columns.Add("Size", 90);
+        _localList.DoubleClick += (_, _) =>
+        {
+            if (_localList.SelectedItems.Count == 0 || _localList.SelectedItems[0].Tag is not string selected)
+            {
+                return;
+            }
+
+            if (Directory.Exists(selected))
+            {
+                _localPath.Text = selected;
+                LoadLocalFiles();
+            }
+            else
+            {
+                _ = UploadLocalSelectionAsync();
+            }
+        };
+        _localUpload.Text = "Upload →";
+        _localUpload.Dock = DockStyle.Bottom;
+        _localUpload.Height = 28;
+        _localUpload.Click += (_, _) => _ = UploadLocalSelectionAsync();
+
+        split.Panel1.Controls.Add(_localList);
+        split.Panel1.Controls.Add(_localPath);
+        split.Panel1.Controls.Add(_localUpload);
+        split.Panel2.Controls.Add(_fileList);
+
+        page.Controls.Add(split);
+        page.Controls.Add(toolbar);
+        page.Controls.Add(_transfers);
+        page.Controls.Add(_filesStatus);
+        LoadLocalFiles();
         page.Enter += (_, _) =>
         {
             if (!_connection.IsClosed)
@@ -393,6 +507,54 @@ public sealed partial class ClientTab
     }
 
     /// <summary>Fills the Size column of folders once the agent has computed their recursive size.</summary>
+    private static string FavoritesPath => Path.Combine(AppContext.BaseDirectory, "favorite-folders.txt");
+
+    private void LoadFavoriteFolders()
+    {
+        _favoriteFolders.Items.Clear();
+        try
+        {
+            if (File.Exists(FavoritesPath))
+            {
+                foreach (var line in File.ReadAllLines(FavoritesPath).Where(line => line.Trim().Length > 0))
+                {
+                    _favoriteFolders.Items.Add(line);
+                }
+            }
+        }
+        catch
+        {
+            // Favorites are best effort.
+        }
+    }
+
+    private void ToggleFavoriteFolder()
+    {
+        if (_currentPath.Length == 0)
+        {
+            return;
+        }
+
+        var items = _favoriteFolders.Items.Cast<object>().Select(item => item.ToString() ?? "").ToList();
+        var added = !items.Remove(_currentPath);
+        if (added)
+        {
+            items.Add(_currentPath);
+        }
+
+        try
+        {
+            File.WriteAllLines(FavoritesPath, items);
+        }
+        catch
+        {
+            // Favorites are best effort.
+        }
+
+        LoadFavoriteFolders();
+        _filesStatus.Text = added ? $"Added favorite: {_currentPath}" : $"Removed favorite: {_currentPath}";
+    }
+
     private async Task LoadFolderSizesAsync(string path)
     {
         if (_connection.IsClosed)
@@ -495,7 +657,8 @@ public sealed partial class ClientTab
                 return;
             }
 
-            await DownloadStreamAsync(Path.Combine(_currentPath, selected[0].Name), zipDialog.FileName, Commands.FileDownloadZip);
+            var transfer = AddTransferItem(selected[0].Name, "zip");
+            _ = DownloadStreamAsync(Path.Combine(_currentPath, selected[0].Name), zipDialog.FileName, Commands.FileDownloadZip, transfer);
             return;
         }
 
@@ -514,7 +677,8 @@ public sealed partial class ClientTab
                 return;
             }
 
-            await DownloadStreamAsync(Path.Combine(_currentPath, entries[0].Name), dialog.FileName, Commands.FileDownload);
+            var transfer = AddTransferItem(entries[0].Name, "file");
+            _ = DownloadStreamAsync(Path.Combine(_currentPath, entries[0].Name), dialog.FileName, Commands.FileDownload, transfer);
             return;
         }
 
@@ -533,7 +697,7 @@ public sealed partial class ClientTab
         }
     }
 
-    private async Task DownloadStreamAsync(string remotePath, string localPath, string command)
+    private async Task DownloadStreamAsync(string remotePath, string localPath, string command, ListViewItem? transfer = null)
     {
         var channel = _connection.AllocateChannel();
         FileStream stream;
@@ -562,6 +726,10 @@ public sealed partial class ClientTab
                     {
                         lastReport = total;
                         SetFilesStatus($"Downloading {fileName}: {FormatSize(total)}");
+                        if (transfer is not null)
+                        {
+                            transfer.SubItems[3].Text = $"downloading {FormatSize(total)}";
+                        }
                     }
                 }
                 catch
@@ -573,17 +741,36 @@ public sealed partial class ClientTab
             {
                 stream.Dispose();
                 SetFilesStatus($"Downloaded {fileName} ({FormatSize(Interlocked.Read(ref written))})");
+                RecordOperation($"Download {fileName} -> {localPath} ({FormatSize(Interlocked.Read(ref written))})");
+                if (transfer is not null)
+                {
+                    transfer.SubItems[2].Text = FormatSize(Interlocked.Read(ref written));
+                    transfer.SubItems[3].Text = "done";
+                }
+
+                if (command == Commands.FileDownload)
+                {
+                    _ = VerifyDownloadAsync(remotePath, localPath, fileName);
+                }
             });
 
         try
         {
             _filesStatus.Text = $"Downloading {fileName}…";
             await RequestAsync(command, new { path = remotePath, channel }, 600);
+            if (transfer is not null)
+            {
+                transfer.SubItems[1].Text = command == Commands.FileDownloadZip ? "zip" : "file";
+            }
         }
         catch (Exception exception)
         {
             _connection.UnregisterChannel(channel);
             stream.Dispose();
+            if (transfer is not null)
+            {
+                transfer.SubItems[3].Text = "error";
+            }
             try
             {
                 File.Delete(localPath);
@@ -594,6 +781,34 @@ public sealed partial class ClientTab
             }
 
             ShowError(exception);
+        }
+    }
+
+    /// <summary>Compares the downloaded file with the agent's SHA-256 of the remote file.</summary>
+    private async Task VerifyDownloadAsync(string remotePath, string localPath, string fileName)
+    {
+        try
+        {
+            var response = await RequestAsync(Commands.FileHash, new { path = remotePath }, 120);
+            var remote = response.As<HashResultDto>();
+            if (remote is null || !File.Exists(localPath))
+            {
+                return;
+            }
+
+            string localHash;
+            await using (var stream = File.OpenRead(localPath))
+            {
+                localHash = Convert.ToHexString(await System.Security.Cryptography.SHA256.HashDataAsync(stream));
+            }
+
+            SetFilesStatus(string.Equals(remote.Hash, localHash, StringComparison.OrdinalIgnoreCase)
+                ? $"Downloaded {fileName}: checksum OK (SHA-256)"
+                : $"Downloaded {fileName}: CHECKSUM MISMATCH !");
+        }
+        catch (Exception exception)
+        {
+            _filesStatus.Text = $"Checksum not verified for {fileName}: {exception.Message}";
         }
     }
 
@@ -622,8 +837,12 @@ public sealed partial class ClientTab
             return;
         }
 
-        foreach (var local in files)
+        // Two parallel transfers: the connection serializes the writes anyway,
+        // but the local reads and preparation overlap.
+        using var throttle = new SemaphoreSlim(2);
+        await Task.WhenAll(files.Select(async local =>
         {
+            await throttle.WaitAsync();
             try
             {
                 await UploadSingleFileAsync(local, Path.Combine(_currentPath, Path.GetFileName(local)));
@@ -632,23 +851,61 @@ public sealed partial class ClientTab
             {
                 ShowError(exception);
             }
-        }
+            finally
+            {
+                throttle.Release();
+            }
+        }));
 
         await LoadFilesAsync(_currentPath);
     }
 
     private async Task UploadSingleFileAsync(string local, string remotePath)
     {
-        var channel = _connection.AllocateChannel();
         var name = Path.GetFileName(local);
         var size = new FileInfo(local).Length;
-        await RequestAsync(Commands.FileUpload, new { path = remotePath, channel, size }, 60);
+        var offset = await GetRemoteSizeAsync(remotePath);
+        if (offset > size)
+        {
+            offset = 0;
+        }
 
-        _filesStatus.Text = $"Uploading {name}…";
+        if (offset == size && size > 0)
+        {
+            // Deduplicate: only skip when the content is really identical.
+            try
+            {
+                var remoteHash = (await RequestAsync(Commands.FileHash, new { path = remotePath }, 120)).As<HashResultDto>();
+                string localHash;
+                await using (var localStream = File.OpenRead(local))
+                {
+                    localHash = Convert.ToHexString(await System.Security.Cryptography.SHA256.HashDataAsync(localStream));
+                }
+
+                if (remoteHash is not null && string.Equals(remoteHash.Hash, localHash, StringComparison.OrdinalIgnoreCase))
+                {
+                    _filesStatus.Text = $"{name} is identical on the target - skipped (deduplicated).";
+                    return;
+                }
+
+                offset = 0; // same size but different content: overwrite
+            }
+            catch
+            {
+                // Hash check is best effort: upload normally on error.
+                offset = 0;
+            }
+        }
+
+        var channel = _connection.AllocateChannel();
+        await RequestAsync(Commands.FileUpload, new { path = remotePath, channel, size, offset }, 60);
+
+        _filesStatus.Text = offset > 0 ? $"Resuming {name} at {FormatSize(offset)}…" : $"Uploading {name}…";
         await using var stream = File.OpenRead(local);
+        stream.Seek(offset, SeekOrigin.Begin);
         var buffer = new byte[64 * 1024];
-        long sent = 0;
-        long lastReport = 0;
+        long sent = offset;
+        long lastReport = offset;
         int read;
         while ((read = await stream.ReadAsync(buffer)) > 0)
         {
@@ -663,6 +920,71 @@ public sealed partial class ClientTab
 
         await _connection.SendBinaryAsync(channel, ReadOnlyMemory<byte>.Empty);
         _filesStatus.Text = $"Uploaded {name} ({FormatSize(size)})";
+        RecordOperation($"Upload {name} -> {remotePath} ({FormatSize(size)})");
+    }
+
+    private async Task<long> GetRemoteSizeAsync(string remotePath)
+    {
+        try
+        {
+            var response = await RequestAsync(Commands.FileProperties, new { path = remotePath }, 30);
+            var properties = response.As<FilePropertiesDto>();
+            return properties is { IsDirectory: false } ? properties.Size : 0;
+        }
+        catch
+        {
+            return 0; // the file does not exist yet
+        }
+    }
+
+    /// <summary>Uploads a whole local tree into the current remote folder; never deletes anything remotely.</summary>
+    private async void SyncFolder(object? sender, EventArgs e)
+    {
+        if (_currentPath.Length == 0)
+        {
+            _filesStatus.Text = "Open the remote folder first.";
+            return;
+        }
+
+        using var dialog = new FolderBrowserDialog { Description = "Local folder to mirror into the remote folder" };
+        if (dialog.ShowDialog(FindForm()) != DialogResult.OK)
+        {
+            return;
+        }
+
+        var localRoot = dialog.SelectedPath;
+        var remoteRoot = _currentPath;
+        if (MessageBox.Show(
+                FindForm(),
+                $"Upload {localRoot} into {remoteRoot}?\n\nExisting files are updated, nothing is ever deleted.",
+                "Sync folder",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        try
+        {
+            foreach (var directory in Directory.EnumerateDirectories(localRoot, "*", SearchOption.AllDirectories).Prepend(localRoot))
+            {
+                var relative = Path.GetRelativePath(localRoot, directory);
+                var remoteDirectory = relative == "." ? remoteRoot : Path.Combine(remoteRoot, relative);
+                await RequestAsync(Commands.FileMkdir, new { path = remoteDirectory });
+            }
+
+            foreach (var local in Directory.EnumerateFiles(localRoot, "*", SearchOption.AllDirectories))
+            {
+                await UploadSingleFileAsync(local, Path.Combine(remoteRoot, Path.GetRelativePath(localRoot, local)));
+            }
+
+            _filesStatus.Text = $"Synced {localRoot} into {remoteRoot}.";
+            await LoadFilesAsync(_currentPath);
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
     }
 
     private async void UploadFolder(object? sender, EventArgs e)
@@ -729,7 +1051,9 @@ public sealed partial class ClientTab
         await LoadFilesAsync(_currentPath);
     }
 
-    private async void ComputeHash(object? sender, EventArgs e)
+    private async void ComputeHash(object? sender, EventArgs e) => await ComputeHashAsync("SHA-256");
+
+    private async Task ComputeHashAsync(string algorithm)
     {
         var entries = SelectedEntries();
         if (entries.Length != 1 || entries[0].IsDirectory)
@@ -740,8 +1064,11 @@ public sealed partial class ClientTab
 
         try
         {
-            _filesStatus.Text = "Computing SHA-256…";
-            var response = await RequestAsync(Commands.FileHash, new { path = Path.Combine(_currentPath, entries[0].Name) }, 120);
+            _filesStatus.Text = $"Computing {algorithm}…";
+            var response = await RequestAsync(
+                Commands.FileHash,
+                new { path = Path.Combine(_currentPath, entries[0].Name), algorithm },
+                120);
             var result = response.As<HashResultDto>() ?? throw new InvalidDataException("Invalid hash response");
             _filesStatus.Text = $"{result.Algorithm}: {result.Hash}";
             MessageBox.Show(
@@ -907,7 +1234,11 @@ public sealed partial class ClientTab
         }
     }
 
-    private async void DeleteSelected(object? sender, EventArgs e)
+    private async void DeleteSelected(object? sender, EventArgs e) => await DeleteSelectedAsync(false);
+
+    private async void DeletePermanentlySelected(object? sender, EventArgs e) => await DeleteSelectedAsync(true);
+
+    private async Task DeleteSelectedAsync(bool permanent)
     {
         var entries = SelectedEntries();
         if (entries.Length == 0)
@@ -920,10 +1251,11 @@ public sealed partial class ClientTab
             : $"{entries.Length} selected items";
         var folders = entries.Any(entry => entry.IsDirectory);
         var warning = folders ? " Folders are deleted with everything inside them." : "";
+        var verb = permanent ? "Permanently delete" : "Move to the recycle bin";
         if (MessageBox.Show(
                 FindForm(),
-                $"Delete {description}?{warning}",
-                "Confirm delete",
+                $"{verb} {description}?{warning}",
+                permanent ? "Confirm permanent delete" : "Confirm delete",
                 MessageBoxButtons.YesNo,
                 MessageBoxIcon.Warning) != DialogResult.Yes)
         {
@@ -934,7 +1266,8 @@ public sealed partial class ClientTab
         {
             try
             {
-                await RequestAsync(Commands.FileDelete, new { path = Path.Combine(_currentPath, entry.Name) });
+                await RequestAsync(Commands.FileDelete, new { path = Path.Combine(_currentPath, entry.Name), permanent });
+                RecordOperation($"Delete {Path.Combine(_currentPath, entry.Name)}{(permanent ? " (permanent)" : " (recycle bin)")}");
             }
             catch (Exception exception)
             {
@@ -943,6 +1276,391 @@ public sealed partial class ClientTab
         }
 
         await LoadFilesAsync(_currentPath);
+    }
+
+    private async void ExtractSelected(object? sender, EventArgs e)
+    {
+        var entries = SelectedEntries();
+        if (entries.Length != 1 || entries[0].IsDirectory
+            || !(entries[0].Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
+                 || entries[0].Name.EndsWith(".tar", StringComparison.OrdinalIgnoreCase)
+                 || entries[0].Name.EndsWith(".gz", StringComparison.OrdinalIgnoreCase)
+                 || entries[0].Name.EndsWith(".tgz", StringComparison.OrdinalIgnoreCase)))
+        {
+            _filesStatus.Text = "Select one .zip, .tar, .tar.gz or .tgz archive to extract.";
+            return;
+        }
+
+        var archive = Path.Combine(_currentPath, entries[0].Name);
+        var destination = Path.Combine(_currentPath, Path.GetFileNameWithoutExtension(entries[0].Name));
+        try
+        {
+            await RequestAsync(Commands.FileExtract, new { path = archive, destination }, 120);
+            _filesStatus.Text = $"Extracted {entries[0].Name} into {destination}";
+            await LoadFilesAsync(_currentPath);
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private static readonly HashSet<string> PreviewExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp"
+    };
+
+    private async void PreviewSelected(object? sender, EventArgs e)
+    {
+        var entries = SelectedEntries();
+        if (entries.Length != 1 || entries[0].IsDirectory || _currentPath.Length == 0)
+        {
+            _filesStatus.Text = "Select one image file to preview.";
+            return;
+        }
+
+        var extension = Path.GetExtension(entries[0].Name);
+        if (!PreviewExtensions.Contains(extension))
+        {
+            _filesStatus.Text = "Not an image (png, jpg, gif, bmp, webp).";
+            return;
+        }
+
+        var remote = Path.Combine(_currentPath, entries[0].Name);
+        var temp = Path.Combine(Path.GetTempPath(), "argus-preview-" + Guid.NewGuid().ToString("N") + extension.ToLowerInvariant());
+        try
+        {
+            await DownloadStreamAsync(remote, temp, Commands.FileDownload);
+            using var preview = new ImagePreviewForm(entries[0].Name, temp);
+            preview.ShowDialog(FindForm());
+        }
+        finally
+        {
+            try
+            {
+                File.Delete(temp);
+            }
+            catch
+            {
+                // Temp cleanup is best effort.
+            }
+        }
+    }
+
+    private async Task ShowAclAsync()
+    {
+        var entries = SelectedEntries();
+        if (entries.Length != 1 || _currentPath.Length == 0)
+        {
+            _filesStatus.Text = "Select one file or folder.";
+            return;
+        }
+
+        var path = Path.Combine(_currentPath, entries[0].Name);
+        while (true)
+        {
+            try
+            {
+                var response = await RequestAsync(Commands.FileAcl, new { path }, 60);
+                var acl = response.As<FileAclDto>() ?? throw new InvalidDataException("Invalid ACL response");
+                using var dialog = new AclForm(acl);
+                if (dialog.ShowDialog(FindForm()) != DialogResult.OK || !dialog.TakeOwnershipRequested)
+                {
+                    return;
+                }
+
+                await RequestAsync(Commands.FileAclTakeOwnership, new { path }, 60);
+            }
+            catch (Exception exception)
+            {
+                ShowError(exception);
+                return;
+            }
+        }
+    }
+
+    /// <summary>Downloads a remote file to the local temp folder and opens it with the default application.</summary>
+    private async Task OpenLocallyAsync()
+    {
+        var entries = SelectedEntries();
+        if (entries.Length != 1 || entries[0].IsDirectory || _currentPath.Length == 0)
+        {
+            _filesStatus.Text = "Select one file to open locally.";
+            return;
+        }
+
+        var remote = Path.Combine(_currentPath, entries[0].Name);
+        var temp = Path.Combine(
+            Path.GetTempPath(),
+            "argus-open-" + Guid.NewGuid().ToString("N") + Path.GetExtension(entries[0].Name));
+        try
+        {
+            await DownloadStreamAsync(remote, temp, Commands.FileDownload);
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(temp) { UseShellExecute = true });
+            _filesStatus.Text = $"Opened {entries[0].Name} locally.";
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private async Task FindInFilesAsync()
+    {
+        if (_currentPath.Length == 0)
+        {
+            _filesStatus.Text = "Open a folder first.";
+            return;
+        }
+
+        var pattern = PromptForm.Show(FindForm(), "Find in files", "Text to search (case-insensitive):");
+        if (string.IsNullOrWhiteSpace(pattern))
+        {
+            return;
+        }
+
+        try
+        {
+            _filesStatus.Text = "Searching…";
+            var response = await RequestAsync(Commands.FileGrep, new { path = _currentPath, pattern, maxResults = 500 }, 300);
+            var result = response.As<GrepResultDto>() ?? throw new InvalidDataException("Invalid grep response");
+            _filesStatus.Text = $"{result.Matches.Length} match(es){(result.Truncated ? " (truncated)" : "")}";
+            using var dialog = new TextListForm(
+                $"Search '{pattern}' - {result.Matches.Length} match(es)",
+                new[] { "File", "Line", "Text" },
+                result.Matches.Select(match => new[] { match.Path, match.Line.ToString(), match.Text }).ToArray());
+            dialog.ShowDialog(FindForm());
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private ListViewItem AddTransferItem(string name, string direction)
+    {
+        var item = new ListViewItem(name);
+        item.SubItems.Add(direction);
+        item.SubItems.Add("");
+        item.SubItems.Add("queued");
+        _transfers.Items.Insert(0, item);
+        return item;
+    }
+
+    /// <summary>Fills the local pane of the two-panel explorer.</summary>
+    private void LoadLocalFiles()
+    {
+        try
+        {
+            var directory = new DirectoryInfo(_localPath.Text.Trim());
+            if (!directory.Exists)
+            {
+                return;
+            }
+
+            _localList.BeginUpdate();
+            _localList.Items.Clear();
+            foreach (var sub in directory.EnumerateDirectories())
+            {
+                try
+                {
+                    var item = new ListViewItem(sub.Name) { Tag = sub.FullName };
+                    item.SubItems.Add("<DIR>");
+                    _localList.Items.Add(item);
+                }
+                catch
+                {
+                    // Inaccessible entry.
+                }
+            }
+
+            foreach (var file in directory.EnumerateFiles())
+            {
+                try
+                {
+                    var item = new ListViewItem(file.Name) { Tag = file.FullName };
+                    item.SubItems.Add(FormatSize(file.Length));
+                    _localList.Items.Add(item);
+                }
+                catch
+                {
+                    // Inaccessible entry.
+                }
+            }
+
+            _localList.EndUpdate();
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private async Task UploadLocalSelectionAsync()
+    {
+        if (_currentPath.Length == 0)
+        {
+            _filesStatus.Text = "Open the remote folder first.";
+            return;
+        }
+
+        var selected = _localList.SelectedItems.Cast<ListViewItem>()
+            .Select(item => item.Tag as string)
+            .Where(path => path is not null && File.Exists(path))
+            .Select(path => path!)
+            .ToArray();
+        if (selected.Length == 0)
+        {
+            _filesStatus.Text = "Select local files to upload.";
+            return;
+        }
+
+        await UploadLocalFilesAsync(selected);
+    }
+
+    /// <summary>Starts/stops a read-only WebDAV endpoint on the current remote folder.</summary>
+    private void ToggleWebDav()
+    {
+        if (_webDav is not null)
+        {
+            _webDav.Dispose();
+            _webDav = null;
+            _webDavButton.Text = "WebDAV";
+            _filesStatus.Text = "WebDAV stopped.";
+            return;
+        }
+
+        if (_currentPath.Length == 0)
+        {
+            _filesStatus.Text = "Open a folder first.";
+            return;
+        }
+
+        try
+        {
+            _webDav = new WebDavServer(_connection, (int)_webDavPort.Value, _currentPath);
+            _webDavButton.Text = "Stop WebDAV";
+            _filesStatus.Text = $"WebDAV (read-only): {_webDav.Url} -> {_currentPath}";
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private void CleanupFiles()
+    {
+        _webDav?.Dispose();
+        _webDav = null;
+    }
+
+    private void RecordOperation(string text)
+    {
+        _operationHistory.Add($"{DateTime.Now:HH:mm:ss}  {text}");
+        if (_operationHistory.Count > 500)
+        {
+            _operationHistory.RemoveAt(0);
+        }
+    }
+
+    private void ShowOperationHistory()
+    {
+        using var dialog = new TextListForm(
+            "File operation history",
+            new[] { "Operation" },
+            _operationHistory.Count == 0
+                ? new[] { new[] { "(nothing yet)" } }
+                : _operationHistory.AsEnumerable().Reverse().Select(entry => new[] { entry }).ToArray());
+        dialog.ShowDialog(FindForm());
+    }
+
+    private async Task ShowDiskUsageAsync()
+    {
+        if (_currentPath.Length == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            _filesStatus.Text = "Computing folder sizes…";
+            var response = await RequestAsync(Commands.FileFolderSizes, new { path = _currentPath }, 300);
+            var sizes = response.As<FolderSizesDto>() ?? throw new InvalidDataException("Invalid sizes response");
+            var total = sizes.Folders.Sum(folder => folder.Size);
+            using var dialog = new TextListForm(
+                $"Disk usage - {_currentPath} ({FormatSize(total)} in folders)",
+                new[] { "Folder", "Size" },
+                sizes.Folders
+                    .OrderByDescending(folder => folder.Size)
+                    .Select(folder => new[] { folder.Name, FormatSize(folder.Size) })
+                    .ToArray());
+            dialog.ShowDialog(FindForm());
+            _filesStatus.Text = $"Disk usage computed ({FormatSize(total)}).";
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private async Task InstallMsiAsync()    {
+        var entries = SelectedEntries();
+        if (entries.Length != 1 || entries[0].IsDirectory || !entries[0].Name.EndsWith(".msi", StringComparison.OrdinalIgnoreCase))
+        {
+            _filesStatus.Text = "Select one .msi file.";
+            return;
+        }
+
+        var path = Path.Combine(_currentPath, entries[0].Name);
+        if (MessageBox.Show(
+                FindForm(),
+                $"Install {entries[0].Name} silently on the target (msiexec /qn)?",
+                "Install MSI",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        try
+        {
+            await RequestAsync(Commands.AdminMsiInstall, new { path }, 30);
+            _filesStatus.Text = $"MSI installation started: {entries[0].Name}";
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private async void FindFileLocks(object? sender, EventArgs e)
+    {
+        var entries = SelectedEntries();
+        if (entries.Length != 1 || entries[0].IsDirectory || _currentPath.Length == 0)
+        {
+            _filesStatus.Text = "Select one file to check its locks.";
+            return;
+        }
+
+        var path = Path.Combine(_currentPath, entries[0].Name);
+        try
+        {
+            var response = await RequestAsync(Commands.FileLocks, new { path }, 60);
+            var locks = response.As<FileLockListDto>();
+            var processes = locks?.Processes ?? Array.Empty<string>();
+            MessageBox.Show(
+                FindForm(),
+                processes.Length == 0
+                    ? $"No process holds this file open:\n{path}"
+                    : $"Processes holding this file:\n\n{string.Join("\n", processes)}",
+                "File locks",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
     }
 
     private void EditSelected(object? sender, EventArgs e)
