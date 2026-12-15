@@ -219,11 +219,29 @@ internal static class AdminTools
         {
             "ONLOGON" => "ONLOGON",
             "ONSTART" => "ONSTART",
+            "WEEKLY" => $"WEEKLY /d {WeekDayOr(request.Time)} /st {TimeOf(request.Time)}",
             "DAILY" => $"DAILY /st {NormalizeTime(request.Time)}",
             _ => $"ONCE /st {NormalizeTime(request.Time)}"
         };
+        if (request.RunAsSystem)
+        {
+            arguments += " /ru SYSTEM";
+        }
+
         Run("schtasks.exe", arguments);
         return new { };
+    }
+
+    private static string WeekDayOr(string value)
+    {
+        var first = (value ?? "").Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "MON";
+        return first.Length >= 3 ? first[..3].ToUpperInvariant() : "MON";
+    }
+
+    private static string TimeOf(string value)
+    {
+        var parts = (value ?? "").Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        return parts.Length > 1 && TimeOnly.TryParse(parts[1], out var time) ? time.ToString("HH:mm") : "09:00";
     }
 
     private static string NormalizeTime(string time) =>
@@ -1485,6 +1503,29 @@ internal static class AdminTools
             .OrderBy(partition => partition.DiskIndex)
             .ThenBy(partition => partition.Index)
             .ToArray());
+    }
+
+    // ---------------------------------------------------------------- SMART
+
+    /// <summary>SMART failure prediction per disk (needs elevation).</summary>
+    public static SmartListDto ListSmart()
+    {
+        var entries = new List<SmartDto>();
+        using var searcher = new System.Management.ManagementObjectSearcher(
+            @"root\wmi",
+            "SELECT InstanceName, PredictFailure, Reason FROM MSStorageDriver_FailurePredictStatus");
+        foreach (System.Management.ManagementObject status in searcher.Get())
+        {
+            using (status)
+            {
+                entries.Add(new SmartDto(
+                    status["InstanceName"]?.ToString() ?? "",
+                    Convert.ToBoolean(status["PredictFailure"] ?? false),
+                    Convert.ToInt32(status["Reason"] ?? 0)));
+            }
+        }
+
+        return new SmartListDto(entries.ToArray());
     }
 
     // ---------------------------------------------------------------- admin shell

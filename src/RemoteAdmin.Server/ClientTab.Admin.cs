@@ -708,6 +708,7 @@ public sealed partial class ClientTab
         bar.Controls.Add(AdminButton("Speed test", () => _ = RunDiskSpeedAsync()));
         bar.Controls.Add(AdminButton("Partitions…", () => _ = ShowPartitionsAsync()));
         bar.Controls.Add(AdminButton("Usage graph", () => _ = ShowDiskUsageGraphAsync()));
+        bar.Controls.Add(AdminButton("SMART…", () => _ = ShowSmartAsync()));
         bar.Controls.Add(AdminButton("Pagefile…", () => _ = ShowPageFileAsync()));
         bar.Controls.Add(AdminButton("Set pagefile…", () => _ = SetPageFileAsync(), true));
         bar.Controls.Add(AdminButton("Restore point…", () => _ = CreateRestorePointAsync(), true));
@@ -869,6 +870,29 @@ public sealed partial class ClientTab
             var response = await RequestAsync(Commands.FileDrives, null, 30);
             var drives = response.As<DriveListDto>()?.Drives ?? Array.Empty<DriveInfoDto>();
             using var dialog = new DiskUsageForm(drives);
+            dialog.ShowDialog(FindForm());
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private async Task ShowSmartAsync()
+    {
+        try
+        {
+            var response = await RequestAsync(Commands.AdminSmartList, timeoutSeconds: 60);
+            var list = response.As<SmartListDto>() ?? new SmartListDto(Array.Empty<SmartDto>());
+            using var dialog = new TextListForm(
+                "SMART status",
+                new[] { "Disk", "Predict failure", "Reason" },
+                list.Entries.Select(entry => new[]
+                {
+                    entry.Instance,
+                    entry.PredictFailure ? "YES" : "no",
+                    entry.Reason.ToString()
+                }).ToArray());
             dialog.ShowDialog(FindForm());
         }
         catch (Exception exception)
@@ -1546,13 +1570,21 @@ public sealed partial class ClientTab
             "Create scheduled task",
             ("Name", ""),
             ("Command", ""),
-            ("Schedule (ONCE, DAILY, ONLOGON, ONSTART)", "ONLOGON"),
-            ("Time (HH:mm, ONCE/DAILY)", "09:00"));
+            ("Schedule (ONCE, DAILY, WEEKLY, ONLOGON, ONSTART)", "ONLOGON"),
+            ("Time (HH:mm) or 'DAY HH:mm' for WEEKLY", "09:00"),
+            ("Run as SYSTEM (yes/no)", "no"));
         if (values is not null)
         {
             await RunAdminActionAsync(
                 Commands.AdminTaskCreate,
-                new { name = values[0], command = values[1], schedule = values[2], time = values[3] },
+                new
+                {
+                    name = values[0],
+                    command = values[1],
+                    schedule = values[2],
+                    time = values[3],
+                    runAsSystem = values[4].Trim().Equals("yes", StringComparison.OrdinalIgnoreCase)
+                },
                 LoadAdminTasksAsync);
         }
     }

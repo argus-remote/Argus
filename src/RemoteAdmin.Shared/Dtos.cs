@@ -206,7 +206,7 @@ public sealed record ScheduledTaskDto(string Name, string Status, string RunAs, 
 
 public sealed record ScheduledTaskListDto(ScheduledTaskDto[] Tasks);
 
-public sealed record ScheduledTaskCreateRequest(string Name, string Command, string Schedule, string Time);
+public sealed record ScheduledTaskCreateRequest(string Name, string Command, string Schedule, string Time, bool RunAsSystem = false);
 
 public sealed record EventLogRequest(string Log, int Count, bool RecentErrors = false);
 
@@ -339,3 +339,7 @@ public sealed record DiskListDto(DiskDto[] Disks);
 public sealed record PartitionDto(string DeviceId, int DiskIndex, int Index, long SizeBytes, string Type);
 
 public sealed record PartitionListDto(PartitionDto[] Partitions);
+
+public sealed record SmartDto(string Instance, bool PredictFailure, int Reason);
+
+public sealed record SmartListDto(SmartDto[] Entries);

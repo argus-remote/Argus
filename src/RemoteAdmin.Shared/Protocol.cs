@@ -135,6 +135,7 @@ public static class Commands
     public const string AdminDiskSpeed = "admin.disks.speed";
     public const string AdminDisksList = "admin.disks.list";
     public const string AdminPartitionsList = "admin.disks.partitions";
+    public const string AdminSmartList = "admin.disks.smart";
     public const string AdminDevicesList = "admin.devices.list";
     public const string AdminDriverSet = "admin.driver.set";
     public const string AdminCleanup = "admin.cleanup";

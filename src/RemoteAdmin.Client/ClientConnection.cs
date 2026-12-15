@@ -574,6 +574,7 @@ internal sealed class ClientConnection : IAsyncDisposable
         Commands.AdminDiskSpeed => AdminTools.DiskSpeed(),
         Commands.AdminDisksList => AdminTools.ListDisks(),
         Commands.AdminPartitionsList => AdminTools.ListPartitions(),
+        Commands.AdminSmartList => AdminTools.ListSmart(),
         Commands.AdminDevicesList => AdminTools.ListDevices(),
         Commands.AdminDriverSet => AdminTools.SetDriverStart(request.As<DriverStartRequest>() ?? throw new InvalidDataException("Invalid driver payload")),
         Commands.AdminCleanup => AdminTools.Cleanup(),
