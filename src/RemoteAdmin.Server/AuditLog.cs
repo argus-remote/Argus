@@ -14,6 +14,9 @@ internal static class AuditLog
 
     public static string FilePath => Path.Combine(AppContext.BaseDirectory, "audit.log");
 
+    /// <summary>Optional syslog collector (host or host:port) that receives every entry too.</summary>
+    public static string? SyslogServer { get; set; }
+
     public static void Write(string action, string details)
     {
         lock (Sync)
@@ -32,11 +35,72 @@ internal static class AuditLog
                 var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(entry)));
                 File.AppendAllText(FilePath, entry + "\t" + hash + Environment.NewLine);
                 _lastHash = hash;
+
+                if (!string.IsNullOrWhiteSpace(SyslogServer))
+                {
+                    try
+                    {
+                        var parts = SyslogServer.Split(':');
+                        var host = parts[0];
+                        var port = parts.Length > 1 && int.TryParse(parts[1], out var parsed) ? parsed : 514;
+                        using var client = new System.Net.Sockets.UdpClient();
+                        var payload = Encoding.UTF8.GetBytes($"<14>Argus {action}: {details}");
+                        client.Send(payload, payload.Length, host, port);
+                    }
+                    catch
+                    {
+                        // Syslog delivery is best effort.
+                    }
+                }
             }
             catch
             {
                 // Auditing must never break the action itself.
             }
+        }
+    }
+
+    /// <summary>Recomputes the hash chain and reports the first broken entry.</summary>
+    public static (bool Ok, string Message) Verify()
+    {
+        try
+        {
+            if (!File.Exists(FilePath))
+            {
+                return (true, "No audit entry yet.");
+            }
+
+            var previous = "";
+            var number = 0;
+            foreach (var line in File.ReadLines(FilePath))
+            {
+                number++;
+                var parts = line.Split('\t');
+                if (parts.Length != 5)
+                {
+                    return (false, $"Line {number}: malformed.");
+                }
+
+                var entry = string.Join("\t", parts.Take(4));
+                var expected = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(entry)));
+                if (!string.Equals(expected, parts[4], StringComparison.OrdinalIgnoreCase))
+                {
+                    return (false, $"Line {number}: hash mismatch (the log was modified).");
+                }
+
+                if (number > 1 && !string.Equals(parts[3], previous, StringComparison.OrdinalIgnoreCase))
+                {
+                    return (false, $"Line {number}: chain broken (an entry is missing).");
+                }
+
+                previous = parts[4];
+            }
+
+            return (true, $"{number} entries verified, chain intact.");
+        }
+        catch (Exception exception)
+        {
+            return (false, exception.Message);
         }
     }
 }

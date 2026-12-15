@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
@@ -23,11 +24,17 @@ public sealed class MainForm : Form
     private readonly TextBox _filter = new();
     private readonly ComboBox _filterPresets = new();
     private readonly CheckBox _groupByTag = new();
+    private readonly CheckBox _favoritesOnly = new();
+    private readonly CheckBox _silent = new();
+    private int _sortColumn = -1;
+    private bool _sortAscending = true;
     private readonly PictureBox _thumbnail = new();
     private readonly Label _thumbnailStatus = new();
     private bool _thumbnailBusy;
     private readonly ToolStripStatusLabel _serverStatus = new("Server stopped");
     private readonly ToolStripStatusLabel _clientCount = new("0 clients");
+    private readonly ToolStripStatusLabel _uptime = new("");
+    private readonly ToolStripStatusLabel _connectionsToday = new("0 today");
     private readonly ServerConfig _config;
     private readonly string _certificatePath;
     private readonly List<(AgentConnection Connection, ListViewItem Item)> _clientEntries = new();
@@ -46,6 +53,7 @@ public sealed class MainForm : Form
         Font = new Font("Segoe UI", 9.5f);
 
         _config = ServerConfig.Load();
+        _tabs.Alignment = UiSettings.TabAlignment;
         _certificatePath = Path.Combine(AppContext.BaseDirectory, "server.pfx");
         _certificate = Certificates.LoadOrCreate(_certificatePath);
         if (_config.UseClientCa)
@@ -53,11 +61,23 @@ public sealed class MainForm : Form
             _clientAuthority = LoadOrCreateAuthority();
         }
 
-        Theme.SetDark(_config.DarkTheme);
+        Theme.SetDark(_config.FollowSystemTheme ? Theme.IsSystemDark() : _config.DarkTheme);
         BuildUi();
         Theme.Apply(this);
         Localization.Translate(this);
         AppendLog($"Server certificate expires on {_certificate.NotAfter:yyyy-MM-dd}.");
+
+        // Auto-lock after 10 idle minutes when a dashboard password is set.
+        _idleTimer.Tick += (_, _) =>
+        {
+            if (_config.DashboardPasswordHash is not null
+                && _lockOverlay is null
+                && IdleTime() > TimeSpan.FromMinutes(AutoLockMinutes))
+            {
+                LockDashboard();
+            }
+        };
+        _idleTimer.Start();
 
         Shown += (_, _) =>
         {
@@ -69,6 +89,17 @@ public sealed class MainForm : Form
             if (_config.StartWithWindows)
             {
                 ApplyStartupShortcut(false);
+            }
+
+            var daysLeft = (_certificate.NotAfter - DateTime.Now).TotalDays;
+            if (daysLeft < 30)
+            {
+                MessageBox.Show(
+                    this,
+                    $"The server certificate expires in {Math.Max(0, (int)daysLeft)} day(s). Regenerate it in Settings when you can update the clients.",
+                    "Certificate expiring",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
             }
         };
 
@@ -103,6 +134,53 @@ public sealed class MainForm : Form
     }
 
     /// <summary>Adds a tray icon while minimized, without hiding the window from the taskbar.</summary>
+    private TabPage CreateHomePage()
+    {
+        var page = new TabPage("Home");
+        var title = new Label
+        {
+            Text = "Argus",
+            Font = new Font("Segoe UI", 22f, FontStyle.Bold),
+            AutoSize = true,
+            Location = new Point(24, 20)
+        };
+        var subtitle = new Label
+        {
+            Text = "Self-hosted remote administration dashboard",
+            AutoSize = true,
+            Location = new Point(28, 68),
+            Tag = "muted"
+        };
+        var status = new Label { AutoSize = true, Location = new Point(28, 110) };
+        var clients = new Label { AutoSize = true, Location = new Point(28, 136) };
+        var certificate = new Label { AutoSize = true, Location = new Point(28, 162) };
+
+        var buttons = new FlowLayoutPanel { Location = new Point(24, 204), Size = new Size(620, 120), WrapContents = true };
+        var start = new Button { Text = "Start server", Width = 110 };
+        start.Click += (_, _) => StartServer();
+        var stop = new Button { Text = "Stop server", Width = 110 };
+        stop.Click += (_, _) => StopServer();
+        var settings = new Button { Text = "Settings…", Width = 110 };
+        settings.Click += (_, _) => OpenSettings();
+        var build = new Button { Text = "Build client…", Width = 110 };
+        build.Click += (_, _) => OpenClientBuilder();
+        var palette = new Button { Text = "Command palette", Width = 130 };
+        palette.Click += (_, _) => ShowCommandPalette();
+        buttons.Controls.AddRange(new Control[] { start, stop, settings, build, palette });
+
+        void RefreshHome()
+        {
+            status.Text = _listener is null ? "Server: stopped" : $"Server: listening on port {_port.Value}";
+            clients.Text = $"{_clientEntries.Count} client(s) connected · {CountTodayConnections()} connection(s) today";
+            certificate.Text = $"Certificate expires: {_certificate.NotAfter:yyyy-MM-dd}";
+        }
+
+        page.Enter += (_, _) => RefreshHome();
+        RefreshHome();
+        page.Controls.AddRange(new Control[] { title, subtitle, status, clients, certificate, buttons });
+        return page;
+    }
+
     private void ShowTrayIcon()
     {
         if (_trayIcon is null)
@@ -140,6 +218,7 @@ public sealed class MainForm : Form
         _tabs.Dock = DockStyle.Fill;
         _clientsPage.Controls.Add(_clients);
         _tabs.TabPages.Add(_clientsPage);
+        _tabs.TabPages.Add(CreateHomePage());
 
         _serverLog.Dock = DockStyle.Fill;
         _serverLog.ReadOnly = true;
@@ -190,9 +269,32 @@ public sealed class MainForm : Form
         _themeButton.AutoSize = true;
         _themeButton.Click += (_, _) => ToggleTheme();
 
+        var menuButton = new Button { Text = "☰", Width = 30 };
+        var quickMenu = new ContextMenuStrip();
+        quickMenu.Items.Add("Toggle theme", null, (_, _) => ToggleTheme());
+        var muteItem = new ToolStripMenuItem("Mute notifications") { CheckOnClick = true, Checked = _config.SilentNotifications };
+        muteItem.CheckedChanged += (_, _) => _silent.Checked = muteItem.Checked;
+        quickMenu.Items.Add(muteItem);
+        var readOnlyItem = new ToolStripMenuItem("Read-only mode") { CheckOnClick = true, Checked = _config.ReadOnly };
+        readOnlyItem.CheckedChanged += (_, _) =>
+        {
+            _config.ReadOnly = readOnlyItem.Checked;
+            RoleContext.ReadOnly = readOnlyItem.Checked;
+            _config.Save();
+            AppendLog(readOnlyItem.Checked ? "Read-only mode enabled." : "Administrator mode enabled.");
+        };
+        quickMenu.Items.Add(readOnlyItem);
+        var languageMenu = new ToolStripMenuItem("Language");
+        languageMenu.DropDownItems.Add("English", null, (_, _) => SetLanguage("en"));
+        languageMenu.DropDownItems.Add("Français", null, (_, _) => SetLanguage("fr"));
+        quickMenu.Items.Add(languageMenu);
+        quickMenu.Items.Add(new ToolStripSeparator());
+        quickMenu.Items.Add("Settings…", null, (_, _) => OpenSettings());
+        menuButton.Click += (_, _) => quickMenu.Show(menuButton, new Point(0, menuButton.Height));
+
         toolbar.Controls.AddRange(new Control[]
         {
-            portLabel, _port, _startButton, _stopButton, _settingsButton, buildClientButton, _themeButton, upnpButton
+            portLabel, _port, _startButton, _stopButton, _settingsButton, buildClientButton, _themeButton, menuButton, upnpButton
         });
         Controls.Add(toolbar);
 
@@ -201,9 +303,19 @@ public sealed class MainForm : Form
         {
             _serverStatus,
             new ToolStripStatusLabel { Spring = true },
+            _uptime,
+            _connectionsToday,
             _clientCount
         });
         Controls.Add(statusStrip);
+
+        var uptimeTimer = new System.Windows.Forms.Timer { Interval = 30_000 };
+        uptimeTimer.Tick += (_, _) =>
+        {
+            var uptime = DateTime.Now - Process.GetCurrentProcess().StartTime;
+            _uptime.Text = $"up {uptime.Days}d {uptime.Hours:00}:{uptime.Minutes:00}";
+        };
+        uptimeTimer.Start();
 
         var actions = new FlowLayoutPanel
         {
@@ -243,6 +355,21 @@ public sealed class MainForm : Form
         _groupByTag.Padding = new Padding(8, 6, 0, 0);
         _groupByTag.CheckedChanged += (_, _) => ApplyFilter();
 
+        _favoritesOnly.Text = "★";
+        _favoritesOnly.AutoSize = true;
+        _favoritesOnly.Padding = new Padding(8, 6, 0, 0);
+        _favoritesOnly.CheckedChanged += (_, _) => ApplyFilter();
+
+        _silent.Text = "Mute";
+        _silent.AutoSize = true;
+        _silent.Padding = new Padding(8, 6, 0, 0);
+        _silent.Checked = _config.SilentNotifications;
+        _silent.CheckedChanged += (_, _) =>
+        {
+            _config.SilentNotifications = _silent.Checked;
+            _config.Save();
+        };
+
         var openButton = new Button { Text = "Open", Width = 70, Margin = new Padding(8, 0, 4, 0) };
         openButton.Click += (_, _) => OpenSelectedClient();
 
@@ -266,30 +393,41 @@ public sealed class MainForm : Form
 
         actions.Controls.AddRange(new Control[]
         {
-            filterLabel, _filter, _filterPresets, _groupByTag, openButton, disconnectButton, removeButton, uninstallButton, copyButton, exportButton, exportLogButton
+            filterLabel, _filter, _filterPresets, _groupByTag, _favoritesOnly, _silent, openButton, disconnectButton, removeButton, uninstallButton, copyButton, exportButton, exportLogButton
         });
         _clientsPage.Controls.Add(actions);
 
         KeyPreview = true;
         KeyDown += (_, eventArgs) =>
         {
-            if (eventArgs.KeyCode == Keys.F5)
+            var key = eventArgs.KeyData;
+            if (key == ShortcutStore.Get("refresh"))
             {
                 ApplyFilter();
                 eventArgs.Handled = true;
             }
-            else if (eventArgs.Control && eventArgs.KeyCode == Keys.F)
+            else if (key == ShortcutStore.Get("filter"))
             {
                 _filter.Focus();
                 _filter.SelectAll();
                 eventArgs.Handled = true;
             }
-            else if (eventArgs.Control && eventArgs.KeyCode == Keys.K)
+            else if (key == ShortcutStore.Get("lock"))
+            {
+                LockDashboard();
+                eventArgs.Handled = true;
+            }
+            else if (key == ShortcutStore.Get("help"))
+            {
+                ShowShortcuts();
+                eventArgs.Handled = true;
+            }
+            else if (key == ShortcutStore.Get("palette"))
             {
                 ShowCommandPalette();
                 eventArgs.Handled = true;
             }
-            else if (eventArgs.KeyCode == Keys.Escape && _filter.Focused)
+            else if (key == ShortcutStore.Get("clearFilter") && _filter.Focused)
             {
                 _filter.Clear();
                 ApplyFilter();
@@ -314,6 +452,20 @@ public sealed class MainForm : Form
         _clients.Columns.Add("Tag", 70);
         _clients.Columns.Add("Note", 140);
         _clients.DoubleClick += (_, _) => OpenSelectedClient();
+        _clients.ColumnClick += (_, eventArgs) =>
+        {
+            if (_sortColumn == eventArgs.Column)
+            {
+                _sortAscending = !_sortAscending;
+            }
+            else
+            {
+                _sortColumn = eventArgs.Column;
+                _sortAscending = true;
+            }
+
+            ApplyFilter();
+        };
 
         var clientMenu = new ContextMenuStrip();
         clientMenu.Items.Add("Open dashboard", null, (_, _) => OpenSelectedClient());
@@ -401,6 +553,12 @@ public sealed class MainForm : Form
             return;
         }
 
+        // Never write a secret to the log, even by accident.
+        if (_config.Psk is { Length: > 0 } psk)
+        {
+            text = text.Replace(psk, "***", StringComparison.Ordinal);
+        }
+
         if (_serverLog.TextLength > 200_000)
         {
             _serverLog.Clear();
@@ -422,8 +580,24 @@ public sealed class MainForm : Form
                     .OrderBy(entry => ClientMetaStore.Get(entry.Connection.Hello?.Name ?? "").Tag, StringComparer.OrdinalIgnoreCase)
                     .ThenBy(entry => entry.Item.Text, StringComparer.OrdinalIgnoreCase)
                 : (IEnumerable<(AgentConnection Connection, ListViewItem Item)>)_clientEntries;
+            if (_sortColumn >= 0)
+            {
+                string? ValueOf(ListViewItem item) => _sortColumn == 0
+                    ? item.Text
+                    : _sortColumn < item.SubItems.Count ? item.SubItems[_sortColumn].Text : null;
+                entries = _sortAscending
+                    ? entries.OrderBy(entry => ValueOf(entry.Item), StringComparer.OrdinalIgnoreCase)
+                    : entries.OrderByDescending(entry => ValueOf(entry.Item), StringComparer.OrdinalIgnoreCase);
+            }
             foreach (var (_, item) in entries)
             {
+                if (_favoritesOnly.Checked
+                    && item.Tag is AgentConnection connection
+                    && !ClientMetaStore.Get(connection.Hello?.Name ?? "").Favorite)
+                {
+                    continue;
+                }
+
                 if (text.Length == 0
                     || item.Text.Contains(text, StringComparison.OrdinalIgnoreCase)
                     || item.SubItems.Cast<ListViewItem.ListViewSubItem>()
@@ -559,6 +733,13 @@ public sealed class MainForm : Form
         var previousLanguage = _config.Language;
         _config.Language = dialog.Language;
         _config.AccentColor = dialog.AccentColor;
+        _config.FollowSystemTheme = dialog.FollowSystemTheme;
+        _config.Tls13Only = dialog.Tls13Only;
+        _config.TabPosition = dialog.TabPosition;
+        _config.SyslogServer = dialog.SyslogServer;
+        UiSettings.TabAlignment = (TabAlignment)_config.TabPosition;
+        _tabs.Alignment = UiSettings.TabAlignment;
+        AuditLog.SyslogServer = _config.SyslogServer;
         _config.Psk = dialog.Psk;
         _config.AutoStart = dialog.AutoStart;
         _config.OpenOnConnect = dialog.OpenOnConnect;
@@ -576,6 +757,7 @@ public sealed class MainForm : Form
         _config.RevokedClientFingerprints = dialog.RevokedClientFingerprints.ToList();
         _config.DashboardPasswordHash = dialog.DashboardPasswordHash;
         _config.DashboardTotpSecret = dialog.DashboardTotpSecret;
+        _config.TotpBackupCodeHashes = dialog.TotpBackupCodeHashes;
         _config.Save();
         _port.Value = Math.Clamp(dialog.Port, 1, 65535);
 
@@ -596,6 +778,13 @@ public sealed class MainForm : Form
 
         if (dialog.RegenerateCertificate)
         {
+            _config.CertificateHistory.Add($"{DateTime.Now:yyyy-MM-dd HH:mm} {Certificates.Fingerprint(_certificate)}");
+            if (_config.CertificateHistory.Count > 20)
+            {
+                _config.CertificateHistory.RemoveAt(0);
+            }
+
+            _config.Save();
             try
             {
                 var renewed = Certificates.CreateSelfSigned();
@@ -776,6 +965,12 @@ public sealed class MainForm : Form
             {
                 clientValidator = certificate =>
                 {
+                    if (certificate.NotAfter < DateTime.Now)
+                    {
+                        AppendLog($"Client certificate expired on {certificate.NotAfter:yyyy-MM-dd} - rejected.");
+                        return false;
+                    }
+
                     var fingerprint = Certificates.Fingerprint(certificate);
                     if (revokedClients.Any(revoked =>
                             string.Equals(revoked, fingerprint, StringComparison.OrdinalIgnoreCase)))
@@ -818,6 +1013,12 @@ public sealed class MainForm : Form
                 },
                 clientValidator);
             _listener.AgentConnected += OnAgentConnected;
+            _listener.Tls13Only = _config.Tls13Only;
+            _listener.HandshakeFailed += message =>
+            {
+                AppendLog(message);
+                AuditLog.Write("agent.handshakeFailed", message);
+            };
             _listener.Start((int)_port.Value);
             StartHoneypot(_config.HoneypotPort);
             if (_config.HttpPort > 0)
@@ -921,14 +1122,15 @@ public sealed class MainForm : Form
             {
                 var known = KnownAddressStore.Get(hello.Name).Where(address => !string.Equals(address, connection.RemoteAddress, StringComparison.OrdinalIgnoreCase));
                 AppendLog($"⚠ {hello.Name} connected from a NEW address: {connection.RemoteAddress} (previously: {string.Join(", ", known)}).");
-                _trayIcon?.ShowBalloonTip(5000, "New connection address", $"{hello.Name}: {connection.RemoteAddress}", ToolTipIcon.Warning);
+                Notify("New connection address", $"{hello.Name}: {connection.RemoteAddress}", ToolTipIcon.Warning);
             }
 
             AuditLog.Write("agent.connect", $"{hello.Name} ({hello.User}) from {connection.RemoteAddress}");
+            _connectionsToday.Text = $"{CountTodayConnections()} today";
             _ = CheckDiskAlertsAsync(connection, hello.Name);
             if (_trayIcon is not null)
             {
-                _trayIcon.ShowBalloonTip(3000, "Client connected", $"{hello.Name} ({hello.User}) is online.", ToolTipIcon.Info);
+                Notify("Client connected", $"{hello.Name} ({hello.User}) is online.", ToolTipIcon.Info);
             }
 
             connection.Closed += _ =>
@@ -951,7 +1153,7 @@ public sealed class MainForm : Form
                     AuditLog.Write("agent.disconnect", hello.Name);
                     if (_trayIcon is not null)
                     {
-                        _trayIcon.ShowBalloonTip(3000, "Client disconnected", hello.Name, ToolTipIcon.Warning);
+                        Notify("Client disconnected", hello.Name, ToolTipIcon.Warning);
                     }
                 });
             };
@@ -1090,14 +1292,22 @@ public sealed class MainForm : Form
     /// <summary>Window with one live-capture tile per connected client.</summary>
     private void ShowScreensWall()
     {
+        var layout = LoadWallLayout();
         var wall = new Form
         {
             Text = "Screens",
-            Size = new Size(1000, 700),
-            StartPosition = FormStartPosition.CenterScreen
+            Size = new Size(layout.Width, layout.Height),
+            StartPosition = FormStartPosition.CenterScreen,
+            MinimumSize = new Size(400, 300)
         };
+        wall.FormClosing += (_, _) => SaveWallLayout(wall.Width, wall.Height);
 
-        var refresh = new Button { Text = "Refresh all", Dock = DockStyle.Top, Height = 30 };
+        var bar = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 32, WrapContents = false };
+        var refresh = new Button { Text = "Refresh all", Width = 120 };
+        var interval = new NumericUpDown { Minimum = 5, Maximum = 600, Value = 30, Width = 60 };
+        bar.Controls.Add(refresh);
+        bar.Controls.Add(new Label { Text = "Auto refresh (s)", AutoSize = true, Padding = new Padding(8, 7, 4, 0) });
+        bar.Controls.Add(interval);
         var panel = new FlowLayoutPanel
         {
             Dock = DockStyle.Fill,
@@ -1123,6 +1333,17 @@ public sealed class MainForm : Form
             };
             tile.Controls.Add(picture);
             tile.Controls.Add(label);
+            var tileConnection = connection;
+            void OpenTile(object? sender, EventArgs args)
+            {
+                wall.Close();
+                OpenClientTab(tileConnection);
+            }
+
+            tile.Cursor = Cursors.Hand;
+            tile.Click += OpenTile;
+            picture.Click += OpenTile;
+            label.Click += OpenTile;
             panel.Controls.Add(tile);
             tiles.Add((connection, picture));
         }
@@ -1167,7 +1388,13 @@ public sealed class MainForm : Form
         };
 
         wall.Controls.Add(panel);
-        wall.Controls.Add(refresh);
+        wall.Controls.Add(bar);
+
+        var timer = new System.Windows.Forms.Timer { Interval = (int)interval.Value * 1000 };
+        timer.Tick += (_, _) => refresh.PerformClick();
+        interval.ValueChanged += (_, _) => timer.Interval = (int)interval.Value * 1000;
+        wall.FormClosing += (_, _) => timer.Stop();
+        timer.Start();
         wall.Show(this);
         refresh.PerformClick();
     }
@@ -1237,9 +1464,13 @@ public sealed class MainForm : Form
             return;
         }
 
-        var lines = new List<string> { "Machine,User,Address,OS,Version,Admin,Connected" };
+        var lines = new List<string> { "Machine,User,Address,OS,Version,Admin,Connected,Tag,Note,SentBytes,ReceivedBytes" };
         lines.AddRange(_clientEntries.Select(entry =>
-            string.Join(",", entry.Item.SubItems.Cast<ListViewItem.ListViewSubItem>().Select(subItem => Csv(subItem.Text)))));
+        {
+            var connection = entry.Item.Tag as AgentConnection;
+            var columns = entry.Item.SubItems.Cast<ListViewItem.ListViewSubItem>().Select(subItem => Csv(subItem.Text));
+            return string.Join(",", columns) + $",{connection?.BytesSent ?? 0},{connection?.BytesReceived ?? 0}";
+        }));
         File.WriteAllLines(dialog.FileName, lines);
     }
 
@@ -1355,13 +1586,20 @@ public sealed class MainForm : Form
 
         var name = connection.Hello?.Name ?? "client";
         var meta = ClientMetaStore.Get(name);
-        using var dialog = new ClientMetaForm(name, meta.Tag, meta.Note, meta.Color, meta.Favorite);
+        using var dialog = new ClientMetaForm(name, meta.Tag, meta.Note, meta.Color, meta.Favorite, meta.DiskAlertPercent);
         if (dialog.ShowDialog(this) != DialogResult.OK)
         {
             return;
         }
 
-        ClientMetaStore.Set(name, dialog.Note, dialog.TagText, dialog.Color, dialog.Favorite);
+        ClientMetaStore.Set(name, new ClientMeta
+        {
+            Tag = dialog.TagText,
+            Note = dialog.Note,
+            Color = dialog.Color,
+            Favorite = dialog.Favorite,
+            DiskAlertPercent = dialog.DiskAlertPercent
+        });
         var item = _clients.SelectedItems[0];
         item.SubItems[7].Text = dialog.TagText;
         item.SubItems[8].Text = dialog.Note;
@@ -1391,8 +1629,19 @@ public sealed class MainForm : Form
         builder.ShowDialog(this);
     }
 
-    private void ToggleTheme()
+    private void SetLanguage(string language)
     {
+        _config.Language = language;
+        _config.Save();
+        MessageBox.Show(
+            this,
+            "Language change applies after restarting the dashboard.",
+            "Language",
+            MessageBoxButtons.OK,
+            MessageBoxIcon.Information);
+    }
+
+    private void ToggleTheme()    {
         Theme.Toggle();
         _config.DarkTheme = Theme.IsDark;
         _config.Save();
@@ -1410,16 +1659,25 @@ public sealed class MainForm : Form
             ("Uninstall client from target", UninstallSelected),
             ("Edit tag / note", EditSelectedMeta),
             ("Copy client address", CopySelectedAddress),
+            ("Top clients by traffic", ShowTopTraffic),
             ("Screens wall", ShowScreensWall),
             ("Export clients (CSV)", ExportClients),
             ("Export activity log", ExportServerLog),
             ("Server settings", OpenSettings),
             ("Open audit log", OpenAuditLog),
+            ("Verify audit log", VerifyAuditLog),
             ("Export audit log (encrypted + signed)…", ExportAuditLog),
             ("Toggle theme", ToggleTheme),
             ("Keyboard shortcuts", ShowShortcuts),
+            ("Edit shortcuts…", EditShortcuts),
+            ("Security compliance report", ShowComplianceReport),
+            ("Verify a file signature…", VerifyFileSignature),
+            ("Lock dashboard", LockDashboard),
             ("Export settings…", ExportSettings),
             ("Import settings…", ImportSettings),
+            ("Save UI profile…", SaveUiProfile),
+            ("Load UI profile…", LoadUiProfile),
+            ("Restore settings backup", RestoreSettingsBackup),
             ("Start server", StartServer),
             ("Stop server", StopServer),
             ("Build client", OpenClientBuilder)
@@ -1469,8 +1727,16 @@ public sealed class MainForm : Form
         _tabs.SelectedTab = page;
     }
 
-    private void ShowShortcuts()
+    private void EditShortcuts()
     {
+        using var dialog = new ShortcutForm();
+        if (dialog.ShowDialog(this) == DialogResult.OK)
+        {
+            ShortcutStore.Update(dialog.Result);
+        }
+    }
+
+    private void ShowShortcuts()    {
         MessageBox.Show(
             this,
             "F5                 refresh the client list\r\n" +
@@ -1519,6 +1785,279 @@ public sealed class MainForm : Form
 
         File.Copy(dialog.FileName, Path.Combine(AppContext.BaseDirectory, "server.json"), true);
         AppendLog("Settings imported - restart the dashboard to apply them.");
+    }
+
+    private static string UiProfilesDirectory => Path.Combine(AppContext.BaseDirectory, "ui-profiles");
+
+    private void SaveUiProfile()
+    {
+        var name = PromptForm.Show(this, "Save UI profile", "Profile name:");
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return;
+        }
+
+        try
+        {
+            Directory.CreateDirectory(UiProfilesDirectory);
+            File.Copy(
+                Path.Combine(AppContext.BaseDirectory, "server.json"),
+                Path.Combine(UiProfilesDirectory, name.Trim() + ".json"),
+                true);
+            AppendLog($"UI profile saved: {name.Trim()}");
+        }
+        catch (Exception exception)
+        {
+            MessageBox.Show(this, exception.Message, "UI profile", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+
+    private void LoadUiProfile()
+    {
+        var names = Directory.Exists(UiProfilesDirectory)
+            ? Directory.GetFiles(UiProfilesDirectory, "*.json").Select(Path.GetFileNameWithoutExtension).OfType<string>().ToArray()
+            : Array.Empty<string>();
+        if (names.Length == 0)
+        {
+            MessageBox.Show(this, "No saved UI profile.", "UI profile", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        var name = PromptForm.Show(this, "Load UI profile", $"Profile ({string.Join(", ", names)}):", names[0]);
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return;
+        }
+
+        var path = Path.Combine(UiProfilesDirectory, name.Trim() + ".json");
+        if (!File.Exists(path))
+        {
+            MessageBox.Show(this, $"Profile '{name}' not found.", "UI profile", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+
+        if (MessageBox.Show(
+                this,
+                "Replace server.json with this profile? Restart the dashboard to apply it.",
+                "UI profile",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        File.Copy(path, Path.Combine(AppContext.BaseDirectory, "server.json"), true);
+        AppendLog("UI profile loaded - restart the dashboard to apply it.");
+    }
+
+    private void RestoreSettingsBackup()    {
+        var backup = Path.Combine(AppContext.BaseDirectory, "server.json.bak");
+        if (!File.Exists(backup))
+        {
+            MessageBox.Show(this, "No backup yet (it is written on every settings save).", "Restore", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        if (MessageBox.Show(
+                this,
+                "Restore server.json from the last backup? The dashboard must be restarted to apply it.",
+                "Restore settings",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        File.Copy(backup, Path.Combine(AppContext.BaseDirectory, "server.json"), true);
+        AppendLog("Settings restored from the backup - restart the dashboard to apply them.");
+    }
+
+    /// <summary>Quick security posture summary of the current settings.</summary>
+    private void ShowComplianceReport()
+    {
+        var lines = new List<string>
+        {
+            _config.Psk is { Length: > 0 } ? "[OK]  Pre-shared key set" : "[!]   No PSK",
+            _config.AllowedClientFingerprints.Count > 0 || _config.UseClientCa
+                ? "[OK]  Client certificates required"
+                : "[!]   No client certificate check",
+            _config.DashboardPasswordHash is not null ? "[OK]  Dashboard password set" : "[!]   No dashboard password",
+            _config.DashboardTotpSecret is not null ? "[OK]  2FA enabled" : "[!]   2FA disabled",
+            _config.StrictVersions ? "[OK]  Strict agent versions" : "[i]   Agent versions not enforced",
+            _config.ReadOnly ? "[i]   Role: read-only" : "[i]   Role: administrator",
+            _config.HoneypotPort > 0 ? $"[OK]  Honeypot on port {_config.HoneypotPort}" : "[i]   Honeypot disabled",
+            _config.HttpPort > 0 ? $"[i]   WebSocket listener on port {_config.HttpPort}" : "[i]   WebSocket listener off",
+            $"[i]   Revoked certificates: {_config.RevokedClientFingerprints.Count}",
+            $"[i]   Server certificate expires: {_certificate.NotAfter:yyyy-MM-dd}"
+        };
+
+        MessageBox.Show(this, string.Join(Environment.NewLine, lines), "Security compliance", MessageBoxButtons.OK, MessageBoxIcon.Information);
+    }
+
+    private Panel? _lockOverlay;
+    private readonly System.Windows.Forms.Timer _idleTimer = new() { Interval = 30_000 };
+    private const int AutoLockMinutes = 10;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LastInputInfo
+    {
+        public uint cbSize;
+        public uint dwTime;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool GetLastInputInfo(ref LastInputInfo info);
+
+    /// <summary>Time since the last keyboard/mouse input on this machine.</summary>
+    private static TimeSpan IdleTime()
+    {
+        var info = new LastInputInfo { cbSize = (uint)Marshal.SizeOf<LastInputInfo>() };
+        return GetLastInputInfo(ref info)
+            ? TimeSpan.FromMilliseconds(Environment.TickCount64 - info.dwTime)
+            : TimeSpan.Zero;
+    }
+
+    /// <summary>Locks the dashboard behind the password without closing it (Ctrl+L).</summary>
+    private void LockDashboard()
+    {
+        if (_config.DashboardPasswordHash is null)
+        {
+            MessageBox.Show(this, "Set a dashboard password first.", "Lock", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        if (_lockOverlay is not null)
+        {
+            return;
+        }
+
+        var overlay = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Back };
+        var title = new Label
+        {
+            Text = "🔒 Dashboard locked",
+            Font = new Font("Segoe UI", 18f),
+            AutoSize = true,
+            ForeColor = Theme.TextColor
+        };
+        var input = new TextBox { UseSystemPasswordChar = true, Width = 260 };
+        var unlock = new Button { Text = "Unlock", Width = 80 };
+
+        void TryUnlock()
+        {
+            if (ServerConfig.HashPassword(input.Text) == _config.DashboardPasswordHash)
+            {
+                Controls.Remove(overlay);
+                overlay.Dispose();
+                _lockOverlay = null;
+            }
+            else
+            {
+                input.Clear();
+                title.Text = "🔒 Wrong password";
+                input.Focus();
+            }
+        }
+
+        unlock.Click += (_, _) => TryUnlock();
+        input.KeyDown += (_, eventArgs) =>
+        {
+            if (eventArgs.KeyCode == Keys.Enter)
+            {
+                eventArgs.SuppressKeyPress = true;
+                TryUnlock();
+            }
+        };
+
+        var center = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            FlowDirection = FlowDirection.TopDown,
+            WrapContents = false
+        };
+        center.Controls.AddRange(new Control[] { title, input, unlock });
+        overlay.Controls.Add(center);
+        overlay.Layout += (_, _) =>
+        {
+            center.Location = new Point(
+                Math.Max(0, (overlay.Width - center.Width) / 2),
+                Math.Max(0, (overlay.Height - center.Height) / 2));
+        };
+        Controls.Add(overlay);
+        overlay.BringToFront();
+        _lockOverlay = overlay;
+        input.Focus();
+    }
+
+    private void VerifyFileSignature()
+    {
+        using var dialog = new OpenFileDialog { Title = "File to verify" };
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+        {
+            return;
+        }
+
+        try
+        {
+            using var certificate = X509Certificate.CreateFromSignedFile(dialog.FileName);
+            using var certificate2 = new X509Certificate2(certificate);
+            using var chain = new X509Chain();
+            var valid = chain.Build(certificate2);
+            MessageBox.Show(
+                this,
+                $"File: {Path.GetFileName(dialog.FileName)}{Environment.NewLine}" +
+                $"Signer: {certificate2.Subject}{Environment.NewLine}" +
+                $"Issuer: {certificate2.Issuer}{Environment.NewLine}" +
+                $"Expires: {certificate2.NotAfter:yyyy-MM-dd}{Environment.NewLine}" +
+                $"Chain valid: {(valid ? "yes" : "no")}",
+                "Signature",
+                MessageBoxButtons.OK,
+                valid ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+        }
+        catch (Exception exception)
+        {
+            MessageBox.Show(
+                this,
+                "Not signed or unreadable:" + Environment.NewLine + exception.Message,
+                "Signature",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+        }
+    }
+
+    private void VerifyAuditLog()
+    {
+        var (ok, message) = AuditLog.Verify();
+        MessageBox.Show(this, message, "Audit log", MessageBoxButtons.OK, ok ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+    }
+
+    private void ShowTopTraffic()
+    {
+        var rows = _clientEntries
+            .OrderByDescending(entry => entry.Connection.BytesSent + entry.Connection.BytesReceived)
+            .Select(entry => new[]
+            {
+                entry.Connection.Hello?.Name ?? "?",
+                FormatSizeStatic(entry.Connection.BytesSent),
+                FormatSizeStatic(entry.Connection.BytesReceived),
+                FormatSizeStatic(entry.Connection.BytesSent + entry.Connection.BytesReceived)
+            })
+            .ToArray();
+        using var dialog = new TextListForm("Top clients by traffic", new[] { "Client", "Sent", "Received", "Total" }, rows);
+        dialog.ShowDialog(this);
+    }
+
+    private static string FormatSizeStatic(long bytes)
+    {
+        string[] units = { "B", "KB", "MB", "GB", "TB" };
+        double value = bytes;
+        var unit = 0;
+        while (value >= 1024 && unit < units.Length - 1)
+        {
+            value /= 1024;
+            unit++;
+        }
+
+        return $"{value:0.#} {units[unit]}";
     }
 
     private void OpenAuditLog()
@@ -1630,6 +2169,32 @@ public sealed class MainForm : Form
         }
     }
 
+    /// <summary>Number of agent connections recorded today in the audit log.</summary>
+    private static int CountTodayConnections()
+    {
+        try
+        {
+            if (!File.Exists(AuditLog.FilePath))
+            {
+                return 0;
+            }
+
+            var today = DateTime.UtcNow.Date;
+            return File.ReadLines(AuditLog.FilePath).Count(line =>
+            {
+                var parts = line.Split('\t');
+                return parts.Length > 1
+                       && parts[1] == "agent.connect"
+                       && DateTimeOffset.TryParse(parts[0], out var time)
+                       && time.UtcDateTime.Date == today;
+            });
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
     private static string ClientPrefix(ClientMeta meta, ClientHello? hello)
     {
         var prefix = meta.Favorite ? "★ " : "";
@@ -1639,6 +2204,25 @@ public sealed class MainForm : Form
         }
 
         return prefix;
+    }
+
+    /// <summary>Balloon notification unless silent mode is on.</summary>
+    private void Notify(string title, string text, ToolTipIcon icon)
+    {
+        if (_silent.Checked)
+        {
+            return;
+        }
+
+        _trayIcon?.ShowBalloonTip(3000, title, text, icon);
+        try
+        {
+            System.Media.SystemSounds.Asterisk.Play();
+        }
+        catch
+        {
+            // Sound is optional.
+        }
     }
 
     /// <summary>Warns (log + tray balloon) when a drive of the client has less than 10 % free space.</summary>
@@ -1653,6 +2237,12 @@ public sealed class MainForm : Form
                 return;
             }
 
+            var threshold = ClientMetaStore.Get(name).DiskAlertPercent;
+            if (threshold <= 0)
+            {
+                return;
+            }
+
             foreach (var drive in drives.Drives)
             {
                 if (drive.TotalBytes <= 0)
@@ -1661,19 +2251,59 @@ public sealed class MainForm : Form
                 }
 
                 var freePercent = drive.FreeBytes * 100.0 / drive.TotalBytes;
-                if (freePercent >= 10)
+                if (freePercent >= threshold)
                 {
                     continue;
                 }
 
                 var gigabytes = drive.FreeBytes / (1024.0 * 1024 * 1024);
                 AppendLog($"⚠ {name}: low disk space on {drive.Name} ({freePercent:0}% free, {gigabytes:0.0} GB).");
-                _trayIcon?.ShowBalloonTip(5000, "Low disk space", $"{name} - {drive.Name}: {freePercent:0}% free", ToolTipIcon.Warning);
+                Notify("Low disk space", $"{name} - {drive.Name}: {freePercent:0}% free", ToolTipIcon.Warning);
             }
         }
         catch
         {
             // The alert check is best effort.
+        }
+    }
+
+    private sealed class WallLayout
+    {
+        public int Width { get; set; } = 1000;
+
+        public int Height { get; set; } = 700;
+    }
+
+    private static string WallLayoutPath => Path.Combine(AppContext.BaseDirectory, "wall-layout.json");
+
+    private static WallLayout LoadWallLayout()
+    {
+        try
+        {
+            if (File.Exists(WallLayoutPath))
+            {
+                return System.Text.Json.JsonSerializer.Deserialize<WallLayout>(File.ReadAllText(WallLayoutPath)) ?? new WallLayout();
+            }
+        }
+        catch
+        {
+            // Defaults.
+        }
+
+        return new WallLayout();
+    }
+
+    private static void SaveWallLayout(int width, int height)
+    {
+        try
+        {
+            File.WriteAllText(
+                WallLayoutPath,
+                System.Text.Json.JsonSerializer.Serialize(new WallLayout { Width = width, Height = height }));
+        }
+        catch
+        {
+            // Best effort.
         }
     }
 
@@ -1707,6 +2337,11 @@ public sealed class MainForm : Form
 
         AuditLog.Write("agent.revoke", $"{name} {fingerprint}");
         AppendLog($"Certificate revoked for {name} (applies to its next connection).");
+        if (!connection.IsClosed)
+        {
+            _ = connection.DisposeAsync();
+            AppendLog($"Active connection to {name} closed.");
+        }
     }
 
     /// <summary>Moves the selected dashboard tab into its own window (no reattach).</summary>

@@ -20,6 +20,35 @@ public sealed partial class ClientTab
     private long _lastWatchdogStart;
     private bool _watchdogBusy;
     private readonly Dictionary<int, long> _autoPriorityDone = new();
+    private readonly HashSet<string> _processFavorites = LoadProcessFavorites();
+
+    private static string ProcessFavoritesPath => Path.Combine(AppContext.BaseDirectory, "process-favorites.txt");
+
+    private static HashSet<string> LoadProcessFavorites()
+    {
+        try
+        {
+            return File.Exists(ProcessFavoritesPath)
+                ? new HashSet<string>(File.ReadAllLines(ProcessFavoritesPath), StringComparer.OrdinalIgnoreCase)
+                : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        }
+    }
+
+    private void SaveProcessFavorites()
+    {
+        try
+        {
+            File.WriteAllLines(ProcessFavoritesPath, _processFavorites);
+        }
+        catch
+        {
+            // Best effort.
+        }
+    }
     private readonly Panel _cpuGraph = new() { Dock = DockStyle.Bottom, Height = 70 };
     private readonly List<float> _cpuHistory = new();
     private bool _processBusy;
@@ -119,9 +148,34 @@ public sealed partial class ClientTab
         _processGrid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Started", FillWeight = 10 });
         _processGrid.SelectionChanged += (_, _) => ShowProcessDetails();
 
+        var columnMenu = new ContextMenuStrip();
+        foreach (DataGridViewColumn column in _processGrid.Columns)
+        {
+            var item = new ToolStripMenuItem(column.HeaderText) { Checked = true, CheckOnClick = true };
+            var captured = column;
+            item.CheckedChanged += (_, _) => captured.Visible = item.Checked;
+            columnMenu.Items.Add(item);
+        }
+
+        _processGrid.ColumnHeaderMouseClick += (_, eventArgs) =>
+        {
+            if (eventArgs.Button == MouseButtons.Right)
+            {
+                columnMenu.Show(_processGrid, _processGrid.PointToClient(Cursor.Position));
+            }
+        };
+
         var processMenu = new ContextMenuStrip();
         processMenu.Items.Add("Minimize window", null, (_, _) => _ = WindowActionAsync("minimize"));
         processMenu.Items.Add("Restore window", null, (_, _) => _ = WindowActionAsync("restore"));
+        processMenu.Items.Add("Maximize window", null, (_, _) => _ = WindowActionAsync("maximize"));
+        processMenu.Items.Add("Always on top", null, (_, _) => _ = WindowActionAsync("ontop"));
+        processMenu.Items.Add("Remove on top", null, (_, _) => _ = WindowActionAsync("normal"));
+        processMenu.Items.Add("Toggle favorite", null, (_, _) => ToggleProcessFavorite());
+        processMenu.Items.Add("Threads…", null, (_, _) => _ = ShowThreadsAsync());
+        processMenu.Items.Add("Signature…", null, (_, _) => _ = ShowSignatureAsync());
+        processMenu.Items.Add("CPU affinity…", null, (_, _) => _ = ShowAffinityAsync());
+        processMenu.Items.Add("Network connections…", null, (_, _) => _ = ShowProcessConnectionsAsync());
         _processGrid.ContextMenuStrip = processMenu;
 
         var detailsPanel = new Panel { Dock = DockStyle.Bottom, Height = 110 };
@@ -243,10 +297,14 @@ public sealed partial class ClientTab
             _processGrid.Rows.Clear();
             var ordered = _processTree.Checked
                 ? BuildProcessTree(list.Processes)
-                : list.Processes.Select(process => (Process: process, Depth: 0));
+                : list.Processes
+                    .OrderByDescending(process => _processFavorites.Contains(process.Name))
+                    .Select(process => (Process: process, Depth: 0));
             foreach (var (process, depth) in ordered)
             {
-                var name = depth == 0 ? process.Name : new string(' ', depth * 2) + "└ " + process.Name;
+                var name = (depth == 0 ? "" : new string(' ', depth * 2) + "└ ")
+                           + (_processFavorites.Contains(process.Name) ? "★ " : "")
+                           + process.Name;
                 var index = _processGrid.Rows.Add(
                     process.Pid,
                     name,
@@ -390,6 +448,122 @@ public sealed partial class ClientTab
         }
     }
 
+    private async Task ShowThreadsAsync()
+    {
+        var process = SelectedProcess();
+        if (process is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var response = await RequestAsync(Commands.ProcessThreads, new { pid = process.Pid }, 60);
+            var list = response.As<ThreadListDto>() ?? new ThreadListDto(Array.Empty<ThreadDto>());
+            using var dialog = new TextListForm(
+                $"Threads - {process.Name} (PID {process.Pid})",
+                new[] { "ID", "State", "Wait", "Priority", "CPU (ms)" },
+                list.Threads.Select(thread => new[]
+                {
+                    thread.Id.ToString(), thread.State, thread.WaitReason, thread.Priority, thread.CpuMs.ToString()
+                }).ToArray());
+            dialog.ShowDialog(FindForm());
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private async Task ShowAffinityAsync()
+    {
+        var process = SelectedProcess();
+        if (process is null)
+        {
+            return;
+        }
+
+        var value = PromptForm.Show(FindForm(), "CPU affinity", "Mask in hex (empty = read only) :", "");
+        long mask = 0;
+        if (!string.IsNullOrWhiteSpace(value))
+        {
+            try
+            {
+                mask = Convert.ToInt64(value.Trim().Replace("0x", "", StringComparison.OrdinalIgnoreCase), 16);
+            }
+            catch
+            {
+                MessageBox.Show(FindForm(), "Invalid hex mask.", "CPU affinity", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+        }
+
+        try
+        {
+            var response = await RequestAsync(Commands.ProcessAffinity, new { pid = process.Pid, mask }, 30);
+            var affinity = response.As<AffinityDto>();
+            MessageBox.Show(FindForm(), $"Affinity mask: 0x{affinity?.Mask:X}", "CPU affinity", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private async Task ShowProcessConnectionsAsync()
+    {
+        var process = SelectedProcess();
+        if (process is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var response = await RequestAsync(Commands.NetworkConnections, null, 60);
+            var list = response.As<NetworkConnectionListDto>() ?? new NetworkConnectionListDto(Array.Empty<NetworkConnectionDto>());
+            using var dialog = new TextListForm(
+                $"Connections - {process.Name} (PID {process.Pid})",
+                new[] { "Protocol", "Local", "Remote", "State" },
+                list.Connections
+                    .Where(connection => connection.Pid == process.Pid)
+                    .Select(connection => new[] { connection.Protocol, connection.Local, connection.Remote, connection.State })
+                    .ToArray());
+            dialog.ShowDialog(FindForm());
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private async Task ShowSignatureAsync()
+    {
+        var process = SelectedProcess();
+        if (process is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var response = await RequestAsync(Commands.ProcessSignature, new { pid = process.Pid }, 60);
+            var signature = response.As<SignatureDto>();
+            MessageBox.Show(
+                FindForm(),
+                signature is { Signed: true }
+                    ? "Signed by:\n" + signature.Signer
+                    : "Not signed (or no signature could be read).",
+                $"Signature - {process.Name}",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
     private async Task RunWithLimitsAsync()
     {
         var values = Prompt(
@@ -486,6 +660,23 @@ public sealed partial class ClientTab
         {
             _watchdogBusy = false;
         }
+    }
+
+    private void ToggleProcessFavorite()
+    {
+        var process = SelectedProcess();
+        if (process is null)
+        {
+            return;
+        }
+
+        if (!_processFavorites.Remove(process.Name))
+        {
+            _processFavorites.Add(process.Name);
+        }
+
+        SaveProcessFavorites();
+        _ = RefreshProcessesAsync();
     }
 
     private async Task WindowActionAsync(string action)

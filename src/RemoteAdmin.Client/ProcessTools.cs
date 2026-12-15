@@ -243,8 +243,67 @@ internal static class ProcessTools
 
     public static void Resume(int pid) => ToggleSuspend(pid, false);
 
-    public static ProcessModuleListDto Modules(int pid)
+    /// <summary>Threads of a process with their state and priority.</summary>
+    public static ThreadListDto Threads(int pid)
     {
+        using var process = Process.GetProcessById(pid);
+        var threads = new List<ThreadDto>();
+        foreach (ProcessThread thread in process.Threads)
+        {
+            using (thread)
+            {
+                var state = "?";
+                var wait = "?";
+                var priority = "?";
+                long cpu = 0;
+                try
+                {
+                    state = thread.ThreadState.ToString();
+                    wait = thread.WaitReason.ToString();
+                    priority = thread.PriorityLevel.ToString();
+                    cpu = (long)thread.TotalProcessorTime.TotalMilliseconds;
+                }
+                catch
+                {
+                    // Protected thread.
+                }
+
+                threads.Add(new ThreadDto(thread.Id, state, wait, priority, cpu));
+            }
+        }
+
+        return new ThreadListDto(threads.OrderByDescending(thread => thread.CpuMs).ToArray());
+    }
+
+    /// <summary>Checks the Authenticode signature of a process' executable.</summary>
+    public static SignatureDto Signature(int pid)
+    {
+        using var process = Process.GetProcessById(pid);
+        var path = process.MainModule?.FileName ?? throw new InvalidOperationException("No executable path.");
+        try
+        {
+            using var certificate = System.Security.Cryptography.X509Certificates.X509Certificate.CreateFromSignedFile(path);
+            return new SignatureDto(true, certificate.Subject);
+        }
+        catch
+        {
+            return new SignatureDto(false, "");
+        }
+    }
+
+    /// <summary>Reads or changes the CPU affinity mask of a process.</summary>
+    public static AffinityDto Affinity(int pid, long mask)
+    {
+        using var process = Process.GetProcessById(pid);
+        if (mask > 0)
+        {
+            process.ProcessorAffinity = (IntPtr)mask;
+        }
+
+        return new AffinityDto(process.ProcessorAffinity.ToInt64());
+    }
+
+    public static ProcessModuleListDto Modules(int pid)    {
         using var process = Process.GetProcessById(pid);
         var modules = new List<ProcessModuleDto>();
         foreach (ProcessModule module in process.Modules)
@@ -358,7 +417,10 @@ internal static class ProcessTools
     [DllImport("user32.dll")]
     private static extern bool ShowWindow(IntPtr window, int command);
 
-    /// <summary>Minimizes, maximizes or restores the main window of a process.</summary>
+    [DllImport("user32.dll")]
+    private static extern bool SetWindowPos(IntPtr window, IntPtr insertAfter, int x, int y, int width, int height, uint flags);
+
+    /// <summary>Minimizes, maximizes, restores or pins the main window of a process.</summary>
     public static object Window(int pid, string action)
     {
         using var process = Process.GetProcessById(pid);
@@ -366,6 +428,13 @@ internal static class ProcessTools
         if (handle == IntPtr.Zero)
         {
             throw new InvalidOperationException("This process has no main window.");
+        }
+
+        if (action is "ontop" or "normal")
+        {
+            // HWND_TOPMOST / HWND_NOTOPMOST, SWP_NOMOVE | SWP_NOSIZE
+            SetWindowPos(handle, action == "ontop" ? new IntPtr(-1) : new IntPtr(-2), 0, 0, 0, 0, 0x0003);
+            return new { };
         }
 
         ShowWindow(handle, action switch

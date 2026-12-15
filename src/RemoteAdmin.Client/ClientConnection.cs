@@ -128,7 +128,7 @@ internal sealed class ClientConnection : IAsyncDisposable
             var options = new SslClientAuthenticationOptions
             {
                 TargetHost = "RemoteAdmin",
-                EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                EnabledSslProtocols = config.Tls13Only ? SslProtocols.Tls13 : SslProtocols.Tls12 | SslProtocols.Tls13,
                 RemoteCertificateValidationCallback = connection.ValidateServerCertificate
             };
 
@@ -521,6 +521,9 @@ internal sealed class ClientConnection : IAsyncDisposable
         Commands.ProcessModules => ProcessTools.Modules(PidOf(request)),
         Commands.ProcessMemoryMap => ProcessTools.MemoryMap(PidOf(request)),
         Commands.ProcessWindow => WindowAction(request),
+        Commands.ProcessThreads => ProcessTools.Threads(PidOf(request)),
+        Commands.ProcessSignature => ProcessTools.Signature(PidOf(request)),
+        Commands.ProcessAffinity => AffinityAction(request),
         Commands.ServicesList => new ServiceListDto(ServiceManager.List()),
         Commands.ServicesControl => ControlService(request),
         Commands.ServicesDetails => ShowServiceDetails(request),
@@ -549,20 +552,28 @@ internal sealed class ClientConnection : IAsyncDisposable
         Commands.AdminUserActive => AdminTools.SetUserActive(request.As<UserActiveRequest>() ?? throw new InvalidDataException("Invalid user payload")),
         Commands.AdminUserPassword => AdminTools.SetUserPassword(request.As<UserPasswordRequest>() ?? throw new InvalidDataException("Invalid user payload")),
         Commands.AdminUserAdmin => AdminTools.SetUserAdmin(request.As<UserAdminRequest>() ?? throw new InvalidDataException("Invalid user payload")),
+        Commands.AdminUserRename => AdminTools.RenameUser(request.As<UserRenameRequest>() ?? throw new InvalidDataException("Invalid user payload")),
         Commands.AdminTasksList => AdminTools.ListTasks(),
         Commands.AdminTaskDelete => AdminTools.DeleteTask(request.As<UserNameRequest>() ?? throw new InvalidDataException("Invalid task payload")),
         Commands.AdminTaskCreate => AdminTools.CreateTask(request.As<ScheduledTaskCreateRequest>() ?? throw new InvalidDataException("Invalid task payload")),
         Commands.AdminEventsList => AdminTools.ListEvents(request.As<EventLogRequest>() ?? new EventLogRequest("System", 100)),
         Commands.AdminShell => AdminTools.RunPowerShell(request.As<AdminShellRequest>() ?? throw new InvalidDataException("Invalid shell payload")),
         Commands.AdminGroupsList => AdminTools.ListGroups(),
+        Commands.AdminGroupMember => AdminTools.ChangeGroupMember(request.As<GroupMemberRequest>() ?? throw new InvalidDataException("Invalid group payload")),
         Commands.AdminDriversList => AdminTools.ListDrivers(),
         Commands.AdminFirewallState => AdminTools.FirewallState(),
         Commands.AdminFirewallSet => AdminTools.SetFirewallState(request.As<FirewallSetRequest>() ?? throw new InvalidDataException("Invalid firewall payload")),
         Commands.AdminFirewallRules => AdminTools.FirewallRules(),
+        Commands.AdminFirewallRuleSet => AdminTools.SetFirewallRule(request.As<FirewallRuleSetRequest>() ?? throw new InvalidDataException("Invalid firewall payload")),
         Commands.AdminRdpState => AdminTools.RdpState(),
         Commands.AdminRdpSet => AdminTools.SetRdpState(request.As<RdpStateDto>() ?? throw new InvalidDataException("Invalid RDP payload")),
         Commands.AdminPrintersList => AdminTools.ListPrinters(),
+        Commands.AdminPrinterDefault => AdminTools.SetDefaultPrinter(request.As<PrinterDefaultRequest>() ?? throw new InvalidDataException("Invalid printer payload")),
+        Commands.AdminPrintQueue => AdminTools.ListPrintJobs(),
+        Commands.AdminPrintCancel => AdminTools.CancelPrintJob(request.As<PrintJobCancelRequest>() ?? throw new InvalidDataException("Invalid print payload")),
+        Commands.AdminDiskSpeed => AdminTools.DiskSpeed(),
         Commands.AdminDisksList => AdminTools.ListDisks(),
+        Commands.AdminPartitionsList => AdminTools.ListPartitions(),
         Commands.AdminDevicesList => AdminTools.ListDevices(),
         Commands.AdminDriverSet => AdminTools.SetDriverStart(request.As<DriverStartRequest>() ?? throw new InvalidDataException("Invalid driver payload")),
         Commands.AdminCleanup => AdminTools.Cleanup(),
@@ -570,10 +581,14 @@ internal sealed class ClientConnection : IAsyncDisposable
         Commands.AdminLicense => AdminTools.LicenseInfo(),
         Commands.AdminMsiInstall => AdminTools.InstallMsi(request.As<MsiInstallRequest>() ?? throw new InvalidDataException("Invalid MSI payload")),
         Commands.AdminEnvSet => AdminTools.SetEnvironment(request.As<EnvSetRequest>() ?? throw new InvalidDataException("Invalid environment payload")),
+        Commands.AdminEnvDelete => AdminTools.DeleteEnvironment(request.As<EnvDeleteRequest>() ?? throw new InvalidDataException("Invalid environment payload")),
         Commands.AdminPageFileList => AdminTools.ListPageFiles(),
         Commands.AdminPageFileSet => AdminTools.SetPageFile(request.As<PageFileSetRequest>() ?? throw new InvalidDataException("Invalid pagefile payload")),
         Commands.AdminRestorePoint => AdminTools.CreateRestorePoint(request.As<RestorePointRequest>() ?? throw new InvalidDataException("Invalid restore payload")),
         Commands.AdminStartProcess => AdminTools.StartProcess(request.As<StartProcessRequest>() ?? throw new InvalidDataException("Invalid start payload")),
+        Commands.AdminNetworkRenew => AdminTools.RenewNetwork(),
+        Commands.AdminTaskChange => AdminTools.ChangeTask(request.As<TaskChangeRequest>() ?? throw new InvalidDataException("Invalid task payload")),
+        Commands.AdminUpdatesHistory => AdminTools.UpdatesHistory(),
         Commands.AdminSoftwareUninstall => AdminTools.UninstallSoftware(request.As<SoftwareUninstallRequest>() ?? throw new InvalidDataException("Invalid uninstall payload")),
         Commands.AdminRunAs => AdminTools.RunAs(request.As<RunAsRequest>() ?? throw new InvalidDataException("Invalid run-as payload")),
         Commands.AdminJobRun => AdminTools.RunInJob(request.As<JobRunRequest>() ?? throw new InvalidDataException("Invalid job payload")),
@@ -1294,6 +1309,12 @@ internal sealed class ClientConnection : IAsyncDisposable
     {
         var payload = request.As<WindowActionRequest>() ?? throw new InvalidDataException("Invalid window payload");
         return ProcessTools.Window(payload.Pid, payload.Action);
+    }
+
+    private static object AffinityAction(Message request)
+    {
+        var payload = request.As<AffinityRequest>() ?? throw new InvalidDataException("Invalid affinity payload");
+        return ProcessTools.Affinity(payload.Pid, payload.Mask);
     }
 
     // ---------------------------------------------------------------- services / startup

@@ -21,8 +21,12 @@ public sealed partial class ClientTab
     private readonly ListView _adminFwRules = new();
     private readonly ListView _adminPrinters = new();
     private readonly TextBox _adminWslOutput = new();
+    private readonly CheckBox _adminRecentErrors = new();
     private readonly ListView _adminUpdates = new();
+    private readonly ListView _adminFeatures = new();
     private readonly ListView _adminTimeline = new();
+    private readonly TextBox _adminTimelineFilter = new();
+    private readonly List<string[]> _timelineEntries = new();
     private readonly ListView _adminJobs = new();
     private readonly ListView _adminDisks = new();
     private readonly ListView _adminDevices = new();
@@ -63,6 +67,7 @@ public sealed partial class ClientTab
         subTabs.TabPages.Add(CreateDevicesSubTab());
         subTabs.TabPages.Add(CreateWslSubTab());
         subTabs.TabPages.Add(CreateUpdatesSubTab());
+        subTabs.TabPages.Add(CreateFeaturesSubTab());
         subTabs.TabPages.Add(CreateJobsSubTab());
         subTabs.TabPages.Add(CreateTimelineSubTab());
         subTabs.TabPages.Add(CreateAdminShellSubTab());
@@ -188,6 +193,7 @@ public sealed partial class ClientTab
         buttons.Controls.Add(AdminButton("Enable/Disable", () => _ = ToggleAdminUserActiveAsync(), true));
         buttons.Controls.Add(AdminButton("Password…", () => _ = ChangeAdminUserPasswordAsync(), true));
         buttons.Controls.Add(AdminButton("Toggle admin", () => _ = ToggleAdminUserAdminAsync(), true));
+        buttons.Controls.Add(AdminButton("Rename…", () => _ = RenameAdminUserAsync(), true));
 
         box.Controls.Add(_adminUsers);
         box.Controls.Add(buttons);
@@ -210,6 +216,9 @@ public sealed partial class ClientTab
         buttons.Controls.Add(AdminButton("Refresh", () => _ = LoadAdminTasksAsync()));
         buttons.Controls.Add(AdminButton("Create…", () => _ = CreateAdminTaskAsync(), true));
         buttons.Controls.Add(AdminButton("Delete", () => _ = DeleteAdminTaskAsync(), true));
+        buttons.Controls.Add(AdminButton("Enable", () => _ = ChangeTaskAsync(true), true));
+        buttons.Controls.Add(AdminButton("Disable", () => _ = ChangeTaskAsync(false), true));
+        buttons.Controls.Add(AdminButton("History", () => _ = ShowTaskHistoryAsync()));
 
         box.Controls.Add(_adminTasks);
         box.Controls.Add(buttons);
@@ -236,6 +245,11 @@ public sealed partial class ClientTab
         bar.Controls.Add(_adminEventLog);
         bar.Controls.Add(new Label { Text = "Entries", AutoSize = true, Padding = new Padding(8, 6, 4, 0) });
         bar.Controls.Add(_adminEventCount);
+
+        _adminRecentErrors.Text = "Errors (24 h)";
+        _adminRecentErrors.AutoSize = true;
+        _adminRecentErrors.Padding = new Padding(8, 6, 0, 0);
+        bar.Controls.Add(_adminRecentErrors);
         bar.Controls.Add(AdminButton("Refresh", () => _ = LoadAdminEventsAsync()));
 
         _adminEvents.View = View.Details;
@@ -265,6 +279,8 @@ public sealed partial class ClientTab
 
         var bar = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 32 };
         bar.Controls.Add(AdminButton("Refresh", () => _ = LoadAdminGroupsAsync()));
+        bar.Controls.Add(AdminButton("Add member…", () => _ = ChangeGroupMemberAsync(true), true));
+        bar.Controls.Add(AdminButton("Remove member", () => _ = ChangeGroupMemberAsync(false), true));
 
         tab.Controls.Add(_adminGroups);
         tab.Controls.Add(bar);
@@ -284,10 +300,38 @@ public sealed partial class ClientTab
                 var item = new ListViewItem(group.Name);
                 item.SubItems.Add(group.Description);
                 item.SubItems.Add(string.Join(", ", group.Members));
+                item.Tag = group;
                 _adminGroups.Items.Add(item);
             }
 
             _adminGroups.EndUpdate();
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private async Task ChangeGroupMemberAsync(bool add)
+    {
+        if (_adminGroups.SelectedItems.Count == 0 || _adminGroups.SelectedItems[0].Tag is not LocalGroupDto group)
+        {
+            return;
+        }
+
+        var account = PromptForm.Show(
+            FindForm(),
+            add ? "Add member" : "Remove member",
+            $"Account for group {group.Name}:");
+        if (string.IsNullOrWhiteSpace(account))
+        {
+            return;
+        }
+
+        try
+        {
+            await RequestAsync(Commands.AdminGroupMember, new { group = group.Name, account = account.Trim(), add }, 30);
+            await LoadAdminGroupsAsync();
         }
         catch (Exception exception)
         {
@@ -395,6 +439,7 @@ public sealed partial class ClientTab
         filterBar.Controls.Add(new Label { Text = "Rules", AutoSize = true, Padding = new Padding(0, 6, 4, 0) });
         filterBar.Controls.Add(_adminFwFilter);
         filterBar.Controls.Add(AdminButton("Refresh", () => _ = LoadFirewallAsync()));
+        filterBar.Controls.Add(AdminButton("Export", ExportFirewallRules));
 
         _adminFwRules.View = View.Details;
         _adminFwRules.FullRowSelect = true;
@@ -406,6 +451,10 @@ public sealed partial class ClientTab
         _adminFwRules.Columns.Add("On", 40);
         _adminFwRules.Columns.Add("Application", 220);
         _adminFwRules.Columns.Add("Ports", 80);
+        var ruleMenu = new ContextMenuStrip();
+        ruleMenu.Items.Add("Enable rule", null, (_, _) => _ = SetFirewallRuleAsync(true));
+        ruleMenu.Items.Add("Disable rule", null, (_, _) => _ = SetFirewallRuleAsync(false));
+        _adminFwRules.ContextMenuStrip = ruleMenu;
 
         panel.Controls.Add(_adminFwRules);
         panel.Controls.Add(filterBar);
@@ -439,8 +488,45 @@ public sealed partial class ClientTab
         }
     }
 
-    private void RefreshFirewallRules()
+    private async Task SetFirewallRuleAsync(bool enabled)
     {
+        if (_adminFwRules.SelectedItems.Count == 0 || _adminFwRules.SelectedItems[0].Tag is not FirewallRuleDto rule)
+        {
+            return;
+        }
+
+        try
+        {
+            await RequestAsync(Commands.AdminFirewallRuleSet, new { name = rule.Name, enabled }, 30);
+            await LoadFirewallAsync();
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private void ExportFirewallRules()    {
+        if (_firewallRules.Length == 0)
+        {
+            return;
+        }
+
+        using var dialog = new SaveFileDialog { Filter = "CSV file|*.csv", FileName = "firewall-rules.csv" };
+        if (dialog.ShowDialog(FindForm()) != DialogResult.OK)
+        {
+            return;
+        }
+
+        var lines = new List<string> { "Name,Direction,Action,Enabled,Application,Ports,Protocol" };
+        lines.AddRange(_firewallRules.Select(rule => string.Join(
+            ",",
+            new[] { rule.Name, rule.Direction, rule.Action, rule.Enabled ? "yes" : "no", rule.Application, rule.LocalPorts, rule.Protocol }
+                .Select(value => "\"" + (value ?? "").Replace("\"", "\"\"") + "\""))));
+        File.WriteAllLines(dialog.FileName, lines);
+    }
+
+    private void RefreshFirewallRules()    {
         var filter = _adminFwFilter.Text.Trim();
         _adminFwRules.BeginUpdate();
         try
@@ -461,6 +547,7 @@ public sealed partial class ClientTab
                 item.SubItems.Add(rule.Enabled ? "on" : "off");
                 item.SubItems.Add(rule.Application);
                 item.SubItems.Add(rule.LocalPorts);
+                item.Tag = rule;
                 _adminFwRules.Items.Add(item);
             }
         }
@@ -513,10 +600,66 @@ public sealed partial class ClientTab
 
         var bar = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 32 };
         bar.Controls.Add(AdminButton("Refresh", () => _ = LoadAdminPrintersAsync()));
+        bar.Controls.Add(AdminButton("Set default", () => _ = SetDefaultPrinterAsync(), true));
+        bar.Controls.Add(AdminButton("Queue…", () => _ = ShowPrintQueueAsync()));
+        bar.Controls.Add(AdminButton("Cancel job…", () => _ = CancelPrintJobAsync(), true));
 
         tab.Controls.Add(_adminPrinters);
         tab.Controls.Add(bar);
         return tab;
+    }
+
+    private async Task ShowPrintQueueAsync()
+    {
+        try
+        {
+            var response = await RequestAsync(Commands.AdminPrintQueue, null, 30);
+            var list = response.As<PrintJobListDto>() ?? new PrintJobListDto(Array.Empty<PrintJobDto>());
+            using var dialog = new TextListForm(
+                "Print queue",
+                new[] { "Job", "Document", "Owner", "Pages", "Status" },
+                list.Jobs.Select(job => new[] { job.Id.ToString(), job.Document, job.Owner, job.Pages.ToString(), job.Status }).ToArray());
+            dialog.ShowDialog(FindForm());
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private async Task CancelPrintJobAsync()
+    {
+        var value = PromptForm.Show(FindForm(), "Cancel print job", "Job ID:");
+        if (!int.TryParse(value, out var id))
+        {
+            return;
+        }
+
+        try
+        {
+            await RequestAsync(Commands.AdminPrintCancel, new { id }, 30);
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private async Task SetDefaultPrinterAsync()
+    {
+        if (_adminPrinters.SelectedItems.Count == 0 || _adminPrinters.SelectedItems[0].Tag is not PrinterDto printer)
+        {
+            return;
+        }
+
+        try
+        {
+            await RequestAsync(Commands.AdminPrinterDefault, new { name = printer.Name }, 30);
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
     }
 
     private async Task LoadAdminPrintersAsync()
@@ -532,6 +675,7 @@ public sealed partial class ClientTab
                 var item = new ListViewItem(printer.Name);
                 item.SubItems.Add(printer.Driver);
                 item.SubItems.Add(printer.Port);
+                item.Tag = printer;
                 item.SubItems.Add(printer.ShareName);
                 _adminPrinters.Items.Add(item);
             }
@@ -561,6 +705,9 @@ public sealed partial class ClientTab
         var bar = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 32 };
         bar.Controls.Add(AdminButton("Refresh", () => _ = LoadAdminDisksAsync()));
         bar.Controls.Add(AdminButton("Clean temp + recycle bin", () => _ = CleanupAsync(), true));
+        bar.Controls.Add(AdminButton("Speed test", () => _ = RunDiskSpeedAsync()));
+        bar.Controls.Add(AdminButton("Partitions…", () => _ = ShowPartitionsAsync()));
+        bar.Controls.Add(AdminButton("Usage graph", () => _ = ShowDiskUsageGraphAsync()));
         bar.Controls.Add(AdminButton("Pagefile…", () => _ = ShowPageFileAsync()));
         bar.Controls.Add(AdminButton("Set pagefile…", () => _ = SetPageFileAsync(), true));
         bar.Controls.Add(AdminButton("Restore point…", () => _ = CreateRestorePointAsync(), true));
@@ -715,6 +862,65 @@ public sealed partial class ClientTab
         }
     }
 
+    private async Task ShowDiskUsageGraphAsync()
+    {
+        try
+        {
+            var response = await RequestAsync(Commands.FileDrives, null, 30);
+            var drives = response.As<DriveListDto>()?.Drives ?? Array.Empty<DriveInfoDto>();
+            using var dialog = new DiskUsageForm(drives);
+            dialog.ShowDialog(FindForm());
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private async Task ShowPartitionsAsync()
+    {
+        try
+        {
+            var response = await RequestAsync(Commands.AdminPartitionsList, timeoutSeconds: 60);
+            var list = response.As<PartitionListDto>() ?? new PartitionListDto(Array.Empty<PartitionDto>());
+            using var dialog = new TextListForm(
+                "Partitions",
+                new[] { "Device", "Disk", "Index", "Size", "Type" },
+                list.Partitions.Select(partition => new[]
+                {
+                    partition.DeviceId,
+                    partition.DiskIndex.ToString(),
+                    partition.Index.ToString(),
+                    FormatSize(partition.SizeBytes),
+                    partition.Type
+                }).ToArray());
+            dialog.ShowDialog(FindForm());
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private async Task RunDiskSpeedAsync()
+    {
+        try
+        {
+            var response = await RequestAsync(Commands.AdminDiskSpeed, null, 180);
+            var result = response.As<DiskSpeedDto>();
+            MessageBox.Show(
+                FindForm(),
+                $"Write : {result?.WriteMbps} MB/s{Environment.NewLine}Read  : {result?.ReadMbps} MB/s{Environment.NewLine}Size  : {FormatSize(result?.Bytes ?? 0)}",
+                "Disk speed",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
     private async Task LoadAdminDevicesAsync()
     {
         try
@@ -820,6 +1026,9 @@ public sealed partial class ClientTab
 
         var bar = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 32 };
         bar.Controls.Add(AdminButton("Search updates", () => _ = LoadWindowsUpdatesAsync()));
+        bar.Controls.Add(AdminButton("Installed updates", () => _ = LoadUpdateHistoryAsync()));
+        bar.Controls.Add(AdminButton("sfc /scannow", () => _ = RunMaintenanceAsync("sfc /scannow", 3600), true));
+        bar.Controls.Add(AdminButton("DISM scan", () => _ = RunMaintenanceAsync("DISM /Online /Cleanup-Image /ScanHealth", 3600), true));
         bar.Controls.Add(new Label
         {
             Text = "The search may take a minute.",
@@ -990,6 +1199,10 @@ public sealed partial class ClientTab
 
         var bar = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 32 };
         bar.Controls.Add(AdminButton("Refresh", () => _ = LoadTimelineAsync()));
+        _adminTimelineFilter.Width = 220;
+        _adminTimelineFilter.PlaceholderText = "Filter action or details…";
+        _adminTimelineFilter.TextChanged += (_, _) => ApplyTimelineFilter();
+        bar.Controls.Add(_adminTimelineFilter);
 
         tab.Controls.Add(_adminTimeline);
         tab.Controls.Add(bar);
@@ -1003,8 +1216,7 @@ public sealed partial class ClientTab
         try
         {
             var name = _connection.Hello?.Name ?? "";
-            _adminTimeline.BeginUpdate();
-            _adminTimeline.Items.Clear();
+            _timelineEntries.Clear();
             if (name.Length > 0 && File.Exists(AuditLog.FilePath))
             {
                 foreach (var line in File.ReadLines(AuditLog.FilePath).Reverse())
@@ -1016,18 +1228,165 @@ public sealed partial class ClientTab
                     }
 
                     DateTimeOffset.TryParse(parts[0], out var time);
-                    var item = new ListViewItem(time.LocalDateTime.ToString("G"));
-                    item.SubItems.Add(parts[1]);
-                    item.SubItems.Add(parts[2]);
-                    _adminTimeline.Items.Add(item);
-                    if (_adminTimeline.Items.Count >= 500)
+                    _timelineEntries.Add(new[] { time.LocalDateTime.ToString("G"), parts[1], parts[2] });
+                    if (_timelineEntries.Count >= 500)
                     {
                         break;
                     }
                 }
             }
 
+            ApplyTimelineFilter();
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private void ApplyTimelineFilter()
+    {
+        var filter = _adminTimelineFilter.Text.Trim();
+        _adminTimeline.BeginUpdate();
+        try
+        {
+            _adminTimeline.Items.Clear();
+            foreach (var entry in _timelineEntries)
+            {
+                if (filter.Length > 0
+                    && !entry.Any(value => value.Contains(filter, StringComparison.OrdinalIgnoreCase)))
+                {
+                    continue;
+                }
+
+                var item = new ListViewItem(entry[0]);
+                item.SubItems.Add(entry[1]);
+                item.SubItems.Add(entry[2]);
+                _adminTimeline.Items.Add(item);
+            }
+        }
+        finally
+        {
             _adminTimeline.EndUpdate();
+        }
+    }
+
+    private async Task LoadUpdateHistoryAsync()
+    {
+        try
+        {
+            var response = await RequestAsync(Commands.AdminUpdatesHistory, timeoutSeconds: 120);
+            var list = response.As<HotFixListDto>() ?? new HotFixListDto(Array.Empty<HotFixDto>());
+            using var dialog = new TextListForm(
+                "Installed updates",
+                new[] { "Hotfix", "Description", "Installed on" },
+                list.Updates.Select(update => new[] { update.Id, update.Description, update.InstalledOn }).ToArray());
+            dialog.ShowDialog(FindForm());
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private async Task RunMaintenanceAsync(string command, int timeoutSeconds)
+    {
+        try
+        {
+            var response = await RequestAsync(Commands.AdminShell, new { command }, timeoutSeconds);
+            var result = response.As<AdminShellResultDto>();
+            using var dialog = new TextListForm(
+                command,
+                new[] { "Output" },
+                new[] { new[] { (result?.Output ?? "") + Environment.NewLine + $"[exit code {result?.ExitCode}]" } });
+            dialog.ShowDialog(FindForm());
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private TabPage CreateFeaturesSubTab()
+    {
+        var tab = new TabPage("Features");
+        _adminFeatures.View = View.Details;
+        _adminFeatures.FullRowSelect = true;
+        _adminFeatures.GridLines = true;
+        _adminFeatures.Dock = DockStyle.Fill;
+        _adminFeatures.Columns.Add("Feature", 420);
+        _adminFeatures.Columns.Add("State", 140);
+
+        var bar = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 32, WrapContents = false };
+        bar.Controls.Add(AdminButton("List features", () => _ = LoadFeaturesAsync()));
+        bar.Controls.Add(AdminButton("Enable", () => _ = SetFeatureAsync(true), true));
+        bar.Controls.Add(AdminButton("Disable", () => _ = SetFeatureAsync(false), true));
+
+        tab.Controls.Add(_adminFeatures);
+        tab.Controls.Add(bar);
+        return tab;
+    }
+
+    private async Task LoadFeaturesAsync()
+    {
+        try
+        {
+            var response = await RequestAsync(
+                Commands.AdminShell,
+                new { command = "Get-WindowsOptionalFeature -Online | Select-Object FeatureName, State | ConvertTo-Csv -NoTypeInformation" },
+                300);
+            var result = response.As<AdminShellResultDto>();
+            _adminFeatures.BeginUpdate();
+            _adminFeatures.Items.Clear();
+            foreach (var line in (result?.Output ?? "").Split('\n', StringSplitOptions.RemoveEmptyEntries).Skip(1))
+            {
+                var parts = line.Trim().Trim('"').Split("\",\"");
+                if (parts.Length < 2)
+                {
+                    continue;
+                }
+
+                var item = new ListViewItem(parts[0].Trim('"'));
+                item.SubItems.Add(parts[1].Trim('"'));
+                _adminFeatures.Items.Add(item);
+            }
+
+            _adminFeatures.EndUpdate();
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private async Task SetFeatureAsync(bool enable)
+    {
+        if (_adminFeatures.SelectedItems.Count == 0)
+        {
+            return;
+        }
+
+        var name = _adminFeatures.SelectedItems[0].Text;
+        var verb = enable ? "Enable" : "Disable";
+        if (MessageBox.Show(
+                FindForm(),
+                $"{verb} the Windows feature '{name}'? It can take several minutes.",
+                "Windows feature",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        try
+        {
+            var response = await RequestAsync(
+                Commands.AdminShell,
+                new { command = $"{verb}-WindowsOptionalFeature -Online -FeatureName '{name}' -NoRestart" },
+                1800);
+            var result = response.As<AdminShellResultDto>();
+            MessageBox.Show(FindForm(), result?.Output ?? "", "Windows feature", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            await LoadFeaturesAsync();
         }
         catch (Exception exception)
         {
@@ -1128,6 +1487,23 @@ public sealed partial class ClientTab
         }
     }
 
+    private async Task RenameAdminUserAsync()
+    {
+        var user = SelectedAdminUser();
+        if (user is null)
+        {
+            return;
+        }
+
+        var newName = PromptForm.Show(FindForm(), "Rename user", "New name:", user.Name);
+        if (string.IsNullOrWhiteSpace(newName) || newName.Trim() == user.Name)
+        {
+            return;
+        }
+
+        await RunAdminActionAsync(Commands.AdminUserRename, new { name = user.Name, newName = newName.Trim() }, LoadAdminUsersAsync);
+    }
+
     private async Task ToggleAdminUserAdminAsync()
     {
         var user = SelectedAdminUser();
@@ -1181,8 +1557,47 @@ public sealed partial class ClientTab
         }
     }
 
-    private async Task DeleteAdminTaskAsync()
+    private async Task ShowTaskHistoryAsync()
     {
+        if (_adminTasks.SelectedItems.Count == 0 || _adminTasks.SelectedItems[0].Tag is not ScheduledTaskDto task)
+        {
+            return;
+        }
+
+        try
+        {
+            var response = await RequestAsync(
+                Commands.AdminShell,
+                new { command = $"schtasks /query /tn \"{task.Name}\" /v /fo LIST" },
+                60);
+            var result = response.As<AdminShellResultDto>();
+            using var dialog = new TextListForm(task.Name, new[] { "Output" }, new[] { new[] { result?.Output ?? "" } });
+            dialog.ShowDialog(FindForm());
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private async Task ChangeTaskAsync(bool enabled)    {
+        if (_adminTasks.SelectedItems.Count == 0 || _adminTasks.SelectedItems[0].Tag is not ScheduledTaskDto task)
+        {
+            return;
+        }
+
+        try
+        {
+            await RequestAsync(Commands.AdminTaskChange, new { name = task.Name, enabled }, 30);
+            await LoadAdminTasksAsync();
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private async Task DeleteAdminTaskAsync()    {
         if (_adminTasks.SelectedItems.Count == 0 || _adminTasks.SelectedItems[0].Tag is not ScheduledTaskDto task)
         {
             return;
@@ -1204,7 +1619,7 @@ public sealed partial class ClientTab
         {
             var response = await RequestAsync(
                 Commands.AdminEventsList,
-                new { log = _adminEventLog.SelectedItem?.ToString() ?? "System", count = (int)_adminEventCount.Value },
+                new { log = _adminEventLog.SelectedItem?.ToString() ?? "System", count = (int)_adminEventCount.Value, recentErrors = _adminRecentErrors.Checked },
                 60);
             var log = response.As<EventLogDto>() ?? new EventLogDto("", Array.Empty<EventLogEntryDto>());
             _adminEvents.BeginUpdate();
@@ -1218,8 +1633,7 @@ public sealed partial class ClientTab
                 _adminEvents.Items.Add(item);
             }
 
-            _adminEvents.EndUpdate();
-        }
+            _adminEvents.EndUpdate();        }
         catch (Exception exception)
         {
             ShowError(exception);

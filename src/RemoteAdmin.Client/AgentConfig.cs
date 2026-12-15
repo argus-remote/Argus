@@ -36,8 +36,17 @@ internal sealed class AgentConfig
     /// <summary>Guest mode: only read-only system information commands are accepted.</summary>
     public bool GuestMode { get; set; }
 
+    /// <summary>Try the server addresses in random order instead of the configured order.</summary>
+    public bool ShuffleHosts { get; set; }
+
     /// <summary>Optional outbound HTTP proxy (http://host:port, optional user:password).</summary>
     public string? Proxy { get; set; }
+
+    /// <summary>Only accept TLS 1.3 (all agents must support it).</summary>
+    public bool Tls13Only { get; set; }
+
+    /// <summary>Optional process priority (Normal, BelowNormal, Idle…).</summary>
+    public string? Priority { get; set; }
 
     /// <summary>Optional DNS-over-HTTPS endpoint (e.g. https://cloudflare-dns.com/dns-query).</summary>
     public string? DohServer { get; set; }
@@ -161,6 +170,14 @@ internal sealed class AgentConfig
 
                 case "--guest":
                     config.GuestMode = true;
+                    break;
+
+                case "--shuffle-hosts":
+                    config.ShuffleHosts = true;
+                    break;
+
+                case "--priority" when i + 1 < args.Length:
+                    config.Priority = args[++i];
                     break;
 
                 case "--proxy" when i + 1 < args.Length:

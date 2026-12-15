@@ -14,6 +14,7 @@ public sealed partial class ClientTab
     private readonly Dictionary<string, int> _fileIconIndex = new();
     private readonly List<DriveInfoDto> _drives = new();
     private readonly List<string> _fileHistory = new();
+    private readonly List<string> _forwardHistory = new();
     private readonly ComboBox _favoriteFolders = new();
     private readonly TextBox _localPath = new();
     private readonly ListView _localList = new();
@@ -22,7 +23,13 @@ public sealed partial class ClientTab
     private readonly Button _webDavButton = new();
     private WebDavServer? _webDav;
     private readonly ListView _transfers = new();
+    private readonly NumericUpDown _uploadLimit = new();
     private readonly List<string> _operationHistory = new();
+
+    private sealed class Transfer
+    {
+        public volatile bool Cancelled;
+    }
     private FileEntryDto[] _currentEntries = Array.Empty<FileEntryDto>();
     private int _sortColumn = -1;
     private bool _sortAscending = true;
@@ -35,12 +42,17 @@ public sealed partial class ClientTab
         var toolbar = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 64, WrapContents = true };
 
         _filePath.Width = 300;
-        _filePath.KeyDown += (_, e) =>
+        _filePath.KeyDown += async (_, e) =>
         {
             if (e.KeyCode == Keys.Enter)
             {
                 e.SuppressKeyPress = true;
-                _ = LoadFilesAsync(_filePath.Text);
+                await LoadFilesAsync(_filePath.Text);
+            }
+            else if (e.KeyCode == Keys.Tab)
+            {
+                e.SuppressKeyPress = true;
+                await CompleteRemotePathAsync();
             }
         };
 
@@ -57,7 +69,22 @@ public sealed partial class ClientTab
 
             var previous = _fileHistory[^1];
             _fileHistory.RemoveAt(_fileHistory.Count - 1);
+            _forwardHistory.Add(_currentPath);
             _ = LoadFilesAsync(previous, recordHistory: false);
+        };
+
+        var forward = new Button { Text = "Forward", Width = 65 };
+        forward.Click += (_, _) =>
+        {
+            if (_forwardHistory.Count == 0)
+            {
+                return;
+            }
+
+            var next = _forwardHistory[^1];
+            _forwardHistory.RemoveAt(_forwardHistory.Count - 1);
+            _fileHistory.Add(_currentPath);
+            _ = LoadFilesAsync(next, recordHistory: false);
         };
 
         var up = new Button { Text = "Up", Width = 55 };
@@ -145,6 +172,10 @@ public sealed partial class ClientTab
         _webDavButton.Text = "WebDAV";
         _webDavButton.Width = 90;
         _webDavButton.Click += (_, _) => ToggleWebDav();
+        _uploadLimit.Width = 60;
+        _uploadLimit.Maximum = 100000;
+        _uploadLimit.Increment = 100;
+        _uploadLimit.Value = 0;
 
         _fileFilter.Width = 120;
         _fileFilter.PlaceholderText = "Filter…";
@@ -152,8 +183,8 @@ public sealed partial class ClientTab
 
         toolbar.Controls.AddRange(new Control[]
         {
-            _filePath, go, back, up, refresh, _driveCombo, _fileFilter,
-            download, play, upload, uploadFolder, syncFolder, findInFiles, _favoriteFolders, addFavorite, history, _webDavPort, _webDavButton, newFolder, rename, edit, newFile, find, delete
+            _filePath, go, back, forward, up, refresh, _driveCombo, _fileFilter,
+            download, play, upload, uploadFolder, syncFolder, findInFiles, _favoriteFolders, addFavorite, history, _webDavPort, _webDavButton, _uploadLimit, newFolder, rename, edit, newFile, find, delete
         });
 
         _fileList.View = View.Details;
@@ -211,6 +242,7 @@ public sealed partial class ClientTab
         fileMenu.Items.Add("MD5 hash", null, (_, _) => _ = ComputeHashAsync("MD5"));
         fileMenu.Items.Add("SHA-1 hash", null, (_, _) => _ = ComputeHashAsync("SHA-1"));
         fileMenu.Items.Add("SHA-512 hash", null, (_, _) => _ = ComputeHashAsync("SHA-512"));
+        fileMenu.Items.Add("Hash selected files…", null, (_, _) => _ = HashSelectedAsync());
         fileMenu.Items.Add(new ToolStripSeparator());
         fileMenu.Items.Add("Copy selected path", null, (_, _) =>
         {
@@ -245,6 +277,8 @@ public sealed partial class ClientTab
         fileMenu.Items.Add("Permissions…", null, (_, _) => _ = ShowAclAsync());
         fileMenu.Items.Add("Install MSI silently", null, (_, _) => _ = InstallMsiAsync());
         fileMenu.Items.Add("Open locally", null, (_, _) => _ = OpenLocallyAsync());
+        fileMenu.Items.Add("Hex view…", null, (_, _) => _ = OpenHexViewAsync());
+        fileMenu.Items.Add("Diff two files…", null, (_, _) => _ = DiffSelectedAsync());
         _fileList.ContextMenuStrip = fileMenu;
 
         _filesStatus.Dock = DockStyle.Bottom;        _filesStatus.Height = 22;
@@ -261,6 +295,9 @@ public sealed partial class ClientTab
         _transfers.Columns.Add("Direction", 70);
         _transfers.Columns.Add("Size", 90);
         _transfers.Columns.Add("Status", 220);
+        var transferMenu = new ContextMenuStrip();
+        transferMenu.Items.Add("Cancel", null, (_, _) => CancelSelectedTransfer());
+        _transfers.ContextMenuStrip = transferMenu;
 
         var split = new SplitContainer { Dock = DockStyle.Fill, SplitterDistance = 380 };
 
@@ -379,6 +416,49 @@ public sealed partial class ClientTab
         }
     }
 
+    /// <summary>Tab in the path box completes the last segment from the remote listing.</summary>
+    private async Task CompleteRemotePathAsync()
+    {
+        try
+        {
+            var typed = _filePath.Text.Trim();
+            if (typed.Length == 0)
+            {
+                return;
+            }
+
+            var parent = Path.GetDirectoryName(typed);
+            var prefix = Path.GetFileName(typed);
+            if (string.IsNullOrEmpty(parent))
+            {
+                return;
+            }
+
+            var response = await RequestAsync(Commands.FileList, new { path = parent }, 30);
+            var listing = response.As<FileListDto>();
+            if (listing is null)
+            {
+                return;
+            }
+
+            var match = listing.Entries
+                .Where(entry => entry.Name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                .OrderBy(entry => entry.Name, StringComparer.OrdinalIgnoreCase)
+                .FirstOrDefault();
+            if (match is null)
+            {
+                return;
+            }
+
+            _filePath.Text = Path.Combine(parent, match.Name) + (match.IsDirectory ? "\\" : "");
+            _filePath.SelectionStart = _filePath.TextLength;
+        }
+        catch
+        {
+            // Completion is best effort.
+        }
+    }
+
     private async Task LoadFilesAsync(string path, bool recordHistory = true)
     {
         if (string.IsNullOrWhiteSpace(path))
@@ -395,6 +475,7 @@ public sealed partial class ClientTab
                 && !string.Equals(_currentPath, listing.Path, StringComparison.OrdinalIgnoreCase))
             {
                 _fileHistory.Add(_currentPath);
+                _forwardHistory.Clear();
                 if (_fileHistory.Count > 50)
                 {
                     _fileHistory.RemoveAt(0);
@@ -714,12 +795,23 @@ public sealed partial class ClientTab
         long written = 0;
         long lastReport = 0;
         var fileName = Path.GetFileName(localPath);
+        var transferState = new Transfer();
+        if (transfer is not null)
+        {
+            transfer.Tag = transferState;
+        }
+
         _connection.RegisterChannel(
             channel,
             data =>
             {
                 try
                 {
+                    if (transferState.Cancelled)
+                    {
+                        return;
+                    }
+
                     stream.Write(data, 0, data.Length);
                     var total = Interlocked.Add(ref written, data.Length);
                     if (total - lastReport >= 1024 * 1024)
@@ -740,6 +832,26 @@ public sealed partial class ClientTab
             () =>
             {
                 stream.Dispose();
+                if (transferState.Cancelled)
+                {
+                    try
+                    {
+                        File.Delete(localPath);
+                    }
+                    catch
+                    {
+                        // Nothing to clean up.
+                    }
+
+                    if (transfer is not null)
+                    {
+                        transfer.SubItems[3].Text = "cancelled";
+                    }
+
+                    SetFilesStatus($"Download cancelled: {fileName}");
+                    return;
+                }
+
                 SetFilesStatus($"Downloaded {fileName} ({FormatSize(Interlocked.Read(ref written))})");
                 RecordOperation($"Download {fileName} -> {localPath} ({FormatSize(Interlocked.Read(ref written))})");
                 if (transfer is not null)
@@ -900,6 +1012,8 @@ public sealed partial class ClientTab
         var channel = _connection.AllocateChannel();
         await RequestAsync(Commands.FileUpload, new { path = remotePath, channel, size, offset }, 60);
 
+        var limitBytes = (long)_uploadLimit.Value * 1024;
+        var throttleWatch = System.Diagnostics.Stopwatch.StartNew();
         _filesStatus.Text = offset > 0 ? $"Resuming {name} at {FormatSize(offset)}…" : $"Uploading {name}…";
         await using var stream = File.OpenRead(local);
         stream.Seek(offset, SeekOrigin.Begin);
@@ -911,6 +1025,14 @@ public sealed partial class ClientTab
         {
             await _connection.SendBinaryAsync(channel, buffer.AsMemory(0, read));
             sent += read;
+            if (limitBytes > 0)
+            {
+                var wait = sent * 1000.0 / limitBytes - throttleWatch.ElapsedMilliseconds;
+                if (wait > 5)
+                {
+                    await Task.Delay((int)wait);
+                }
+            }
             if (sent - lastReport >= 1024 * 1024)
             {
                 lastReport = sent;
@@ -1052,6 +1174,35 @@ public sealed partial class ClientTab
     }
 
     private async void ComputeHash(object? sender, EventArgs e) => await ComputeHashAsync("SHA-256");
+
+    private async Task HashSelectedAsync()
+    {
+        var entries = SelectedEntries().Where(entry => !entry.IsDirectory).ToArray();
+        if (entries.Length == 0)
+        {
+            _filesStatus.Text = "Select files to hash.";
+            return;
+        }
+
+        var rows = new List<string[]>();
+        foreach (var entry in entries)
+        {
+            try
+            {
+                var path = Path.Combine(_currentPath, entry.Name);
+                var response = await RequestAsync(Commands.FileHash, new { path, algorithm = "SHA-256" }, 300);
+                var result = response.As<HashResultDto>();
+                rows.Add(new[] { entry.Name, result?.Algorithm ?? "", result?.Hash ?? "", FormatSize(result?.Size ?? 0) });
+            }
+            catch (Exception exception)
+            {
+                rows.Add(new[] { entry.Name, "error", exception.Message, "" });
+            }
+        }
+
+        using var dialog = new TextListForm("File hashes", new[] { "Name", "Algorithm", "Hash", "Size" }, rows.ToArray());
+        dialog.ShowDialog(FindForm());
+    }
 
     private async Task ComputeHashAsync(string algorithm)
     {
@@ -1447,6 +1598,17 @@ public sealed partial class ClientTab
         return item;
     }
 
+    private void CancelSelectedTransfer()
+    {
+        if (_transfers.SelectedItems.Count == 0 || _transfers.SelectedItems[0].Tag is not Transfer transfer)
+        {
+            return;
+        }
+
+        transfer.Cancelled = true;
+        _transfers.SelectedItems[0].SubItems[3].Text = "cancelling…";
+    }
+
     /// <summary>Fills the local pane of the two-panel explorer.</summary>
     private void LoadLocalFiles()
     {
@@ -1600,6 +1762,94 @@ public sealed partial class ClientTab
         catch (Exception exception)
         {
             ShowError(exception);
+        }
+    }
+
+    private async Task DiffSelectedAsync()
+    {
+        var entries = SelectedEntries().Where(entry => !entry.IsDirectory).ToArray();
+        if (entries.Length != 2)
+        {
+            _filesStatus.Text = "Select exactly two files to compare.";
+            return;
+        }
+
+        var temps = new List<string>();
+        try
+        {
+            var texts = new List<(string Name, string[] Lines)>();
+            foreach (var entry in entries)
+            {
+                var temp = Path.Combine(Path.GetTempPath(), "argus-diff-" + Guid.NewGuid().ToString("N"));
+                temps.Add(temp);
+                await DownloadStreamAsync(Path.Combine(_currentPath, entry.Name), temp, Commands.FileDownload);
+                texts.Add((entry.Name, File.ReadLines(temp).Take(2000).ToArray()));
+            }
+
+            using var dialog = new DiffForm(
+                $"Diff - {entries[0].Name} / {entries[1].Name}",
+                texts[0].Name,
+                texts[1].Name,
+                texts[0].Lines,
+                texts[1].Lines);
+            dialog.ShowDialog(FindForm());
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+        finally
+        {
+            foreach (var temp in temps)
+            {
+                try
+                {
+                    File.Delete(temp);
+                }
+                catch
+                {
+                    // Temp cleanup is best effort.
+                }
+            }
+        }
+    }
+
+    private async Task OpenHexViewAsync()
+    {
+        var entries = SelectedEntries();
+        if (entries.Length != 1 || entries[0].IsDirectory || _currentPath.Length == 0)
+        {
+            _filesStatus.Text = "Select one file to inspect.";
+            return;
+        }
+
+        var remote = Path.Combine(_currentPath, entries[0].Name);
+        var temp = Path.Combine(Path.GetTempPath(), "argus-hex-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            await DownloadStreamAsync(remote, temp, Commands.FileDownload);
+            const int maxBytes = 4 * 1024 * 1024;
+            using var stream = File.OpenRead(temp);
+            var length = (int)Math.Min(maxBytes, stream.Length);
+            var bytes = new byte[length];
+            stream.ReadExactly(bytes, 0, length);
+            using var dialog = new HexViewForm(entries[0].Name, bytes);
+            dialog.ShowDialog(FindForm());
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+        finally
+        {
+            try
+            {
+                File.Delete(temp);
+            }
+            catch
+            {
+                // Temp cleanup is best effort.
+            }
         }
     }
 

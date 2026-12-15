@@ -37,9 +37,22 @@ public sealed partial class ClientTab
         };
 
         var hosts = new Button { Text = "Hosts file", Width = 80 };
-        hosts.Click += (_, _) => OpenEditor(
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), @"drivers\etc\hosts"),
-            false);
+        hosts.Click += async (_, _) =>
+        {
+            var path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), @"drivers\etc\hosts");
+            try
+            {
+                // Keep a copy on the target before editing.
+                await RequestAsync(Commands.FileCopy, new { path, newPath = path + ".bak", overwrite = true }, 30);
+                _systemInfo.Text += $"{Environment.NewLine}hosts backed up to hosts.bak";
+            }
+            catch (Exception exception)
+            {
+                _systemInfo.Text += $"{Environment.NewLine}hosts backup failed: {exception.Message}";
+            }
+
+            OpenEditor(path, false);
+        };
 
         var logoffSession = new Button { Text = "Log off session…", Width = 110 };
         logoffSession.Click += (_, _) => _ = LogoffSessionAsync();
@@ -47,8 +60,14 @@ public sealed partial class ClientTab
         var license = new Button { Text = "License", Width = 70 };
         license.Click += (_, _) => _ = ShowLicenseAsync();
 
+        var passwordPolicy = new Button { Text = "Password policy…", Width = 120 };
+        passwordPolicy.Click += (_, _) => _ = ShowPasswordPolicyAsync();
+
         var editEnv = new Button { Text = "Edit env var…", Width = 105 };
         editEnv.Click += (_, _) => _ = EditEnvironmentVariableAsync();
+
+        var deleteEnv = new Button { Text = "Delete env var…", Width = 115 };
+        deleteEnv.Click += (_, _) => _ = DeleteEnvironmentVariableAsync();
 
         _powerDelay.DropDownStyle = ComboBoxStyle.DropDownList;
         _powerDelay.Items.AddRange(new object[] { "Now", "30 s", "60 s", "5 min" });
@@ -75,7 +94,7 @@ public sealed partial class ClientTab
 
         toolbar.Controls.AddRange(new Control[]
         {
-            refresh, message, clipboard, environment, sessions, copyInfo, hosts, logoffSession, license, editEnv,
+            refresh, message, clipboard, environment, sessions, copyInfo, hosts, logoffSession, license, passwordPolicy, editEnv, deleteEnv,
             _powerDelay, lockMachine, logoff, restart, shutdown, shutdownAt, cancel
         });
 
@@ -218,6 +237,18 @@ public sealed partial class ClientTab
         }
     }
 
+    private static string LicenseStatusText(int status) => status switch
+    {
+        0 => "not activated",
+        1 => "activated",
+        2 => "out-of-box grace period",
+        3 => "out-of-tolerance grace period",
+        4 => "non-genuine grace period",
+        5 => "notification mode",
+        6 => "extended grace period",
+        _ => $"unknown ({status})"
+    };
+
     private async Task ScheduleShutdownAsync()
     {
         var value = PromptForm.Show(FindForm(), "Shut down at", "Time (HH:mm):", DateTime.Now.AddMinutes(5).ToString("HH:mm"));
@@ -286,6 +317,36 @@ public sealed partial class ClientTab
         }
     }
 
+    private async Task DeleteEnvironmentVariableAsync()
+    {
+        var scope = PromptForm.Show(FindForm(), "Delete environment variable", "Scope (Machine or User):", "User");
+        if (scope is null)
+        {
+            return;
+        }
+
+        var name = PromptForm.Show(FindForm(), "Delete environment variable", "Variable name:");
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return;
+        }
+
+        if (MessageBox.Show(FindForm(), $"Delete {scope}\\{name}?", "Delete", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        try
+        {
+            await RequestAsync(Commands.AdminEnvDelete, new { scope, name }, 30);
+            _systemInfo.Text += $"{Environment.NewLine}Environment variable deleted: {scope}\\{name}";
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
     private async Task LogoffSessionAsync()
     {
         var value = PromptForm.Show(FindForm(), "Log off a session", "Session ID (see Sessions…):");
@@ -314,8 +375,25 @@ public sealed partial class ClientTab
         }
     }
 
-    private async Task ShowLicenseAsync()
+    private async Task ShowPasswordPolicyAsync()
     {
+        try
+        {
+            var response = await RequestAsync(Commands.AdminShell, new { command = "net accounts" }, 60);
+            var result = response.As<AdminShellResultDto>();
+            using var dialog = new TextListForm(
+                "Password policy (net accounts)",
+                new[] { "Output" },
+                new[] { new[] { result?.Output ?? "" } });
+            dialog.ShowDialog(FindForm());
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private async Task ShowLicenseAsync()    {
         try
         {
             var response = await RequestAsync(Commands.AdminLicense, null, 15);
@@ -325,8 +403,10 @@ public sealed partial class ClientTab
                 $"Product : {license?.ProductName}{Environment.NewLine}" +
                 $"Edition : {license?.Edition}{Environment.NewLine}" +
                 $"Version : {license?.DisplayVersion} (build {license?.Build}){Environment.NewLine}" +
-                $"Owner   : {license?.Owner}{Environment.NewLine}{Environment.NewLine}" +
-                "Product key: masked",
+                $"Owner   : {license?.Owner}{Environment.NewLine}" +
+                $"Activation : {LicenseStatusText(license?.LicenseStatus ?? 0)}{Environment.NewLine}" +
+                $"Product key (partial) : *****-*****-*****-*****-{license?.PartialKey}{Environment.NewLine}" +
+                $"Pending reboot : {(license?.RebootPending == true ? "yes" : "no")}",
                 "Windows license",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Information);

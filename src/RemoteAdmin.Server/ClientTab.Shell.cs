@@ -17,11 +17,33 @@ public sealed partial class ClientTab
         var close = new Button { Text = "Close shell", Width = 90 };
         close.Click += (_, _) => CloseShellView(_shellTabs.SelectedTab);
 
+        var searchAll = new Button { Text = "Search all…", Width = 90 };
+        searchAll.Click += (_, _) => SearchAllShells();
+
         toolbar.Controls.Add(add);
         toolbar.Controls.Add(close);
+        toolbar.Controls.Add(searchAll);
 
         page.Controls.Add(_shellTabs);
         page.Controls.Add(toolbar);
+
+        var shellTabMenu = new ContextMenuStrip();
+        shellTabMenu.Items.Add("Rename…", null, (_, _) =>
+        {
+            if (_shellTabs.SelectedTab is not { } selected)
+            {
+                return;
+            }
+
+            var name = PromptForm.Show(FindForm(), "Rename shell tab", "Name:", selected.Text);
+            if (!string.IsNullOrWhiteSpace(name))
+            {
+                selected.Text = name.Trim();
+            }
+        });
+        shellTabMenu.Items.Add("Close", null, (_, _) => CloseShellView(_shellTabs.SelectedTab));
+        _shellTabs.ContextMenuStrip = shellTabMenu;
+
         AddShellView();
         return page;
     }
@@ -52,8 +74,45 @@ public sealed partial class ClientTab
         page.Dispose();
     }
 
-    private void CleanupShell()
+    /// <summary>Searches every shell output of this client for a text.</summary>
+    private void SearchAllShells()
     {
+        var query = PromptForm.Show(FindForm(), "Search all shells", "Text:");
+        if (string.IsNullOrEmpty(query))
+        {
+            return;
+        }
+
+        var rows = new List<string[]>();
+        foreach (var view in _shellViews)
+        {
+            var name = (view.Parent as TabPage)?.Text ?? "shell";
+            var lines = view.OutputText.Replace("\r\n", "\n").Split('\n');
+            for (var i = 0; i < lines.Length; i++)
+            {
+                if (!lines[i].Contains(query, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                rows.Add(new[] { name, (i + 1).ToString(), lines[i].Trim() });
+                if (rows.Count >= 500)
+                {
+                    break;
+                }
+            }
+
+            if (rows.Count >= 500)
+            {
+                break;
+            }
+        }
+
+        using var dialog = new TextListForm($"Search '{query}' in all shells", new[] { "Shell", "Line", "Text" }, rows.ToArray());
+        dialog.ShowDialog(FindForm());
+    }
+
+    private void CleanupShell()    {
         foreach (var view in _shellViews.ToArray())
         {
             view.Dispose();

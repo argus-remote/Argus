@@ -8,7 +8,7 @@ namespace RemoteAdmin.Server;
 // Remote desktop: streams screen frames from the agent and forwards mouse/keyboard input.
 public sealed partial class ClientTab
 {
-    private static readonly Dictionary<string, int[]> KeyCombos = new()
+    private static readonly Dictionary<string, int[]> DefaultKeyCombos = new()
     {
         ["Ctrl+Shift+Esc (Task Manager)"] = new[] { 0x11, 0x10, 0x1B },
         ["Alt+F4"] = new[] { 0x12, 0x73 },
@@ -18,6 +18,44 @@ public sealed partial class ClientTab
         ["Win+D (Show desktop)"] = new[] { 0x5B, 0x44 },
         ["Win+R (Run)"] = new[] { 0x5B, 0x52 }
     };
+
+    private readonly Dictionary<string, int[]> _keyCombos = LoadKeyCombos();
+
+    private static string KeyCombosPath => Path.Combine(AppContext.BaseDirectory, "key-combos.json");
+
+    private static Dictionary<string, int[]> LoadKeyCombos()
+    {
+        try
+        {
+            if (File.Exists(KeyCombosPath))
+            {
+                return System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, int[]>>(File.ReadAllText(KeyCombosPath))
+                       ?? new Dictionary<string, int[]>(DefaultKeyCombos);
+            }
+        }
+        catch
+        {
+            // Fall back to the defaults.
+        }
+
+        return new Dictionary<string, int[]>(DefaultKeyCombos);
+    }
+
+    private void SaveKeyCombos()
+    {
+        try
+        {
+            File.WriteAllText(
+                KeyCombosPath,
+                System.Text.Json.JsonSerializer.Serialize(
+                    _keyCombos,
+                    new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
+        }
+        catch
+        {
+            // Best effort.
+        }
+    }
 
     private readonly DesktopView _desktop = new();
     private readonly Panel _desktopHost = new();
@@ -38,6 +76,7 @@ public sealed partial class ClientTab
     private readonly CheckBox _audioSystem = new();
     private readonly CheckBox _audioMicrophone = new();
     private readonly NumericUpDown _systemVolume = new();
+    private readonly NumericUpDown _systemGain = new();
     private readonly NumericUpDown _micVolume = new();
     private readonly NumericUpDown _micGain = new();
     private readonly CheckBox _desktopClipboard = new();
@@ -45,6 +84,7 @@ public sealed partial class ClientTab
     private readonly ComboBox _pttKey = new();
     private readonly CheckBox _desktopTouch = new();
     private readonly CheckBox _annotate = new();
+    private readonly CheckBox _normalize = new();
     private int _systemDeviceIndex = -1;
     private int _micDeviceIndex = -1;
     private readonly Button _audioRecord = new();
@@ -142,12 +182,43 @@ public sealed partial class ClientTab
 
         _keyCombo.DropDownStyle = ComboBoxStyle.DropDownList;
         _keyCombo.Width = 170;
-        foreach (var combo in KeyCombos.Keys)
+        foreach (var combo in _keyCombos.Keys)
         {
             _keyCombo.Items.Add(combo);
         }
 
         _keyCombo.SelectedIndex = 0;
+
+        var keyComboMenu = new ContextMenuStrip();
+        keyComboMenu.Items.Add("Edit combos…", null, (_, _) =>
+        {
+            using var dialog = new KeyCombosForm(_keyCombos);
+            if (dialog.ShowDialog(FindForm()) != DialogResult.OK)
+            {
+                return;
+            }
+
+            _keyCombos.Clear();
+            foreach (var (name, keys) in dialog.Result)
+            {
+                _keyCombos[name] = keys;
+            }
+
+            SaveKeyCombos();
+            var selected = _keyCombo.SelectedItem?.ToString() ?? "";
+            _keyCombo.Items.Clear();
+            foreach (var combo in _keyCombos.Keys)
+            {
+                _keyCombo.Items.Add(combo);
+            }
+
+            if (_keyCombo.Items.Count > 0)
+            {
+                var index = _keyCombo.Items.IndexOf(selected);
+                _keyCombo.SelectedIndex = index >= 0 ? index : 0;
+            }
+        });
+        _keyCombo.ContextMenuStrip = keyComboMenu;
 
         _desktopSendKeys.Text = "Send keys";
         _desktopSendKeys.Width = 80;
@@ -225,6 +296,13 @@ public sealed partial class ClientTab
         _micGain.Width = 50;
         _micGain.Margin = new Padding(8, 3, 0, 0);
 
+        _systemGain.Minimum = 0;
+        _systemGain.Maximum = 300;
+        _systemGain.Value = 100;
+        _systemGain.Increment = 10;
+        _systemGain.Width = 50;
+        _systemGain.Margin = new Padding(8, 3, 0, 0);
+
         _desktopClipboard.Text = "Sync clipboard";
         _desktopClipboard.AutoSize = true;
         _desktopClipboard.Padding = new Padding(8, 7, 0, 0);
@@ -251,6 +329,10 @@ public sealed partial class ClientTab
         _annotate.AutoSize = true;
         _annotate.Padding = new Padding(8, 7, 0, 0);
 
+        _normalize.Text = "Normalize";
+        _normalize.AutoSize = true;
+        _normalize.Padding = new Padding(8, 7, 0, 0);
+
         _audioRecord.Text = "Rec audio";
         _audioRecord.Width = 80;
         _audioRecord.Click += (_, _) => ToggleAudioRecording();
@@ -265,7 +347,7 @@ public sealed partial class ClientTab
             new Label { Text = "View", AutoSize = true, Padding = new Padding(8, 7, 2, 0) }, _desktopMode,
             new Label { Text = "Limit", AutoSize = true, Padding = new Padding(8, 7, 2, 0) }, _desktopLimit,
             _desktopControl, _keyCombo, _desktopSendKeys, _desktopSave, _desktopRecord,
-            _audioSystem, _audioMicrophone, audioDevices, _systemVolume, _micVolume, _micGain, _desktopClipboard, _desktopPtt, _pttKey, _desktopTouch, _annotate, _audioRecord, _streamQuality, _desktopStatus
+            _audioSystem, _audioMicrophone, audioDevices, _systemVolume, _systemGain, _micVolume, _micGain, _desktopClipboard, _desktopPtt, _pttKey, _desktopTouch, _annotate, _normalize, _audioRecord, _vuMeter, _streamQuality, _desktopStatus
         });
 
         _desktopHost.Dock = DockStyle.Fill;
@@ -732,11 +814,11 @@ public sealed partial class ClientTab
     }
 
     /// <summary>Feeds a received audio frame to the playback buffer, decoding it when needed.</summary>
-    private static void AddAudioSamples(BufferedWaveProvider? buffer, IOpusDecoder? decoder, byte[] data, float gain = 1f, WaveFileWriter? recorder = null)
+    private static int AddAudioSamples(BufferedWaveProvider? buffer, IOpusDecoder? decoder, byte[] data, float gain = 1f, WaveFileWriter? recorder = null, bool normalize = false)
     {
         if (buffer is null)
         {
-            return;
+            return 0;
         }
 
         byte[] pcm;
@@ -752,7 +834,7 @@ public sealed partial class ClientTab
                 var count = decoder.Decode(data.AsSpan(), samples.AsSpan(), samples.Length, false);
                 if (count <= 0)
                 {
-                    return;
+                    return 0;
                 }
 
                 pcm = new byte[count * 2];
@@ -760,7 +842,7 @@ public sealed partial class ClientTab
             }
             catch
             {
-                return; // Skip an undecodable frame.
+                return 0; // Skip an undecodable frame.
             }
         }
 
@@ -774,15 +856,65 @@ public sealed partial class ClientTab
             }
         }
 
+        if (normalize)
+        {
+            var peak = 0;
+            for (var i = 0; i + 1 < pcm.Length; i += 2)
+            {
+                peak = Math.Max(peak, Math.Abs((int)BitConverter.ToInt16(pcm, i)));
+            }
+
+            if (peak > 26_000)
+            {
+                var factor = 26_000f / peak;
+                for (var i = 0; i + 1 < pcm.Length; i += 2)
+                {
+                    var value = (short)(BitConverter.ToInt16(pcm, i) * factor);
+                    pcm[i] = (byte)(value & 0xFF);
+                    pcm[i + 1] = (byte)((value >> 8) & 0xFF);
+                }
+            }
+        }
+
         recorder?.Write(pcm, 0, pcm.Length);
         buffer.AddSamples(pcm, 0, pcm.Length);
+
+        var level = 0;
+        for (var i = 0; i + 1 < pcm.Length; i += 2)
+        {
+            level = Math.Max(level, Math.Abs((int)BitConverter.ToInt16(pcm, i)));
+        }
+
+        return level;
+    }
+
+    private readonly ProgressBar _vuMeter = new() { Minimum = 0, Maximum = 100, Width = 100, Margin = new Padding(8, 8, 0, 0) };
+    private long _lastVuUpdate;
+
+    private void UpdateVu(int peak)
+    {
+        var now = Environment.TickCount64;
+        if (now - _lastVuUpdate < 100 || !_vuMeter.IsHandleCreated || IsDisposed)
+        {
+            return;
+        }
+
+        _lastVuUpdate = now;
+        var value = Math.Min(100, peak * 100L / 32768);
+        BeginInvoke(() =>
+        {
+            if (!IsDisposed)
+            {
+                _vuMeter.Value = (int)value;
+            }
+        });
     }
 
     private void OnBinaryReceived(int channel, byte[] data)
     {
         if (channel == Commands.AudioSystemChannel)
         {
-            AddAudioSamples(_systemBuffer, _systemDecoder, data, 1f, _audioRecorder);
+            UpdateVu(AddAudioSamples(_systemBuffer, _systemDecoder, data, (float)_systemGain.Value / 100f, _audioRecorder, _normalize.Checked));
             return;
         }
 
@@ -790,7 +922,7 @@ public sealed partial class ClientTab
         {
             if (!_desktopPtt.Checked || _pttHeld)
             {
-                AddAudioSamples(_microBuffer, _microDecoder, data, (float)_micGain.Value / 100f);
+                UpdateVu(AddAudioSamples(_microBuffer, _microDecoder, data, (float)_micGain.Value / 100f, null, _normalize.Checked));
             }
 
             return;
@@ -1255,7 +1387,7 @@ public sealed partial class ClientTab
     {
         if (!_streaming
             || _keyCombo.SelectedItem is not string combo
-            || !KeyCombos.TryGetValue(combo, out var keys))
+            || !_keyCombos.TryGetValue(combo, out var keys))
         {
             return;
         }

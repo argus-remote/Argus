@@ -16,7 +16,11 @@ public sealed class AgentListener : IAsyncDisposable
     private readonly Func<X509Certificate2, bool>? _authenticateClient;
     private readonly CancellationTokenSource _cts = new();
     private readonly ConcurrentDictionary<IPAddress, (int Count, long WindowStart)> _attempts = new();
+    private readonly ConcurrentDictionary<IPAddress, int> _active = new();
+    private readonly ConcurrentDictionary<IPAddress, long> _banned = new();
     private const int MaxAttemptsPerMinute = 20;
+    private const int MaxConcurrentPerAddress = 20;
+    private const long BanMilliseconds = 15 * 60_000;
     private TcpListener? _listener;
     private HttpListener? _httpListener;
     private Task? _acceptLoop;
@@ -32,7 +36,13 @@ public sealed class AgentListener : IAsyncDisposable
         _authenticateClient = authenticateClient;
     }
 
+    /// <summary>Restrict the TLS version to 1.3.</summary>
+    public bool Tls13Only { get; set; }
+
     public event Action<AgentConnection>? AgentConnected;
+
+    /// <summary>Raised when a connection fails during the TLS or hello handshake.</summary>
+    public event Action<string>? HandshakeFailed;
 
     public void Start(int port)
     {
@@ -113,9 +123,9 @@ public sealed class AgentListener : IAsyncDisposable
             AgentConnected?.Invoke(connection);
             handedOff = true;
         }
-        catch
+        catch (Exception exception)
         {
-            // Rejected client or failed handshake; cleaned up below.
+            HandshakeFailed?.Invoke($"WebSocket handshake failed from {context.Request.RemoteEndPoint}: {exception.Message}");
         }
         finally
         {
@@ -168,11 +178,17 @@ public sealed class AgentListener : IAsyncDisposable
                 continue;
             }
 
+            if (IsTooManyConnections((tcp.Client.RemoteEndPoint as IPEndPoint)?.Address))
+            {
+                tcp.Dispose();
+                continue;
+            }
+
             _ = HandleClientAsync(tcp, cancellationToken);
         }
     }
 
-    /// <summary>Simple per-address throttle so a flood cannot keep the handshake path busy.</summary>
+    /// <summary>Simple per-address throttle: bans an address for 15 minutes after a flood.</summary>
     private bool IsRateLimited(IPAddress? address)
     {
         if (address is null)
@@ -186,6 +202,16 @@ public sealed class AgentListener : IAsyncDisposable
         }
 
         var now = Environment.TickCount64;
+        if (_banned.TryGetValue(address, out var bannedUntil))
+        {
+            if (bannedUntil > now)
+            {
+                return true;
+            }
+
+            _banned.TryRemove(address, out _);
+        }
+
         var entry = _attempts.AddOrUpdate(
             address,
             _ => (1, now),
@@ -196,7 +222,43 @@ public sealed class AgentListener : IAsyncDisposable
             _attempts.Clear();
         }
 
-        return entry.Count > MaxAttemptsPerMinute;
+        if (entry.Count > MaxAttemptsPerMinute)
+        {
+            _banned[address] = now + BanMilliseconds;
+            return true;
+        }
+
+        return false;
+    }
+
+    private bool IsTooManyConnections(IPAddress? address)
+    {
+        if (address is null)
+        {
+            return false;
+        }
+
+        if (address.IsIPv4MappedToIPv6)
+        {
+            address = address.MapToIPv4();
+        }
+
+        return _active.AddOrUpdate(address, 1, (_, count) => count + 1) > MaxConcurrentPerAddress;
+    }
+
+    private void ReleaseConnection(IPAddress? address)
+    {
+        if (address is null)
+        {
+            return;
+        }
+
+        if (address.IsIPv4MappedToIPv6)
+        {
+            address = address.MapToIPv4();
+        }
+
+        _active.AddOrUpdate(address, 0, (_, count) => Math.Max(0, count - 1));
     }
 
     private async Task HandleClientAsync(TcpClient tcp, CancellationToken cancellationToken)
@@ -217,7 +279,7 @@ public sealed class AgentListener : IAsyncDisposable
                 RemoteCertificateValidationCallback = authenticateClient is null
                     ? null
                     : (_, certificate, _, _) => ValidateClientCertificate(certificate, authenticateClient),
-                EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13
+                EnabledSslProtocols = Tls13Only ? SslProtocols.Tls13 : SslProtocols.Tls12 | SslProtocols.Tls13
             }, handshakeTimeout.Token);
 
             connection = new AgentConnection(tcp, ssl, _authenticate);
@@ -225,12 +287,13 @@ public sealed class AgentListener : IAsyncDisposable
             AgentConnected?.Invoke(connection);
             handedOff = true;
         }
-        catch
+        catch (Exception exception)
         {
-            // Rejected client or failed handshake; the connection is cleaned up below.
+            HandshakeFailed?.Invoke($"Agent handshake failed from {(tcp.Client.RemoteEndPoint as IPEndPoint)?.Address}: {exception.Message}");
         }
         finally
         {
+            ReleaseConnection((tcp.Client.RemoteEndPoint as IPEndPoint)?.Address);
             if (!handedOff)
             {
                 if (connection is not null)

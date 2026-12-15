@@ -13,7 +13,10 @@ public sealed partial class ClientTab : UserControl
     private readonly Button _closeTabButton = new();
     private readonly TextBox _globalSearch = new();
     private readonly Button _globalSearchFind = new();
-    private readonly Label _globalSearchStatus = new();    private readonly System.Windows.Forms.Timer _latencyTimer = new() { Interval = 5000 };
+    private readonly Label _globalSearchStatus = new();
+    private readonly Panel _trafficGraph = new() { Dock = DockStyle.Right, Width = 140 };
+    private readonly List<long> _trafficHistory = new();
+    private long _lastTrafficSample;    private readonly System.Windows.Forms.Timer _latencyTimer = new() { Interval = 5000 };
     private bool _latencyBusy;
     private bool _cleanedUp;
 
@@ -21,6 +24,7 @@ public sealed partial class ClientTab : UserControl
     {
         _connection = connection;
         Dock = DockStyle.Fill;
+        _tabs.Alignment = UiSettings.TabAlignment;
 
         var bottomBar = new Panel { Dock = DockStyle.Bottom, Height = 28 };
 
@@ -50,6 +54,31 @@ public sealed partial class ClientTab : UserControl
 
         bottomBar.Controls.Add(_connectionStatus);
         bottomBar.Controls.Add(bottomButtons);
+        bottomBar.Controls.Add(_trafficGraph);
+
+        _trafficGraph.Paint += (_, eventArgs) =>
+        {
+            var graphics = eventArgs.Graphics;
+            graphics.Clear(Theme.Surface);
+            if (_trafficHistory.Count == 0)
+            {
+                return;
+            }
+
+            var max = Math.Max(1, _trafficHistory.Max());
+            var barWidth = Math.Max(1, _trafficGraph.Width / Math.Max(1, _trafficHistory.Count));
+            using var brush = new SolidBrush(Theme.Accent);
+            for (var i = 0; i < _trafficHistory.Count; i++)
+            {
+                var height = (int)(_trafficHistory[i] * (_trafficGraph.Height - 3) / max);
+                graphics.FillRectangle(
+                    brush,
+                    i * barWidth,
+                    _trafficGraph.Height - height - 1,
+                    Math.Max(1, barWidth - 1),
+                    height);
+            }
+        };
 
         _tabs.TabPages.Add(CreateDesktopTab());
         _tabs.TabPages.Add(CreateFilesTab());
@@ -94,6 +123,20 @@ public sealed partial class ClientTab : UserControl
         Disposed += (_, _) => Cleanup();
         Theme.Apply(this);
         Localization.Translate(this);
+    }
+
+    private void SampleTraffic()
+    {
+        var total = _connection.BytesSent + _connection.BytesReceived;
+        var delta = Math.Max(0, total - _lastTrafficSample);
+        _lastTrafficSample = total;
+        _trafficHistory.Add(delta);
+        if (_trafficHistory.Count > 60)
+        {
+            _trafficHistory.RemoveAt(0);
+        }
+
+        _trafficGraph.Invalidate();
     }
 
     private void FindInTabs()
@@ -226,6 +269,7 @@ public sealed partial class ClientTab : UserControl
             _connectionStatus.Text =
                 $"Connected to {_connection.Hello?.Name} ({_connection.RemoteAddress}) · {milliseconds:0} ms"
                 + $" · ↑ {FormatSize(_connection.BytesSent)} ↓ {FormatSize(_connection.BytesReceived)}";
+            SampleTraffic();
         }
         catch
         {

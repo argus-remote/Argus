@@ -23,6 +23,8 @@ internal sealed class ShellView : UserControl
     private readonly List<string> _macroLines = new();
     private readonly List<string> _history = new();
     private readonly Label _status = new();
+    private readonly NumericUpDown _fontSize = new();
+    private readonly CheckBox _autoScroll = new();
     private bool _macroRecording;
     private int _historyIndex = -1;
     private int? _shellId;
@@ -37,6 +39,8 @@ internal sealed class ShellView : UserControl
         Disposed += (_, _) => Cleanup();
         Theme.Apply(this);
     }
+
+    public string OutputText => _output.Text;
 
     private void BuildUi()
     {
@@ -127,10 +131,24 @@ internal sealed class ShellView : UserControl
         _macroPlay.Width = 80;
         _macroPlay.Click += async (_, _) => await PlayMacroAsync();
 
+        _autoScroll.Text = "Auto-scroll";
+        _autoScroll.AutoSize = true;
+        _autoScroll.Padding = new Padding(8, 7, 0, 0);
+        _autoScroll.Checked = true;
+
+        _fontSize.Minimum = 6;
+        _fontSize.Maximum = 24;
+        _fontSize.Value = 9.5m;
+        _fontSize.DecimalPlaces = 1;
+        _fontSize.Increment = 0.5m;
+        _fontSize.Width = 50;
+        _fontSize.Margin = new Padding(8, 3, 0, 0);
+        _fontSize.ValueChanged += (_, _) => _output.Font = new Font("Consolas", (float)_fontSize.Value);
+
         toolbar.Controls.AddRange(new Control[]
         {
             _shellType, _start, _stop, _clear, _copy, export, scriptEditor, _status,
-            _snippets, saveSnippet, _macroRecord, _macroPlay,
+            _snippets, saveSnippet, _macroRecord, _macroPlay, _autoScroll, _fontSize,
             Quick("whoami"), Quick("ipconfig"), Quick("systeminfo"), Quick("tasklist")
         });
 
@@ -408,9 +426,23 @@ internal sealed class ShellView : UserControl
         }
 
         _status.Text = $"Replaying {_macroLines.Count} command(s)…";
+        var variables = new Dictionary<string, string>();
         foreach (var line in _macroLines.ToArray())
         {
-            await RunLineAsync(line);
+            var lineToRun = line;
+            foreach (System.Text.RegularExpressions.Match match in System.Text.RegularExpressions.Regex.Matches(line, "%\\d"))
+            {
+                var token = match.Value;
+                if (!variables.TryGetValue(token, out var value))
+                {
+                    value = PromptForm.Show(FindForm(), "Macro variable", $"Value for {token}:") ?? "";
+                    variables[token] = value;
+                }
+
+                lineToRun = lineToRun.Replace(token, value);
+            }
+
+            await RunLineAsync(lineToRun);
             await Task.Delay(200);
         }
 
@@ -470,16 +502,59 @@ internal sealed class ShellView : UserControl
 
         using var dialog = new SaveFileDialog
         {
-            Filter = "Text file|*.txt",
-            FileName = $"shell-{DateTime.Now:yyyyMMdd-HHmmss}.txt"
+            Filter = "HTML file|*.html|Text file|*.txt",
+            FileName = $"shell-{DateTime.Now:yyyyMMdd-HHmmss}.html"
         };
         if (dialog.ShowDialog(FindForm()) != DialogResult.OK)
         {
             return;
         }
 
-        File.WriteAllText(dialog.FileName, _output.Text);
+        if (dialog.FilterIndex == 2)
+        {
+            File.WriteAllText(dialog.FileName, _output.Text);
+        }
+        else
+        {
+            File.WriteAllText(dialog.FileName, BuildHtml());
+        }
+
         _status.Text = $"Exported {Path.GetFileName(dialog.FileName)}";
+    }
+
+    /// <summary>Converts the colored output to HTML spans (capped to keep it fast).</summary>
+    private string BuildHtml()
+    {
+        const int maxChars = 100_000;
+        var text = _output.Text;
+        var length = Math.Min(text.Length, maxChars);
+        var builder = new System.Text.StringBuilder(
+            "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Argus shell</title></head>" +
+            "<body style=\"background:#111;color:#ddd\"><pre style=\"font-family:Consolas,monospace;font-size:13px\">");
+        var index = 0;
+        while (index < length)
+        {
+            _output.Select(index, 1);
+            var color = _output.SelectionColor;
+            var start = index;
+            while (index < length)
+            {
+                _output.Select(index, 1);
+                if (_output.SelectionColor != color)
+                {
+                    break;
+                }
+
+                index++;
+            }
+
+            var run = System.Net.WebUtility.HtmlEncode(text[start..index]);
+            builder.Append($"<span style=\"color:#{color.R:X2}{color.G:X2}{color.B:X2}\">{run}</span>");
+        }
+
+        builder.Append("</pre></body></html>");
+        _output.Select(0, 0);
+        return builder.ToString();
     }
 
     private void OnAgentEvent(Message message)
@@ -558,7 +633,10 @@ internal sealed class ShellView : UserControl
 
         AppendSegment(text[offset..], color);
         _output.SelectionColor = _output.ForeColor;
-        _output.ScrollToCaret();
+        if (_autoScroll.Checked)
+        {
+            _output.ScrollToCaret();
+        }
     }
 
     private void AppendSegment(string segment, Color color)

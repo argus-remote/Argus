@@ -116,6 +116,16 @@ public sealed record MemoryRegionDto(string BaseAddress, long Size, string State
 
 public sealed record MemoryMapDto(MemoryRegionDto[] Regions);
 
+public sealed record ThreadDto(int Id, string State, string WaitReason, string Priority, long CpuMs);
+
+public sealed record ThreadListDto(ThreadDto[] Threads);
+
+public sealed record SignatureDto(bool Signed, string Signer);
+
+public sealed record AffinityRequest(int Pid, long Mask);
+
+public sealed record AffinityDto(long Mask);
+
 public sealed record ServiceEntryDto(string Name, string DisplayName, string Status, string StartupType, int ProcessId);
 
 public sealed record ServiceListDto(ServiceEntryDto[] Services);
@@ -190,13 +200,15 @@ public sealed record UserActiveRequest(string Name, bool Active);
 
 public sealed record UserAdminRequest(string Name, bool IsAdmin);
 
+public sealed record UserRenameRequest(string Name, string NewName);
+
 public sealed record ScheduledTaskDto(string Name, string Status, string RunAs, string Action);
 
 public sealed record ScheduledTaskListDto(ScheduledTaskDto[] Tasks);
 
 public sealed record ScheduledTaskCreateRequest(string Name, string Command, string Schedule, string Time);
 
-public sealed record EventLogRequest(string Log, int Count);
+public sealed record EventLogRequest(string Log, int Count, bool RecentErrors = false);
 
 public sealed record EventLogEntryDto(string Time, string Level, string Source, string Message);
 
@@ -210,6 +222,8 @@ public sealed record LocalGroupDto(string Name, string Description, string[] Mem
 
 public sealed record LocalGroupListDto(LocalGroupDto[] Groups);
 
+public sealed record GroupMemberRequest(string Group, string Account, bool Add);
+
 public sealed record DriverDto(string Name, string DisplayName, string StartMode, string ImagePath);
 
 public sealed record DriverListDto(DriverDto[] Drivers);
@@ -221,6 +235,18 @@ public sealed record FirewallSetRequest(bool Domain, bool Private, bool Public);
 public sealed record FirewallRuleDto(string Name, string Direction, string Action, bool Enabled, string Application, string LocalPorts, string Protocol);
 
 public sealed record FirewallRuleListDto(FirewallRuleDto[] Rules);
+
+public sealed record FirewallRuleSetRequest(string Name, bool Enabled);
+
+public sealed record PrinterDefaultRequest(string Name);
+
+public sealed record PrintJobDto(int Id, string Document, string Owner, int Pages, string Status);
+
+public sealed record PrintJobListDto(PrintJobDto[] Jobs);
+
+public sealed record PrintJobCancelRequest(int Id);
+
+public sealed record DiskSpeedDto(double WriteMbps, double ReadMbps, long Bytes);
 
 public sealed record RdpStateDto(bool Enabled);
 
@@ -238,7 +264,7 @@ public sealed record CleanupResultDto(long FilesDeleted, long BytesFreed);
 
 public sealed record SessionIdRequest(int Id);
 
-public sealed record LicenseInfoDto(string ProductName, string Edition, string DisplayVersion, string Build, string Owner);
+public sealed record LicenseInfoDto(string ProductName, string Edition, string DisplayVersion, string Build, string Owner, int LicenseStatus = 0, string PartialKey = "", bool RebootPending = false);
 
 public sealed record MsiInstallRequest(string Path);
 
@@ -247,6 +273,8 @@ public sealed record GrepMatchDto(string Path, int Line, string Text);
 public sealed record GrepResultDto(GrepMatchDto[] Matches, bool Truncated);
 
 public sealed record EnvSetRequest(string Scope, string Name, string Value);
+
+public sealed record EnvDeleteRequest(string Scope, string Name);
 
 public sealed record RegistrySearchRequest(string Hive, string Path, string Pattern, int MaxResults);
 
@@ -263,6 +291,12 @@ public sealed record PageFileSetRequest(string Path, long InitialMb, long MaxMb)
 public sealed record RestorePointRequest(string Description);
 
 public sealed record StartProcessRequest(string Path, string Arguments);
+
+public sealed record TaskChangeRequest(string Name, bool Enabled);
+
+public sealed record HotFixDto(string Id, string Description, string InstalledOn);
+
+public sealed record HotFixListDto(HotFixDto[] Updates);
 
 public sealed record PrinterDto(string Name, string Driver, string Port, string ShareName);
 
@@ -301,3 +335,7 @@ public sealed record FileAclDto(string Path, string Owner, AclEntryDto[] Entries
 public sealed record DiskDto(string Model, string InterfaceType, string MediaType, long SizeBytes, string Status, int Partitions);
 
 public sealed record DiskListDto(DiskDto[] Disks);
+
+public sealed record PartitionDto(string DeviceId, int DiskIndex, int Index, long SizeBytes, string Type);
+
+public sealed record PartitionListDto(PartitionDto[] Partitions);

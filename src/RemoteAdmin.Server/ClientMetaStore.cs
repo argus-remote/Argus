@@ -13,6 +13,9 @@ internal sealed class ClientMeta
     public string Color { get; set; } = "";
 
     public bool Favorite { get; set; }
+
+    /// <summary>Warn when a drive has less free space than this percentage (0 = no alert).</summary>
+    public int DiskAlertPercent { get; set; } = 10;
 }
 
 internal static class ClientMetaStore
@@ -44,22 +47,22 @@ internal static class ClientMetaStore
         lock (Entries)
         {
             return Entries.TryGetValue(machine, out var meta)
-                ? new ClientMeta { Note = meta.Note, Tag = meta.Tag, Color = meta.Color, Favorite = meta.Favorite }
+                ? new ClientMeta { Note = meta.Note, Tag = meta.Tag, Color = meta.Color, Favorite = meta.Favorite, DiskAlertPercent = meta.DiskAlertPercent }
                 : new ClientMeta();
         }
     }
 
-    public static void Set(string machine, string note, string tag, string color = "", bool favorite = false)
+    public static void Set(string machine, ClientMeta meta)
     {
         lock (Entries)
         {
-            if (note.Length == 0 && tag.Length == 0 && color.Length == 0 && !favorite)
+            if (meta.Note.Length == 0 && meta.Tag.Length == 0 && meta.Color.Length == 0 && !meta.Favorite && meta.DiskAlertPercent == 10)
             {
                 Entries.Remove(machine);
             }
             else
             {
-                Entries[machine] = new ClientMeta { Note = note, Tag = tag, Color = color, Favorite = favorite };
+                Entries[machine] = meta;
             }
 
             try

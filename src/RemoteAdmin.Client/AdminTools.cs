@@ -118,6 +118,20 @@ internal static class AdminTools
         return new { };
     }
 
+    public static object RenameUser(UserRenameRequest request)
+    {
+        RequireElevated();
+        if (string.IsNullOrWhiteSpace(request.NewName))
+        {
+            throw new ArgumentException("A new name is required.");
+        }
+
+        using var user = OpenUser(request.Name);
+        user.Rename(request.NewName.Trim());
+        user.CommitChanges();
+        return new { };
+    }
+
     public static object SetUserActive(UserActiveRequest request)
     {
         RequireElevated();
@@ -230,9 +244,23 @@ internal static class AdminTools
 
         using var log = new EventLog(logName);
         var entries = new List<EventLogEntryDto>();
+        var cutoff = DateTime.Now.AddHours(-24);
         for (var index = log.Entries.Count - 1; index >= 0 && entries.Count < count; index--)
         {
             var entry = log.Entries[index];
+            if (request.RecentErrors)
+            {
+                if (entry.TimeGenerated < cutoff)
+                {
+                    break;
+                }
+
+                if (entry.EntryType is not (EventLogEntryType.Error or EventLogEntryType.Warning or EventLogEntryType.FailureAudit))
+                {
+                    continue;
+                }
+            }
+
             entries.Add(new EventLogEntryDto(
                 entry.TimeGenerated.ToString("yyyy-MM-dd HH:mm:ss"),
                 entry.EntryType.ToString(),
@@ -244,6 +272,24 @@ internal static class AdminTools
     }
 
     // ---------------------------------------------------------------- local groups
+
+    /// <summary>Adds or removes a local account from a local group.</summary>
+    public static object ChangeGroupMember(GroupMemberRequest request)
+    {
+        RequireElevated();
+        using var group = new DirectoryEntry("WinNT://" + Environment.MachineName + "/" + request.Group + ",group");
+        using var account = OpenUser(request.Account);
+        if (request.Add)
+        {
+            group.Invoke("Add", account.Path);
+        }
+        else
+        {
+            group.Invoke("Remove", account.Path);
+        }
+
+        return new { };
+    }
 
     public static LocalGroupListDto ListGroups()
     {
@@ -352,8 +398,136 @@ internal static class AdminTools
         return new { };
     }
 
-    public static FirewallRuleListDto FirewallRules()
+    /// <summary>Enables or disables every firewall rule with the given name.</summary>
+    public static object SetFirewallRule(FirewallRuleSetRequest request)
     {
+        RequireElevated();
+        dynamic policy = FirewallPolicy();
+        var updated = 0;
+        foreach (dynamic rule in (System.Collections.IEnumerable)policy.Rules)
+        {
+            try
+            {
+                string name = rule.Name;
+                if (string.Equals(name, request.Name, StringComparison.OrdinalIgnoreCase))
+                {
+                    rule.Enabled = request.Enabled;
+                    updated++;
+                }
+            }
+            catch
+            {
+                // Not every rule is writable.
+            }
+        }
+
+        if (updated == 0)
+        {
+            throw new InvalidOperationException($"No firewall rule named '{request.Name}'.");
+        }
+
+        return new { };
+    }
+
+    public static PrintJobListDto ListPrintJobs()
+    {
+        var jobs = new List<PrintJobDto>();
+        using var searcher = new System.Management.ManagementObjectSearcher(
+            "SELECT JobId, Document, Owner, TotalPages, JobStatus FROM Win32_PrintJob");
+        foreach (System.Management.ManagementObject job in searcher.Get())
+        {
+            using (job)
+            {
+                jobs.Add(new PrintJobDto(
+                    Convert.ToInt32(job["JobId"] ?? 0),
+                    job["Document"]?.ToString() ?? "",
+                    job["Owner"]?.ToString() ?? "",
+                    Convert.ToInt32(job["TotalPages"] ?? 0),
+                    job["JobStatus"]?.ToString() ?? ""));
+            }
+        }
+
+        return new PrintJobListDto(jobs.ToArray());
+    }
+
+    public static object CancelPrintJob(PrintJobCancelRequest request)
+    {
+        using var searcher = new System.Management.ManagementObjectSearcher(
+            $"SELECT * FROM Win32_PrintJob WHERE JobId = {request.Id}");
+        foreach (System.Management.ManagementObject job in searcher.Get())
+        {
+            using (job)
+            {
+                job.Delete();
+                return new { };
+            }
+        }
+
+        throw new InvalidOperationException($"Print job {request.Id} not found.");
+    }
+
+    /// <summary>Quick disk throughput test: writes then reads a 64 MB temp file.</summary>
+    public static DiskSpeedDto DiskSpeed()
+    {
+        const int size = 64 * 1024 * 1024;
+        var path = Path.Combine(Path.GetTempPath(), $"argus-speed-{Guid.NewGuid():N}.bin");
+        try
+        {
+            var buffer = new byte[1024 * 1024];
+            Random.Shared.NextBytes(buffer);
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            using (var stream = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, buffer.Length))
+            {
+                for (var i = 0; i < size / buffer.Length; i++)
+                {
+                    stream.Write(buffer, 0, buffer.Length);
+                }
+            }
+
+            watch.Stop();
+            var write = size / 1024.0 / 1024.0 / Math.Max(0.001, watch.Elapsed.TotalSeconds);
+
+            watch.Restart();
+            using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None, buffer.Length))
+            {
+                while (stream.Read(buffer, 0, buffer.Length) > 0)
+                {
+                }
+            }
+
+            watch.Stop();
+            var read = size / 1024.0 / 1024.0 / Math.Max(0.001, watch.Elapsed.TotalSeconds);
+            return new DiskSpeedDto(Math.Round(write, 1), Math.Round(read, 1), size);
+        }
+        finally
+        {
+            try
+            {
+                File.Delete(path);
+            }
+            catch
+            {
+                // Temp cleanup is best effort.
+            }
+        }
+    }
+
+    public static object SetDefaultPrinter(PrinterDefaultRequest request)    {
+        using var searcher = new System.Management.ManagementObjectSearcher(
+            "SELECT * FROM Win32_Printer WHERE Name = '" + request.Name.Replace("\\", "\\\\").Replace("'", "\\'") + "'");
+        foreach (System.Management.ManagementObject printer in searcher.Get())
+        {
+            using (printer)
+            {
+                printer.InvokeMethod("SetDefaultPrinter", null, null);
+                return new { };
+            }
+        }
+
+        throw new InvalidOperationException($"Printer not found: {request.Name}");
+    }
+
+    public static FirewallRuleListDto FirewallRules()    {
         dynamic policy = FirewallPolicy();
         var rules = new List<FirewallRuleDto>();
         foreach (dynamic rule in (System.Collections.IEnumerable)policy.Rules)
@@ -1073,6 +1247,17 @@ internal static class AdminTools
         return new { };
     }
 
+    /// <summary>Deletes a persistent environment variable (Machine or User scope).</summary>
+    public static object DeleteEnvironment(EnvDeleteRequest request)
+    {
+        RequireElevated();
+        using var key = string.Equals(request.Scope, "Machine", StringComparison.OrdinalIgnoreCase)
+            ? Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Session Manager\Environment", true)
+            : Microsoft.Win32.Registry.CurrentUser.OpenSubKey("Environment", true);
+        key?.DeleteValue(request.Name.Trim(), false);
+        return new { };
+    }
+
     // ---------------------------------------------------------------- sessions / license / msi
 
     public static object LogoffSession(SessionIdRequest request)
@@ -1085,12 +1270,63 @@ internal static class AdminTools
     {
         using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion")
                         ?? throw new InvalidOperationException("Windows version key not found");
+        var status = 0;
+        var partialKey = "";
+        try
+        {
+            using var searcher = new System.Management.ManagementObjectSearcher(
+                @"root\cimv2",
+                "SELECT LicenseStatus, PartialProductKey FROM SoftwareLicensingProduct WHERE PartialProductKey IS NOT NULL");
+            foreach (System.Management.ManagementObject product in searcher.Get())
+            {
+                using (product)
+                {
+                    status = Convert.ToInt32(product["LicenseStatus"] ?? 0);
+                    partialKey = product["PartialProductKey"]?.ToString() ?? "";
+                    break;
+                }
+            }
+        }
+        catch
+        {
+            // Licensing WMI is best effort.
+        }
+
         return new LicenseInfoDto(
             key.GetValue("ProductName")?.ToString() ?? "",
             key.GetValue("EditionID")?.ToString() ?? "",
             key.GetValue("DisplayVersion")?.ToString() ?? "",
             key.GetValue("CurrentBuildNumber")?.ToString() ?? "",
-            key.GetValue("RegisteredOwner")?.ToString() ?? "");
+            key.GetValue("RegisteredOwner")?.ToString() ?? "",
+            status,
+            partialKey,
+            RebootPending());
+    }
+
+    /// <summary>True when Windows has pending updates that need a restart.</summary>
+    private static bool RebootPending()
+    {
+        try
+        {
+            using var cbs = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending");
+            if (cbs is not null)
+            {
+                return true;
+            }
+
+            using var wu = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired");
+            if (wu is not null)
+            {
+                return true;
+            }
+
+            using var sm = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Session Manager");
+            return sm?.GetValue("PendingFileRenameOperations") is not null;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     /// <summary>Runs an MSI package that is already on the target, silently.</summary>
@@ -1173,6 +1409,41 @@ internal static class AdminTools
             code);
     }
 
+    // ---------------------------------------------------------------- network / tasks / updates
+
+    public static AdminShellResultDto RenewNetwork()
+    {
+        var renew = RunCapture("ipconfig.exe", "/renew");
+        var flush = RunCapture("ipconfig.exe", "/flushdns");
+        return new AdminShellResultDto((renew.Output + Environment.NewLine + flush.Output).Trim(), renew.ExitCode);
+    }
+
+    public static object ChangeTask(TaskChangeRequest request)
+    {
+        RequireElevated();
+        Run("schtasks.exe", $"/change /tn \"{request.Name}\" {(request.Enabled ? "/enable" : "/disable")}");
+        return new { };
+    }
+
+    public static HotFixListDto UpdatesHistory()
+    {
+        var updates = new List<HotFixDto>();
+        using var searcher = new System.Management.ManagementObjectSearcher(
+            "SELECT HotFixID, Description, InstalledOn FROM Win32_QuickFixEngineering");
+        foreach (System.Management.ManagementObject update in searcher.Get())
+        {
+            using (update)
+            {
+                updates.Add(new HotFixDto(
+                    update["HotFixID"]?.ToString() ?? "",
+                    update["Description"]?.ToString() ?? "",
+                    update["InstalledOn"]?.ToString() ?? ""));
+            }
+        }
+
+        return new HotFixListDto(updates.OrderByDescending(update => update.Id, StringComparer.OrdinalIgnoreCase).ToArray());
+    }
+
     // ---------------------------------------------------------------- start process
 
     public static ProcessRunDto StartProcess(StartProcessRequest request)
@@ -1188,6 +1459,32 @@ internal static class AdminTools
         };
         using var process = Process.Start(startInfo) ?? throw new InvalidOperationException("Could not start the process");
         return new ProcessRunDto(process.Id, request.Path);
+    }
+
+    // ---------------------------------------------------------------- partitions
+
+    public static PartitionListDto ListPartitions()
+    {
+        var partitions = new List<PartitionDto>();
+        using var searcher = new System.Management.ManagementObjectSearcher(
+            "SELECT DeviceID, DiskIndex, Index, Size, Type FROM Win32_DiskPartition");
+        foreach (System.Management.ManagementObject partition in searcher.Get())
+        {
+            using (partition)
+            {
+                partitions.Add(new PartitionDto(
+                    partition["DeviceID"]?.ToString() ?? "",
+                    Convert.ToInt32(partition["DiskIndex"] ?? 0),
+                    Convert.ToInt32(partition["Index"] ?? 0),
+                    Convert.ToInt64(partition["Size"] ?? 0L),
+                    partition["Type"]?.ToString() ?? ""));
+            }
+        }
+
+        return new PartitionListDto(partitions
+            .OrderBy(partition => partition.DiskIndex)
+            .ThenBy(partition => partition.Index)
+            .ToArray());
     }
 
     // ---------------------------------------------------------------- admin shell

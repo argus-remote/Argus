@@ -55,7 +55,7 @@ End If
 
 @@HIDE_EXTRA@@@@AUTOSTART@@
 
-@@START_DELAY@@shell.Run """" & wscriptExe & """" & " " & """" & keepAlive & """", 0, False
+@@WAIT_NETWORK@@@@START_DELAY@@shell.Run """" & wscriptExe & """" & " " & """" & keepAlive & """", 0, False
 
 WScript.Echo "RemoteAdmin Client installe dans : " & target & vbCrLf & "Il demarre automatiquement a chaque ouverture de session."
 

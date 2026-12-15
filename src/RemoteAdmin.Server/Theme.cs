@@ -21,6 +21,21 @@ internal static class Theme
 
     public static void SetDark(bool dark) => IsDark = dark;
 
+    /// <summary>Reads the Windows "apps" theme (dark when AppsUseLightTheme is 0).</summary>
+    public static bool IsSystemDark()
+    {
+        try
+        {
+            using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+                @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+            return Convert.ToInt32(key?.GetValue("AppsUseLightTheme") ?? 0) == 0;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
     public static void Toggle() => IsDark = !IsDark;
 
     public static void Apply(Control root)

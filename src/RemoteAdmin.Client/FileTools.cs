@@ -233,8 +233,7 @@ internal static class FileTools
         }
     }
 
-    private const uint FoDelete = 0x0003;
-    private const ushort FofSilent = 0x0004;
+    private const uint FoDelete = 0x0003;    private const ushort FofSilent = 0x0004;
     private const ushort FofNoConfirmation = 0x0010;
     private const ushort FofAllowUndo = 0x0040;
     private const ushort FofNoErrorUi = 0x0400;

@@ -28,6 +28,12 @@ public sealed class ClientBuilderForm : Form
     private readonly TextBox _fingerprint = new();
     private readonly TextBox _psk = new();
     private readonly TextBox _clientProxy = new();
+    private readonly TextBox _archiveName = new();
+    private readonly CheckBox _versionInName = new();
+    private readonly CheckBox _dryRun = new();
+    private readonly CheckBox _verboseLog = new();
+    private readonly CheckBox _waitForNetwork = new();
+    private readonly ComboBox _agentPriority = new();
 
     // Publication
     private readonly TextBox _project = new();
@@ -152,6 +158,7 @@ public sealed class ClientBuilderForm : Form
         Theme.Apply(this);
         LoadState();
         RefreshProfileList();
+        LogBuildHistory();
         FormClosing += (_, _) => SaveState();
         ShowSection(0);
     }
@@ -429,6 +436,40 @@ public sealed class ClientBuilderForm : Form
         page.Controls.Add(_runAfter);
 
         page.Controls.Add(Hint("Publishing needs the .NET 8 SDK and the client sources; copy mode works with an existing build output.", 14, 290, 560));
+
+        page.Controls.Add(Caption("Archive name (empty = output folder name)", 14, 330));
+        _archiveName.Location = new Point(14, 348);
+        _archiveName.Width = 300;
+        page.Controls.Add(_archiveName);
+
+        _versionInName.Text = "Include the version in the archive name";
+        _versionInName.Location = new Point(14, 374);
+        _versionInName.AutoSize = true;
+        page.Controls.Add(_versionInName);
+
+        _dryRun.Text = "Dry run (validate and show the plan, write nothing)";
+        _dryRun.Location = new Point(14, 396);
+        _dryRun.AutoSize = true;
+        page.Controls.Add(_dryRun);
+
+        _verboseLog.Text = "Verbose publish log";
+        _verboseLog.Location = new Point(14, 418);
+        _verboseLog.AutoSize = true;
+        page.Controls.Add(_verboseLog);
+
+        _waitForNetwork.Text = "Wait for network before start";
+        _waitForNetwork.Location = new Point(200, 418);
+        _waitForNetwork.AutoSize = true;
+        page.Controls.Add(_waitForNetwork);
+
+        page.Controls.Add(Caption("Agent priority", 300, 396));
+        _agentPriority.Location = new Point(300, 414);
+        _agentPriority.Width = 100;
+        _agentPriority.DropDownStyle = ComboBoxStyle.DropDownList;
+        _agentPriority.Items.AddRange(new object[] { "Normal", "BelowNormal", "Idle" });
+        _agentPriority.SelectedIndex = 0;
+        page.Controls.Add(_agentPriority);
+
         return page;
     }
 
@@ -665,6 +706,10 @@ public sealed class ClientBuilderForm : Form
         deleteProfile.Click += (_, _) => DeleteProfile();
         page.Controls.Add(deleteProfile);
 
+        var duplicateProfile = new Button { Text = "Dup", Location = new Point(524, 398), Size = new Size(40, 26) };
+        duplicateProfile.Click += (_, _) => DuplicateProfile();
+        page.Controls.Add(duplicateProfile);
+
         var verifyOutput = new Button { Text = "Verify output", Location = new Point(350, 398), Size = new Size(85, 26) };
         verifyOutput.Click += (_, _) => VerifyOutput();
         page.Controls.Add(verifyOutput);
@@ -808,6 +853,23 @@ public sealed class ClientBuilderForm : Form
         Log($"Profil importé : {name}");
     }
 
+    private void DuplicateProfile()
+    {
+        var name = _profile.Text.Trim();
+        var path = Path.Combine(ProfilesDirectory, name + ".json");
+        if (name.Length == 0 || !File.Exists(path))
+        {
+            Log("Aucun profil à dupliquer (sélectionne-en un).");
+            return;
+        }
+
+        var copyName = name + " (copie)";
+        File.Copy(path, Path.Combine(ProfilesDirectory, copyName + ".json"), true);
+        RefreshProfileList();
+        _profile.Text = copyName;
+        Log($"Profil dupliqué : {copyName}");
+    }
+
     private void DeleteProfile()    {
         var name = _profile.Text.Trim();
         var path = Path.Combine(ProfilesDirectory, name + ".json");
@@ -859,50 +921,50 @@ public sealed class ClientBuilderForm : Form
         _summary.Text = plan;
     }
 
-    /// <summary>Quick TCP check of the first configured host (or the input) before building.</summary>
+    /// <summary>Quick TCP check of every configured host before building.</summary>
     private async Task TestConnectionAsync()
     {
-        var entry = _hosts.SelectedItem?.ToString()
-                    ?? _hosts.Items.Cast<object>().FirstOrDefault()?.ToString();
-        if (string.IsNullOrEmpty(entry))
+        var hosts = _hosts.Items.Cast<object>().Select(item => item.ToString() ?? "").Where(host => host.Length > 0).ToList();
+        if (hosts.Count == 0 && _hostInput.Text.Trim().Length > 0)
         {
-            entry = _hostInput.Text.Trim();
-            if (entry.Length == 0)
-            {
-                Log("Test : aucun hôte configuré.");
-                return;
-            }
-
-            if (!entry.StartsWith("ws://", StringComparison.OrdinalIgnoreCase)
-                && !entry.StartsWith("wss://", StringComparison.OrdinalIgnoreCase))
-            {
-                entry = EndpointParser.Format(entry, (int)_port.Value);
-            }
+            var entry = _hostInput.Text.Trim();
+            hosts.Add(entry.StartsWith("ws://", StringComparison.OrdinalIgnoreCase) || entry.StartsWith("wss://", StringComparison.OrdinalIgnoreCase)
+                ? entry
+                : EndpointParser.Format(entry, (int)_port.Value));
         }
 
-        try
+        if (hosts.Count == 0)
         {
-            using var client = new System.Net.Sockets.TcpClient();
-            if ((entry.StartsWith("ws://", StringComparison.OrdinalIgnoreCase)
-                 || entry.StartsWith("wss://", StringComparison.OrdinalIgnoreCase))
-                && Uri.TryCreate(entry, UriKind.Absolute, out var uri))
-            {
-                await client.ConnectAsync(uri.Host, uri.Port).WaitAsync(TimeSpan.FromSeconds(5));
-                Log($"Test {entry} : port {uri.Port} joignable.");
-            }
-            else if (EndpointParser.TryParse(entry, out var host, out var port))
-            {
-                await client.ConnectAsync(host, port).WaitAsync(TimeSpan.FromSeconds(5));
-                Log($"Test {entry} : port {port} joignable.");
-            }
-            else
-            {
-                Log($"Test : adresse invalide '{entry}'.");
-            }
+            Log("Test : aucun hôte configuré.");
+            return;
         }
-        catch (Exception exception)
+
+        foreach (var host in hosts)
         {
-            Log($"Test {entry} : ECHEC ({exception.Message})");
+            try
+            {
+                using var client = new System.Net.Sockets.TcpClient();
+                if ((host.StartsWith("ws://", StringComparison.OrdinalIgnoreCase)
+                     || host.StartsWith("wss://", StringComparison.OrdinalIgnoreCase))
+                    && Uri.TryCreate(host, UriKind.Absolute, out var uri))
+                {
+                    await client.ConnectAsync(uri.Host, uri.Port).WaitAsync(TimeSpan.FromSeconds(5));
+                    Log($"Test {host} : port {uri.Port} joignable.");
+                }
+                else if (EndpointParser.TryParse(host, out var hostName, out var port))
+                {
+                    await client.ConnectAsync(hostName, port).WaitAsync(TimeSpan.FromSeconds(5));
+                    Log($"Test {host} : port {port} joignable.");
+                }
+                else
+                {
+                    Log($"Test : adresse invalide '{host}'.");
+                }
+            }
+            catch (Exception exception)
+            {
+                Log($"Test {host} : ECHEC ({exception.Message})");
+            }
         }
     }
 
@@ -971,6 +1033,23 @@ public sealed class ClientBuilderForm : Form
                 throw new InvalidOperationException("Choisissez un dossier de sortie.");
             }
 
+            foreach (var warning in ValidateInputs(output))
+            {
+                Log("⚠ " + warning);
+            }
+
+            if (_dryRun.Checked)
+            {
+                Log("Mode simulation : rien n'est écrit.");
+                Log($"Mode      : {_mode.SelectedItem}");
+                Log($"Sortie    : {output}");
+                Log($"Cible     : {InstallBaseVariable()}\\{InstallSubdirectoryValue}\\{InstallExeNameValue}");
+                Log($"Hôtes     : {string.Join(", ", _hosts.Items.Cast<object>().Select(item => item.ToString()))}");
+                Log($"client.json :{Environment.NewLine}{BuildConfigJson()}");
+                Log("Terminé (simulation).");
+                return;
+            }
+
             Directory.CreateDirectory(output);
             Log($"Sortie : {output}");
 
@@ -1026,6 +1105,7 @@ public sealed class ClientBuilderForm : Form
 
             Log("Terminé.");
             WriteBuildReport(output);
+            RecordBuild(output);
         }
         catch (Exception exception)
         {
@@ -1034,6 +1114,75 @@ public sealed class ClientBuilderForm : Form
         finally
         {
             _build.Enabled = true;
+        }
+    }
+
+    /// <summary>Non-blocking warnings shown before a build.</summary>
+    private IEnumerable<string> ValidateInputs(string output)
+    {
+        if (_iconPath.Text.Trim().Length > 0 && !File.Exists(_iconPath.Text.Trim()))
+        {
+            yield return $"Icon not found: {_iconPath.Text.Trim()}";
+        }
+
+        if (_signingCertificate.Text.Trim().Length > 0 && !File.Exists(_signingCertificate.Text.Trim()))
+        {
+            yield return $"Signing certificate not found: {_signingCertificate.Text.Trim()}";
+        }
+
+        if (_signingCertificate.Text.Trim().Length > 0 && _signingPassword.Text.Length == 0)
+        {
+            yield return "Signing certificate set but no password: signing will fail.";
+        }
+
+        if (_installProgramFiles.Checked || _installSystem.Checked)
+        {
+            yield return "The install target is protected: installing will require an UAC prompt on the target.";
+        }
+
+        if (!Directory.Exists(output))
+        {
+            yield return $"Output folder does not exist yet: {output} (it will be created).";
+        }
+
+        if (_psk.Text.Trim().Length == 0)
+        {
+            yield return "No PSK set: anyone reaching the listener can try to connect.";
+        }
+    }
+
+    /// <summary>Appends the build to builder-history.txt next to server.json.</summary>
+    private void RecordBuild(string output)
+    {
+        try
+        {
+            var line = $"{DateTime.Now:O}\t{_mode.SelectedItem}\t{output}{Environment.NewLine}";
+            File.AppendAllText(Path.Combine(AppContext.BaseDirectory, "builder-history.txt"), line);
+        }
+        catch
+        {
+            // History is best effort.
+        }
+    }
+
+    private void LogBuildHistory()
+    {
+        try
+        {
+            var path = Path.Combine(AppContext.BaseDirectory, "builder-history.txt");
+            if (!File.Exists(path))
+            {
+                return;
+            }
+
+            foreach (var line in File.ReadLines(path).Reverse().Take(3))
+            {
+                Log("Dernier build : " + line.Replace("\t", " · "));
+            }
+        }
+        catch
+        {
+            // History is best effort.
         }
     }
 
@@ -1071,6 +1220,12 @@ public sealed class ClientBuilderForm : Form
         foreach (var (property, value) in AssemblyProperties())
         {
             startInfo.ArgumentList.Add($"-p:{property}={value}");
+        }
+
+        if (_verboseLog.Checked)
+        {
+            startInfo.ArgumentList.Add("-v");
+            startInfo.ArgumentList.Add("n");
         }
 
         if (_singleFile.Checked)
@@ -1254,6 +1409,11 @@ public sealed class ClientBuilderForm : Form
         if (_clientProxy.Text.Trim().Length > 0)
         {
             config["proxy"] = _clientProxy.Text.Trim();
+        }
+
+        if (_agentPriority.SelectedIndex > 0)
+        {
+            config["priority"] = _agentPriority.SelectedItem?.ToString();
         }
 
         if (_name.Text.Trim().Length > 0)
@@ -1520,6 +1680,9 @@ public sealed class ClientBuilderForm : Form
         .Replace("@@EXE@@", InstallExeNameValue)
         .Replace("@@SHORTCUT@@", StartupShortcutNameValue)
         .Replace("@@START_DELAY@@", _startDelay.Value > 0 ? $"WScript.Sleep {(_startDelay.Value * 1000):0}" : "")
+        .Replace("@@WAIT_NETWORK@@", _waitForNetwork.Checked
+            ? "Dim netTries\nnetTries = 0\nDo While netTries < 30\n    If shell.Run(\"ping -n 1 -w 1000 8.8.8.8\", 0, True) = 0 Then Exit Do\n    WScript.Sleep 2000\n    netTries = netTries + 1\nLoop"
+            : "")
         .Replace("@@AUTOSTART@@", BuildAutostartBlock())
         .Replace("\n", "\r\n");
 
@@ -1603,7 +1766,19 @@ public sealed class ClientBuilderForm : Form
 
     private void CreateZip(string output)
     {
-        var zipPath = output.TrimEnd(Path.DirectorySeparatorChar) + ".zip";
+        var trimmed = output.TrimEnd(Path.DirectorySeparatorChar);
+        var name = _archiveName.Text.Trim();
+        if (name.Length == 0)
+        {
+            name = Path.GetFileName(trimmed);
+        }
+
+        if (_versionInName.Checked && _fileVersion.Text.Trim().Length > 0)
+        {
+            name += "-" + _fileVersion.Text.Trim();
+        }
+
+        var zipPath = Path.Combine(Path.GetDirectoryName(trimmed) ?? trimmed, name + ".zip");
         if (File.Exists(zipPath))
         {
             File.Delete(zipPath);
@@ -1675,6 +1850,12 @@ public sealed class ClientBuilderForm : Form
         public int AutostartMethod { get; set; }
         public string? Proxy { get; set; }
         public int StartDelay { get; set; }
+        public string? ArchiveName { get; set; }
+        public bool VersionInName { get; set; }
+        public bool DryRun { get; set; }
+        public bool VerboseLog { get; set; }
+        public bool WaitForNetwork { get; set; }
+        public int AgentPriority { get; set; }
         public string? ProductName { get; set; }
         public string? Description { get; set; }
         public string? Company { get; set; }
@@ -1756,6 +1937,12 @@ public sealed class ClientBuilderForm : Form
             _startupFolderRadio.Checked = state.AutostartMethod != 1;
             _clientProxy.Text = state.Proxy ?? "";
             _startDelay.Value = Math.Clamp(state.StartDelay, 0, 3600);
+            _archiveName.Text = state.ArchiveName ?? "";
+            _versionInName.Checked = state.VersionInName;
+            _dryRun.Checked = state.DryRun;
+            _verboseLog.Checked = state.VerboseLog;
+            _waitForNetwork.Checked = state.WaitForNetwork;
+            _agentPriority.SelectedIndex = Math.Clamp(state.AgentPriority, 0, _agentPriority.Items.Count - 1);
             _productName.Text = state.ProductName ?? "";
             _description.Text = state.Description ?? "";
             _company.Text = state.Company ?? "";
@@ -1804,6 +1991,12 @@ public sealed class ClientBuilderForm : Form
                 AutostartMethod = _runKeyRadio.Checked ? 1 : 0,
                 Proxy = _clientProxy.Text,
                 StartDelay = (int)_startDelay.Value,
+                ArchiveName = _archiveName.Text,
+                VersionInName = _versionInName.Checked,
+                DryRun = _dryRun.Checked,
+                VerboseLog = _verboseLog.Checked,
+                WaitForNetwork = _waitForNetwork.Checked,
+                AgentPriority = _agentPriority.SelectedIndex,
                 ProductName = _productName.Text,
                 Description = _description.Text,
                 Company = _company.Text,

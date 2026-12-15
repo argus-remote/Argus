@@ -7,5 +7,3 @@ dist/
 server.pfx
 server.json
 client.json
-*.msi
-*.wixpdb

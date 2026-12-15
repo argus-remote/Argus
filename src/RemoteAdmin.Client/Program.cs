@@ -48,6 +48,17 @@ internal static class Program
         Console.Title = "RemoteAdmin Client";
         var config = AgentConfig.Load(args);
         config.ProtectSecrets();
+        if (!string.IsNullOrWhiteSpace(config.Priority))
+        {
+            try
+            {
+                Process.GetCurrentProcess().PriorityClass = Enum.Parse<ProcessPriorityClass>(config.Priority, true);
+            }
+            catch
+            {
+                // Invalid priority: keep the default.
+            }
+        }
 
         Mutex? singleInstance = null;
         if (!string.IsNullOrWhiteSpace(config.Mutex))
@@ -64,6 +75,11 @@ internal static class Program
         try
         {
             var endpoints = config.GetEndpoints();
+            if (config.ShuffleHosts && endpoints.Length > 1)
+            {
+                endpoints = endpoints.OrderBy(_ => Random.Shared.Next()).ToArray();
+            }
+
             if (endpoints.Length == 0)
             {
                 Console.WriteLine("[-] No server endpoint configured.");

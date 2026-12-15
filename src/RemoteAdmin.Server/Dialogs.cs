@@ -136,6 +136,11 @@ internal sealed class SettingsForm : Form
     private readonly ListBox _revokedClients = new();
     private readonly TextBox _totpSecret = new();
     private readonly CheckBox _removeTotp = new();
+    private readonly CheckBox _followSystemTheme = new();
+    private readonly CheckBox _tls13Only = new();
+    private readonly ComboBox _tabPosition = new();
+    private readonly TextBox _syslogServer = new();
+    private List<string> _backupCodeHashes;
     private readonly string? _initialTotpSecret;
     private readonly Label _certificateInfo = new();
     private readonly ListBox _allowedClients = new();
@@ -147,6 +152,7 @@ internal sealed class SettingsForm : Form
     {
         _initialPasswordHash = config.DashboardPasswordHash;
         _initialTotpSecret = config.DashboardTotpSecret;
+        _backupCodeHashes = config.TotpBackupCodeHashes.ToList();
         _accentColor = config.AccentColor;
         Text = "Server settings";
         FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -154,7 +160,7 @@ internal sealed class SettingsForm : Form
         MinimizeBox = false;
         MaximizeBox = false;
         ShowInTaskbar = false;
-        ClientSize = new Size(480, 660);
+        ClientSize = new Size(480, 720);
 
         var portLabel = new Label { Text = "Listening port", Location = new Point(12, 12), AutoSize = true };
         _port.Location = new Point(12, 30);
@@ -334,10 +340,10 @@ internal sealed class SettingsForm : Form
         _totpSecret.Location = new Point(140, 592);
         _totpSecret.Width = 170;
         _totpSecret.Text = _initialTotpSecret ?? "";
-        var generateTotp = new Button { Text = "Generate", Location = new Point(316, 590), Size = new Size(75, 25) };
-        generateTotp.Click += (_, _) =>
+        var generateTotp = new Button { Text = "Generate", Location = new Point(316, 590), Size = new Size(75, 25) };        generateTotp.Click += (_, _) =>
         {
             _totpSecret.Text = Totp.GenerateSecret();
+            _backupCodeHashes = new List<string>();
             _removeTotp.Checked = false;
             MessageBox.Show(
                 this,
@@ -352,10 +358,56 @@ internal sealed class SettingsForm : Form
         _removeTotp.Checked = _initialTotpSecret is null;
         _removeTotp.Enabled = _initialTotpSecret is not null;
 
-        var ok = new Button { Text = "OK", DialogResult = DialogResult.OK, Location = new Point(312, 628), Size = new Size(75, 28) };
-        var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel, Location = new Point(393, 628), Size = new Size(75, 28) };
+        var backupCodes = new Button { Text = "Backup codes", Location = new Point(12, 626), Size = new Size(100, 26) };        backupCodes.Click += (_, _) =>
+        {
+            var codes = Enumerable.Range(0, 10)
+                .Select(_ => Convert.ToHexString(RandomNumberGenerator.GetBytes(4)))
+                .ToArray();
+            _backupCodeHashes = codes
+                .Select(code => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(code))))
+                .ToList();
+            MessageBox.Show(
+                this,
+                "Single-use backup codes (shown once - save them now):\r\n\r\n" + string.Join("\r\n", codes),
+                "Backup codes",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+        };
 
-        Controls.AddRange(new Control[] { portLabel, _port, httpPortLabel, _httpPort, languageLabel, _language, honeypotLabel, _honeypotPort, _accentButton, pskLabel, _psk, generatePsk, _autoStart, _openOnConnect, _startWithWindows, _strictVersions, _readOnly, certificateGroup, clientsGroup, passwordLabel, _newPassword, _removePassword, totpLabel, _totpSecret, generateTotp, _removeTotp, ok, cancel });
+        var ok = new Button { Text = "OK", DialogResult = DialogResult.OK, Location = new Point(312, 688), Size = new Size(75, 28) };
+        var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel, Location = new Point(393, 688), Size = new Size(75, 28) };
+        FormClosing += (_, eventArgs) =>
+        {
+            if (DialogResult == DialogResult.OK && _newPassword.Text.Length is > 0 and < 8)
+            {
+                MessageBox.Show(this, "The dashboard password must be at least 8 characters.", "Password", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                eventArgs.Cancel = true;
+            }
+        };
+
+        _followSystemTheme.Text = "Follow the Windows theme";
+        _followSystemTheme.Location = new Point(12, 622);
+        _followSystemTheme.AutoSize = true;
+        _followSystemTheme.Checked = config.FollowSystemTheme;
+
+        _tls13Only.Text = "TLS 1.3 only";
+        _tls13Only.Location = new Point(200, 622);
+        _tls13Only.AutoSize = true;
+        _tls13Only.Checked = config.Tls13Only;
+
+        Controls.Add(new Label { Text = "Tabs", Location = new Point(12, 658), AutoSize = true });
+        _tabPosition.Location = new Point(60, 655);
+        _tabPosition.Width = 80;
+        _tabPosition.DropDownStyle = ComboBoxStyle.DropDownList;
+        _tabPosition.Items.AddRange(new object[] { "Top", "Bottom", "Left", "Right" });
+        _tabPosition.SelectedIndex = Math.Clamp(config.TabPosition, 0, 3);
+
+        Controls.Add(new Label { Text = "Syslog", Location = new Point(160, 658), AutoSize = true });
+        _syslogServer.Location = new Point(215, 655);
+        _syslogServer.Width = 180;
+        _syslogServer.Text = config.SyslogServer ?? "";
+        _syslogServer.PlaceholderText = "host or host:514";
+        Controls.AddRange(new Control[] { portLabel, _port, httpPortLabel, _httpPort, languageLabel, _language, honeypotLabel, _honeypotPort, _accentButton, pskLabel, _psk, generatePsk, _autoStart, _openOnConnect, _startWithWindows, _strictVersions, _readOnly, certificateGroup, clientsGroup, passwordLabel, _newPassword, _removePassword, totpLabel, _totpSecret, generateTotp, _removeTotp, backupCodes, _followSystemTheme, _tls13Only, _tabPosition, _syslogServer, ok, cancel });
         AcceptButton = ok;
         CancelButton = cancel;
         Theme.Apply(this);
@@ -375,6 +427,8 @@ internal sealed class SettingsForm : Form
                 ? _totpSecret.Text.Trim()
                 : _initialTotpSecret;
 
+    public List<string> TotpBackupCodeHashes => _removeTotp.Checked ? new List<string>() : _backupCodeHashes;
+
     public string? DashboardPasswordHash =>
         _removePassword.Checked
             ? null
@@ -391,6 +445,14 @@ internal sealed class SettingsForm : Form
     public int HoneypotPort => (int)_honeypotPort.Value;
 
     public string? AccentColor => _accentColor;
+
+    public bool FollowSystemTheme => _followSystemTheme.Checked;
+
+    public bool Tls13Only => _tls13Only.Checked;
+
+    public int TabPosition => _tabPosition.SelectedIndex;
+
+    public string? SyslogServer => string.IsNullOrWhiteSpace(_syslogServer.Text) ? null : _syslogServer.Text.Trim();
 
     public bool AutoStart => _autoStart.Checked;
 
@@ -413,9 +475,10 @@ internal sealed class ClientMetaForm : Form
     private readonly TextBox _note = new();
     private readonly Panel _colorPreview = new();
     private readonly CheckBox _favorite = new();
+    private readonly NumericUpDown _diskAlert = new();
     private string _color;
 
-    public ClientMetaForm(string machine, string tag, string note, string color, bool favorite)
+    public ClientMetaForm(string machine, string tag, string note, string color, bool favorite, int diskAlertPercent)
     {
         _color = color;
         Text = $"Tag / note - {machine}";
@@ -475,6 +538,14 @@ internal sealed class ClientMetaForm : Form
         _favorite.Checked = favorite;
         Controls.Add(_favorite);
 
+        Controls.Add(new Label { Text = "Disk %", Location = new Point(330, 130), AutoSize = true });
+        _diskAlert.Location = new Point(378, 126);
+        _diskAlert.Width = 50;
+        _diskAlert.Minimum = 0;
+        _diskAlert.Maximum = 100;
+        _diskAlert.Value = Math.Clamp(diskAlertPercent, 0, 100);
+        Controls.Add(_diskAlert);
+
         var ok = new Button { Text = "OK", DialogResult = DialogResult.OK, Location = new Point(246, 164), Size = new Size(75, 26) };
         var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel, Location = new Point(327, 164), Size = new Size(75, 26) };
         Controls.Add(ok);
@@ -491,6 +562,8 @@ internal sealed class ClientMetaForm : Form
     public string Color => _color;
 
     public bool Favorite => _favorite.Checked;
+
+    public int DiskAlertPercent => (int)_diskAlert.Value;
 
     public static Color? ParseColor(string value)
     {
@@ -884,6 +957,7 @@ internal sealed class TextEditorForm : Form
     private readonly AgentConnection _connection;
     private readonly string _remotePath;
     private readonly TextBox _text = new();
+    private readonly Panel _gutter = new() { Dock = DockStyle.Left, Width = 48 };
     private readonly Label _status = new();
     private readonly Button _save = new();
     private readonly Button _previous = new();
@@ -940,6 +1014,23 @@ internal sealed class TextEditorForm : Form
 
         Controls.Add(_text);
         Controls.Add(toolbar);
+        _gutter.Paint += (_, eventArgs) => DrawLineNumbers(eventArgs.Graphics);
+        var gutterTimer = new System.Windows.Forms.Timer { Interval = 150 };
+        var lastFirstLine = -1;
+        gutterTimer.Tick += (_, _) =>
+        {
+            var first = (int)SendMessage(_text.Handle, EmGetFirstVisibleLine, IntPtr.Zero, IntPtr.Zero);
+            if (first != lastFirstLine)
+            {
+                lastFirstLine = first;
+                _gutter.Invalidate();
+            }
+        };
+        gutterTimer.Start();
+        FormClosed += (_, _) => gutterTimer.Stop();
+        _text.TextChanged += (_, _) => _gutter.Invalidate();
+        _text.Resize += (_, _) => _gutter.Invalidate();
+        Controls.Add(_gutter);
 
         if (isNew)
         {
@@ -954,6 +1045,33 @@ internal sealed class TextEditorForm : Form
     }
 
     public bool Saved { get; private set; }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+    private const int EmGetFirstVisibleLine = 0xCE;
+
+    /// <summary>Paints the line numbers of the currently visible lines in the gutter.</summary>
+    private void DrawLineNumbers(Graphics graphics)
+    {
+        var lineHeight = _text.Font.Height;
+        if (lineHeight <= 0)
+        {
+            return;
+        }
+
+        var firstVisible = (int)SendMessage(_text.Handle, EmGetFirstVisibleLine, IntPtr.Zero, IntPtr.Zero);
+        var totalLines = _text.Lines.Length;
+        using var brush = new SolidBrush(Theme.MutedText);
+        for (var i = 0; i * lineHeight < _gutter.Height && firstVisible + i < totalLines; i++)
+        {
+            graphics.DrawString(
+                (firstVisible + i + 1).ToString(),
+                _text.Font,
+                brush,
+                new PointF(2, i * lineHeight));
+        }
+    }
 
     private async Task LoadAsync()
     {
@@ -1140,6 +1258,7 @@ internal sealed class ScriptEditorForm : Form
 
     private readonly RichTextBox _script = new();
     private readonly ComboBox _language = new();
+    private readonly TextBox _parameters = new();
     private readonly Label _status = new();
     private readonly AgentConnection _connection;
     private readonly Func<int?> _shellId;
@@ -1178,9 +1297,29 @@ internal sealed class ScriptEditorForm : Form
         _language.Width = 110;
         _language.SelectedIndexChanged += (_, _) => Colorize();
 
+        _parameters.Width = 170;
+        _parameters.PlaceholderText = "parameters (%1 %2 …)";
+
         var send = new Button { Text = "Send to shell", Width = 100 };
         send.Click += async (_, _) => await SendAsync();
         var copy = new Button { Text = "Copy", Width = 70 };
+        var runAsJob = new Button { Text = "Run as job", Width = 85 };
+        runAsJob.Click += async (_, _) =>
+        {
+            try
+            {
+                var response = await _connection.RequestAsync(
+                    Commands.AdminJobStart,
+                    new { command = _script.Text, shellType = _language.SelectedIndex == 1 ? "cmd" : "powershell" },
+                    TimeSpan.FromSeconds(30));
+                var job = response.As<JobInfoDto>();
+                _status.Text = job is null ? "Job not started." : $"Job {job.Id} started (PID {job.Pid}).";
+            }
+            catch (Exception exception)
+            {
+                _status.Text = exception.Message;
+            }
+        };
         copy.Click += (_, _) =>
         {
             if (_script.SelectionLength > 0)
@@ -1196,7 +1335,7 @@ internal sealed class ScriptEditorForm : Form
         _status.Padding = new Padding(8, 7, 0, 0);
 
         var toolbar = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 32, WrapContents = false };
-        toolbar.Controls.AddRange(new Control[] { _language, send, copy, _status });
+        toolbar.Controls.AddRange(new Control[] { _language, _parameters, send, runAsJob, copy, _status });
 
         Controls.Add(_script);
         Controls.Add(toolbar);
@@ -1215,6 +1354,7 @@ internal sealed class ScriptEditorForm : Form
         try
         {
             var sent = 0;
+            var scriptParameters = _parameters.Text.Split(' ', StringSplitOptions.RemoveEmptyEntries);
             foreach (var line in _script.Text.Replace("\r\n", "\n").Split('\n'))
             {
                 if (line.Trim().Length == 0)
@@ -1222,7 +1362,13 @@ internal sealed class ScriptEditorForm : Form
                     continue;
                 }
 
-                await _connection.RequestAsync(Commands.ShellWrite, new { shellId = shellId.Value, line }, TimeSpan.FromSeconds(10));
+                var lineToSend = line;
+                for (var index = 0; index < scriptParameters.Length; index++)
+                {
+                    lineToSend = lineToSend.Replace($"%{index + 1}", scriptParameters[index]);
+                }
+
+                await _connection.RequestAsync(Commands.ShellWrite, new { shellId = shellId.Value, line = lineToSend }, TimeSpan.FromSeconds(10));
                 sent++;
                 await Task.Delay(150);
             }
@@ -1283,6 +1429,331 @@ internal sealed class ScriptEditorForm : Form
     }
 }
 
+internal sealed class ShortcutForm : Form
+{
+    private readonly ListBox _list = new();
+    private readonly TextBox _keys = new();
+    private readonly Label _hint = new();
+    private readonly Dictionary<string, Keys> _shortcuts;
+
+    public ShortcutForm()
+    {
+        _shortcuts = ShortcutStore.All.ToDictionary(pair => pair.Key, pair => pair.Value);
+        Text = "Keyboard shortcuts";
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        StartPosition = FormStartPosition.CenterParent;
+        MinimizeBox = false;
+        MaximizeBox = false;
+        ShowInTaskbar = false;
+        ClientSize = new Size(440, 300);
+
+        _list.Location = new Point(12, 12);
+        _list.Size = new Size(190, 246);
+        foreach (var action in ShortcutStore.Actions)
+        {
+            _list.Items.Add(action);
+        }
+
+        _list.SelectedIndexChanged += (_, _) =>
+        {
+            if (_list.SelectedItem is string action)
+            {
+                _keys.Text = _shortcuts[action].ToString();
+            }
+        };
+        Controls.Add(_list);
+
+        _keys.Location = new Point(216, 12);
+        _keys.Width = 210;
+        _keys.ReadOnly = true;
+        _keys.KeyDown += (_, eventArgs) =>
+        {
+            eventArgs.SuppressKeyPress = true;
+            if (eventArgs.KeyCode is Keys.ControlKey or Keys.ShiftKey or Keys.Menu)
+            {
+                return;
+            }
+
+            var modifiers = eventArgs.Modifiers == Keys.None ? "" : eventArgs.Modifiers + " + ";
+            _keys.Text = modifiers + eventArgs.KeyCode;
+            if (_list.SelectedItem is string action)
+            {
+                _shortcuts[action] = eventArgs.KeyData;
+            }
+        };
+        Controls.Add(_keys);
+
+        _hint.Text = "Click the field, then press the new shortcut.";
+        _hint.Location = new Point(216, 40);
+        _hint.AutoSize = true;
+        Controls.Add(_hint);
+
+        var ok = new Button { Text = "OK", DialogResult = DialogResult.OK, Location = new Point(266, 262), Size = new Size(75, 26) };
+        var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel, Location = new Point(347, 262), Size = new Size(75, 26) };
+        Controls.Add(ok);
+        Controls.Add(cancel);
+        AcceptButton = ok;
+        CancelButton = cancel;
+        _list.SelectedIndex = 0;
+        Theme.Apply(this);
+    }
+
+    public Dictionary<string, Keys> Result => _shortcuts;
+}
+
+internal sealed class DiffForm : Form
+{
+    public DiffForm(string title, string leftName, string rightName, string[] left, string[] right)
+    {
+        Text = title;
+        Size = new Size(1000, 700);
+        StartPosition = FormStartPosition.CenterParent;
+        MinimizeBox = false;
+        ShowInTaskbar = false;
+
+        var header = new Label
+        {
+            Dock = DockStyle.Top,
+            Height = 24,
+            Text = $"{leftName}  ↔  {rightName}   (- removed, + added)",
+            Padding = new Padding(8, 4, 0, 0)
+        };
+        var output = new RichTextBox
+        {
+            Dock = DockStyle.Fill,
+            ReadOnly = true,
+            Font = new Font("Consolas", 9.5f),
+            WordWrap = false,
+            BackColor = Color.Black,
+            ForeColor = Color.Gainsboro
+        };
+
+        Controls.Add(output);
+        Controls.Add(header);
+        AppendDiff(output, left, right);
+        Theme.Apply(this);
+    }
+
+    private static void AppendDiff(RichTextBox output, string[] left, string[] right)
+    {
+        var table = new int[left.Length + 1, right.Length + 1];
+        for (var i = left.Length - 1; i >= 0; i--)
+        {
+            for (var j = right.Length - 1; j >= 0; j--)
+            {
+                table[i, j] = left[i] == right[j]
+                    ? table[i + 1, j + 1] + 1
+                    : Math.Max(table[i + 1, j], table[i, j + 1]);
+            }
+        }
+
+        int x = 0, y = 0;
+        while (x < left.Length && y < right.Length)
+        {
+            if (left[x] == right[y])
+            {
+                Append(output, "  " + left[x], Color.Gainsboro);
+                x++;
+                y++;
+            }
+            else if (table[x + 1, y] >= table[x, y + 1])
+            {
+                Append(output, "- " + left[x], Color.IndianRed);
+                x++;
+            }
+            else
+            {
+                Append(output, "+ " + right[y], Color.LightGreen);
+                y++;
+            }
+        }
+
+        while (x < left.Length)
+        {
+            Append(output, "- " + left[x++], Color.IndianRed);
+        }
+
+        while (y < right.Length)
+        {
+            Append(output, "+ " + right[y++], Color.LightGreen);
+        }
+    }
+
+    private static void Append(RichTextBox output, string line, Color color)
+    {
+        output.SelectionStart = output.TextLength;
+        output.SelectionLength = 0;
+        output.SelectionColor = color;
+        output.AppendText(line + Environment.NewLine);
+    }
+}
+
+internal sealed class HexViewForm : Form
+{
+    private readonly RichTextBox _dump = new();
+    private readonly TextBox _search = new();
+    private readonly byte[] _bytes;
+
+    public HexViewForm(string title, byte[] bytes)
+    {
+        _bytes = bytes;
+        Text = $"Hex view - {title} ({bytes.Length} bytes)";
+        Size = new Size(820, 620);
+        StartPosition = FormStartPosition.CenterParent;
+        MinimizeBox = false;
+        ShowInTaskbar = false;
+
+        _dump.Dock = DockStyle.Fill;
+        _dump.ReadOnly = true;
+        _dump.Font = new Font("Consolas", 9.5f);
+        _dump.WordWrap = false;
+        _dump.Text = BuildDump();
+
+        var bar = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 32 };
+        _search.Width = 240;
+        _search.PlaceholderText = "Search (text or hex like 48 65)";
+        _search.KeyDown += (_, eventArgs) =>
+        {
+            if (eventArgs.KeyCode == Keys.Enter)
+            {
+                eventArgs.SuppressKeyPress = true;
+                FindNext();
+            }
+        };
+        var find = new Button { Text = "Find", Width = 60 };
+        find.Click += (_, _) => FindNext();
+        bar.Controls.Add(_search);
+        bar.Controls.Add(find);
+
+        Controls.Add(_dump);
+        Controls.Add(bar);
+        Theme.Apply(this);
+    }
+
+    private string BuildDump()
+    {
+        var builder = new System.Text.StringBuilder();
+        for (var offset = 0; offset < _bytes.Length; offset += 16)
+        {
+            builder.Append($"{offset:X8}  ");
+            var count = Math.Min(16, _bytes.Length - offset);
+            for (var i = 0; i < 16; i++)
+            {
+                builder.Append(i < count ? $"{_bytes[offset + i]:X2} " : "   ");
+                if (i == 7)
+                {
+                    builder.Append(' ');
+                }
+            }
+
+            builder.Append(' ');
+            for (var i = 0; i < count; i++)
+            {
+                var b = _bytes[offset + i];
+                builder.Append(b >= 32 && b < 127 ? (char)b : '.');
+            }
+
+            builder.Append('\n');
+        }
+
+        return builder.ToString();
+    }
+
+    private void FindNext()
+    {
+        var query = _search.Text.Trim();
+        if (query.Length == 0)
+        {
+            return;
+        }
+
+        // "48656c" or "48 65 6c" are searched as bytes in the hex column.
+        var hex = new string(query.Where(Uri.IsHexDigit).ToArray());
+        if (hex.Length >= 4 && hex.Length % 2 == 0 && query.All(c => Uri.IsHexDigit(c) || c == ' '))
+        {
+            query = string.Join(" ", Enumerable.Range(0, hex.Length / 2).Select(i => hex.Substring(i * 2, 2).ToUpperInvariant()));
+        }
+
+        var start = _dump.SelectionStart + _dump.SelectionLength;
+        var index = _dump.Text.IndexOf(query, start, StringComparison.OrdinalIgnoreCase);
+        if (index < 0)
+        {
+            index = _dump.Text.IndexOf(query, StringComparison.OrdinalIgnoreCase);
+        }
+
+        if (index < 0)
+        {
+            return;
+        }
+
+        _dump.Select(index, query.Length);
+        _dump.ScrollToCaret();
+        _dump.Focus();
+    }
+}
+
+internal sealed class DiskUsageForm : Form
+{
+    private readonly DriveInfoDto[] _drives;
+
+    public DiskUsageForm(DriveInfoDto[] drives)
+    {
+        _drives = drives;
+        Text = "Disk usage";
+        Width = 560;
+        Height = 80 + Math.Max(1, drives.Length) * 64;
+        StartPosition = FormStartPosition.CenterParent;
+        MinimizeBox = false;
+        ShowInTaskbar = false;
+        Paint += (_, eventArgs) => Draw(eventArgs.Graphics);
+        Theme.Apply(this);
+    }
+
+    private void Draw(Graphics graphics)
+    {
+        var y = 16;
+        using var textBrush = new SolidBrush(Theme.TextColor);
+        foreach (var drive in _drives)
+        {
+            var used = Math.Max(0, drive.TotalBytes - drive.FreeBytes);
+            var ratio = drive.TotalBytes > 0 ? (double)used / drive.TotalBytes : 0;
+            graphics.DrawString($"{drive.Name} {drive.Label}", SystemFonts.DefaultFont, textBrush, 12, y);
+            var bar = new Rectangle(12, y + 18, ClientSize.Width - 40, 16);
+            using (var background = new SolidBrush(Theme.SurfaceAlt))
+            {
+                graphics.FillRectangle(background, bar);
+            }
+
+            using (var fill = new SolidBrush(ratio > 0.9 ? Color.OrangeRed : Theme.Accent))
+            {
+                graphics.FillRectangle(fill, bar.X, bar.Y, (int)(bar.Width * ratio), bar.Height);
+            }
+
+            graphics.DrawString(
+                $"{Format(used)} / {Format(drive.TotalBytes)} used ({ratio:P0}) - {Format(drive.FreeBytes)} free",
+                SystemFonts.DefaultFont,
+                textBrush,
+                12,
+                y + 36);
+            y += 64;
+        }
+    }
+
+    private static string Format(long bytes)
+    {
+        string[] units = { "B", "KB", "MB", "GB", "TB" };
+        double value = bytes;
+        var unit = 0;
+        while (value >= 1024 && unit < units.Length - 1)
+        {
+            value /= 1024;
+            unit++;
+        }
+
+        return $"{value:0.#} {units[unit]}";
+    }
+}
+
 internal sealed class ImagePreviewForm : Form
 {
     public ImagePreviewForm(string title, string path)
@@ -1322,6 +1793,116 @@ internal sealed class ImagePreviewForm : Form
     }
 }
 
+internal sealed class KeyCombosForm : Form
+{
+    private readonly ListBox _list = new();
+    private readonly TextBox _name = new();
+    private readonly TextBox _keys = new();
+    private readonly Dictionary<string, int[]> _combos;
+
+    public KeyCombosForm(Dictionary<string, int[]> combos)
+    {
+        _combos = new Dictionary<string, int[]>(combos);
+        Text = "Key combos";
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        StartPosition = FormStartPosition.CenterParent;
+        MinimizeBox = false;
+        MaximizeBox = false;
+        ShowInTaskbar = false;
+        ClientSize = new Size(520, 320);
+
+        _list.Location = new Point(12, 12);
+        _list.Size = new Size(300, 270);
+        _list.SelectedIndexChanged += (_, _) => LoadSelected();
+        Controls.Add(_list);
+
+        Controls.Add(new Label { Text = "Name", Location = new Point(324, 12), AutoSize = true });
+        _name.Location = new Point(324, 30);
+        _name.Width = 180;
+        Controls.Add(_name);
+
+        Controls.Add(new Label { Text = "Keys (vk, comma separated)", Location = new Point(324, 58), AutoSize = true });
+        _keys.Location = new Point(324, 76);
+        _keys.Width = 180;
+        _keys.PlaceholderText = "17,16,27";
+        Controls.Add(_keys);
+
+        var add = new Button { Text = "Add / update", Location = new Point(324, 106), Size = new Size(100, 26) };
+        add.Click += (_, _) =>
+        {
+            var name = _name.Text.Trim();
+            var parts = _keys.Text.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            var codes = new List<int>();
+            foreach (var part in parts)
+            {
+                if (!int.TryParse(part, out var vk))
+                {
+                    MessageBox.Show(this, "Keys must be integer vk codes.", "Key combos", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+
+                codes.Add(vk);
+            }
+
+            if (name.Length == 0 || codes.Count == 0)
+            {
+                MessageBox.Show(this, "A name and at least one vk code are required.", "Key combos", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            _combos[name] = codes.ToArray();
+            RefreshList();
+        };
+        Controls.Add(add);
+
+        var remove = new Button { Text = "Remove", Location = new Point(434, 106), Size = new Size(70, 26) };
+        remove.Click += (_, _) =>
+        {
+            if (_list.SelectedItem is string selected)
+            {
+                _combos.Remove(selected.Split(" = ")[0]);
+                RefreshList();
+            }
+        };
+        Controls.Add(remove);
+
+        var ok = new Button { Text = "OK", DialogResult = DialogResult.OK, Location = new Point(354, 282), Size = new Size(75, 26) };
+        var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel, Location = new Point(435, 282), Size = new Size(75, 26) };
+        Controls.Add(ok);
+        Controls.Add(cancel);
+        AcceptButton = ok;
+        CancelButton = cancel;
+        RefreshList();
+        Theme.Apply(this);
+    }
+
+    public Dictionary<string, int[]> Result => _combos;
+
+    private void RefreshList()
+    {
+        _list.BeginUpdate();
+        _list.Items.Clear();
+        foreach (var (name, keys) in _combos)
+        {
+            _list.Items.Add($"{name} = {string.Join(",", keys)}");
+        }
+
+        _list.EndUpdate();
+    }
+
+    private void LoadSelected()
+    {
+        if (_list.SelectedItem is not string selected)
+        {
+            return;
+        }
+
+        var parts = selected.Split(" = ");
+        _name.Text = parts[0];
+        _keys.Text = parts.Length > 1 ? parts[1] : "";
+    }
+}
+
 internal sealed class TextListForm : Form
 {
     public TextListForm(string title, string[] columns, string[][] rows)
@@ -1351,10 +1932,31 @@ internal sealed class TextListForm : Form
         }
 
         var close = new Button { Text = "Close", Dock = DockStyle.Bottom, Height = 34, DialogResult = DialogResult.Cancel };
+        var export = new Button { Text = "Export CSV", Dock = DockStyle.Bottom, Height = 30 };
+        export.Click += (_, _) => ExportCsv(title, columns, rows);
 
         Controls.Add(list);
+        Controls.Add(export);
         Controls.Add(close);
         CancelButton = close;
         Theme.Apply(this);
+    }
+
+    private static void ExportCsv(string title, string[] columns, string[][] rows)
+    {
+        using var dialog = new SaveFileDialog
+        {
+            Filter = "CSV file|*.csv",
+            FileName = string.Join("-", title.Split(Path.GetInvalidFileNameChars())).Trim() + ".csv"
+        };
+        if (dialog.ShowDialog() != DialogResult.OK)
+        {
+            return;
+        }
+
+        static string Quote(string value) => "\"" + (value ?? "").Replace("\"", "\"\"") + "\"";
+        var lines = new List<string> { string.Join(",", columns.Select(Quote)) };
+        lines.AddRange(rows.Select(row => string.Join(",", row.Select(Quote))));
+        File.WriteAllLines(dialog.FileName, lines);
     }
 }
