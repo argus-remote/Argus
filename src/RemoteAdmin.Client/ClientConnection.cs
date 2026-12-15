@@ -545,6 +545,9 @@ internal sealed class ClientConnection : IAsyncDisposable
         Commands.ProcessWindow => WindowAction(request),
         Commands.ProcessThreads => ProcessTools.Threads(PidOf(request)),
         Commands.ProcessSignature => ProcessTools.Signature(PidOf(request)),
+        Commands.ProcessOwner => ProcessTools.Owner(PidOf(request)),
+        Commands.ProcessWindows => ProcessTools.ListWindows(),
+        Commands.ProcessWindowActivate => ProcessTools.ActivateWindow(request.As<WindowActivateRequest>()?.Handle ?? throw new InvalidDataException("Invalid window payload")),
         Commands.ProcessAffinity => AffinityAction(request),
         Commands.ServicesList => new ServiceListDto(ServiceManager.List()),
         Commands.ServicesControl => ControlService(request),
@@ -750,7 +753,7 @@ internal sealed class ClientConnection : IAsyncDisposable
         var payload = request.As<AudioStartRequest>() ?? new AudioStartRequest(false, false);
         _audio?.Dispose();
         _audio = new AudioStreamer(this);
-        var (system, microphone, codec, systemChannels, microphoneChannels) = _audio.Configure(payload.System, payload.Microphone, payload.Codec, payload.SystemDevice, payload.MicrophoneDevice);
+        var (system, microphone, codec, systemChannels, microphoneChannels) = _audio.Configure(payload.System, payload.Microphone, payload.Codec, payload.SystemDevice, payload.MicrophoneDevice, payload.GateThreshold);
         return new AudioFormatDto(AudioStreamer.SampleRate, AudioStreamer.BitsPerSample, systemChannels, system, microphone, codec, microphoneChannels);
     }
 

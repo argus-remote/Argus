@@ -766,6 +766,9 @@ public sealed class MainForm : Form
         _config.TotpBackupCodeHashes = dialog.TotpBackupCodeHashes;
         _config.TemporaryAccessCodeHash = dialog.TemporaryAccessCodeHash;
         _config.Save();
+        AuditLog.Write(
+            "settings.change",
+            $"port {previousPort}->{_config.Port}, http {previousHttpPort}->{_config.HttpPort}, psk changed={previousPsk != _config.Psk}, clients changed={!previousClients.SequenceEqual(_config.AllowedClientFingerprints)}");
         _port.Value = Math.Clamp(dialog.Port, 1, 65535);
 
         if (previousStartWithWindows != _config.StartWithWindows)
@@ -1573,6 +1576,7 @@ public sealed class MainForm : Form
         {
             await connection.RequestAsync(Commands.SelfUninstall, timeout: TimeSpan.FromSeconds(10));
             AuditLog.Write("agent.uninstall", name);
+            Notify("Sensitive action", $"Uninstall requested on {name}", ToolTipIcon.Warning);
             AppendLog($"Uninstall requested on {name}.");
             _clientEntries.RemoveAll(entry => ReferenceEquals(entry.Connection, connection));
             ApplyFilter();
@@ -1674,6 +1678,7 @@ public sealed class MainForm : Form
             ("Open audit log", OpenAuditLog),
             ("Verify audit log", VerifyAuditLog),
             ("Export audit log (encrypted + signed)…", ExportAuditLog),
+            ("Export audit as CSV…", ExportAuditCsv),
             ("Toggle theme", ToggleTheme),
             ("Keyboard shortcuts", ShowShortcuts),
             ("Edit shortcuts…", EditShortcuts),
@@ -2031,6 +2036,33 @@ public sealed class MainForm : Form
         }
     }
 
+    private void ExportAuditCsv()
+    {
+        if (!File.Exists(AuditLog.FilePath))
+        {
+            MessageBox.Show(this, "No audit entry yet.", "Audit", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        using var dialog = new SaveFileDialog { Filter = "CSV file|*.csv", FileName = $"argus-audit-{DateTime.Now:yyyyMMdd-HHmmss}.csv" };
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+        {
+            return;
+        }
+
+        static string Quote(string value) => "\"" + (value ?? "").Replace("\"", "\"\"") + "\"";
+        var lines = new List<string> { "Time,Action,Details,Hash" };
+        lines.AddRange(File.ReadLines(AuditLog.FilePath).Select(line =>
+        {
+            var parts = line.Split('\t');
+            return parts.Length >= 5
+                ? string.Join(",", new[] { parts[0], parts[1], parts[2], parts[4] }.Select(Quote))
+                : Quote(line);
+        }));
+        File.WriteAllLines(dialog.FileName, lines);
+        AppendLog($"Audit exported as CSV: {Path.GetFileName(dialog.FileName)}");
+    }
+
     private void VerifyAuditLog()
     {
         var (ok, message) = AuditLog.Verify();
@@ -2168,6 +2200,7 @@ public sealed class MainForm : Form
 
             await connection.SendBinaryAsync(channel, ReadOnlyMemory<byte>.Empty);
             AuditLog.Write("agent.update", name);
+            Notify("Sensitive action", $"Agent update sent to {name}", ToolTipIcon.Warning);
             AppendLog($"Agent update sent to {name}.");
         }
         catch (Exception exception)
@@ -2343,6 +2376,7 @@ public sealed class MainForm : Form
         }
 
         AuditLog.Write("agent.revoke", $"{name} {fingerprint}");
+        Notify("Sensitive action", $"Certificate revoked for {name}", ToolTipIcon.Warning);
         AppendLog($"Certificate revoked for {name} (applies to its next connection).");
         if (!connection.IsClosed)
         {

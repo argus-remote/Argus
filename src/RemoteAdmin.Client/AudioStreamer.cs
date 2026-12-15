@@ -24,10 +24,11 @@ internal sealed class AudioStreamer : IDisposable
 
     /// <summary>Stops every running capture, then starts the requested sources.</summary>
     public (bool System, bool Microphone, string Codec, int SystemChannels, int MicrophoneChannels) Configure(
-        bool system, bool microphone, string codec, int systemDevice, int microphoneDevice)
+        bool system, bool microphone, string codec, int systemDevice, int microphoneDevice, int gateThreshold)
     {
         StopAll();
         Codec = string.Equals(codec, "pcm", StringComparison.OrdinalIgnoreCase) ? "pcm" : "opus";
+        GateThreshold = Math.Clamp(gateThreshold, 0, 5000);
         var systemStarted = false;
         var microphoneStarted = false;
         var systemChannels = 1;
@@ -96,6 +97,9 @@ internal sealed class AudioStreamer : IDisposable
     /// <summary>Negotiated codec: "opus" (default) or "pcm".</summary>
     public string Codec { get; private set; } = "opus";
 
+    /// <summary>Silence threshold of the noise gate (0 disables it).</summary>
+    public int GateThreshold { get; private set; } = 300;
+
     private bool TryStart(Func<IWaveIn> createCapture, int channel, int maxChannels, out int channels)
     {
         channels = 1;
@@ -104,7 +108,7 @@ internal sealed class AudioStreamer : IDisposable
         {
             capture = createCapture();
             channels = Math.Clamp(capture.WaveFormat.Channels, 1, maxChannels);
-            _streams.Add(new AudioStream(_connection, capture, channel, Codec, channels));
+            _streams.Add(new AudioStream(_connection, capture, channel, Codec, channels, GateThreshold));
             return true;
         }
         catch
@@ -150,13 +154,15 @@ internal sealed class AudioStreamer : IDisposable
         private double _position;
         private int _disposed;
         private readonly string _codec;
+        private readonly int _gateThreshold;
         private long _lastLoudTimestamp;
 
-        public AudioStream(ClientConnection connection, IWaveIn capture, int channel, string codec, int channels)
+        public AudioStream(ClientConnection connection, IWaveIn capture, int channel, string codec, int channels, int gateThreshold)
         {
             _capture = capture;
             _codec = codec;
             _channels = Math.Clamp(channels, 1, 2);
+            _gateThreshold = gateThreshold;
             _encoder = OpusCodecFactory.CreateEncoder(SampleRate, _channels, OpusApplication.OPUS_APPLICATION_AUDIO, null!);
             _pcmFrame = new short[320 * _channels];
             _queue = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(50)
@@ -203,7 +209,7 @@ internal sealed class AudioStreamer : IDisposable
                     var isLoud = false;
                     foreach (var sample in _pcmFrame)
                     {
-                        if (Math.Abs((int)sample) > 300)
+                        if (Math.Abs((int)sample) > _gateThreshold)
                         {
                             isLoud = true;
                             break;

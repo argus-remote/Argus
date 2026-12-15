@@ -13,6 +13,10 @@ public sealed partial class ClientTab
     private readonly ComboBox _processPriority = new();
     private readonly CheckBox _processTree = new();
     private readonly CheckBox _autoPriority = new();
+    private readonly TextBox _processFilter = new();
+    private ProcessEntryDto[] _processEntries = Array.Empty<ProcessEntryDto>();
+    private int _processSortColumn = -1;
+    private bool _processSortAscending = true;
     private readonly CheckBox _watchdog = new();
     private readonly System.Windows.Forms.Timer _watchdogTimer = new() { Interval = 10_000 };
     private string _watchdogName = "";
@@ -20,6 +24,7 @@ public sealed partial class ClientTab
     private long _lastWatchdogStart;
     private bool _watchdogBusy;
     private readonly Dictionary<int, long> _autoPriorityDone = new();
+    private readonly Dictionary<int, List<double>> _processCpuHistory = new();
     private readonly HashSet<string> _processFavorites = LoadProcessFavorites();
 
     private static string ProcessFavoritesPath => Path.Combine(AppContext.BaseDirectory, "process-favorites.txt");
@@ -64,6 +69,10 @@ public sealed partial class ClientTab
         _processRefresh.Width = 80;
         _processRefresh.Click += (_, _) => _ = RefreshProcessesAsync();
 
+        _processFilter.Width = 150;
+        _processFilter.PlaceholderText = "Filter processes…";
+        _processFilter.TextChanged += (_, _) => RenderProcesses(SelectedProcess()?.Pid ?? -1);
+
         var kill = new Button { Text = "End process", Width = 95 };
         kill.Click += (_, _) => EndSelectedProcess(false);
 
@@ -87,6 +96,9 @@ public sealed partial class ClientTab
 
         var limits = new Button { Text = "Limits…", Width = 70 };
         limits.Click += (_, _) => _ = RunWithLimitsAsync();
+
+        var windowsButton = new Button { Text = "Windows…", Width = 80 };
+        windowsButton.Click += (_, _) => _ = ShowWindowsAsync();
 
         _processAutoRefresh.Text = "Auto refresh";
         _processAutoRefresh.AutoSize = true;
@@ -128,7 +140,7 @@ public sealed partial class ClientTab
 
         toolbar.Controls.AddRange(new Control[]
         {
-            _processRefresh, kill, killTree, suspend, resume, runAs, modules, memory, limits, _processAutoRefresh, _processTree, _autoPriority, _watchdog
+            _processRefresh, _processFilter, kill, killTree, suspend, resume, runAs, modules, memory, limits, windowsButton, _processAutoRefresh, _processTree, _autoPriority, _watchdog
         });
 
         _processGrid.Dock = DockStyle.Fill;
@@ -164,7 +176,20 @@ public sealed partial class ClientTab
             if (eventArgs.Button == MouseButtons.Right)
             {
                 columnMenu.Show(_processGrid, _processGrid.PointToClient(Cursor.Position));
+                return;
             }
+
+            if (_processSortColumn == eventArgs.ColumnIndex)
+            {
+                _processSortAscending = !_processSortAscending;
+            }
+            else
+            {
+                _processSortColumn = eventArgs.ColumnIndex;
+                _processSortAscending = true;
+            }
+
+            RenderProcesses(SelectedProcess()?.Pid ?? -1);
         };
 
         var processMenu = new ContextMenuStrip();
@@ -176,6 +201,7 @@ public sealed partial class ClientTab
         processMenu.Items.Add("Toggle favorite", null, (_, _) => ToggleProcessFavorite());
         processMenu.Items.Add("Threads…", null, (_, _) => _ = ShowThreadsAsync());
         processMenu.Items.Add("Signature…", null, (_, _) => _ = ShowSignatureAsync());
+        processMenu.Items.Add("Owner…", null, (_, _) => _ = ShowOwnerAsync());
         processMenu.Items.Add("CPU affinity…", null, (_, _) => _ = ShowAffinityAsync());
         processMenu.Items.Add("Network connections…", null, (_, _) => _ = ShowProcessConnectionsAsync());
         _processGrid.ContextMenuStrip = processMenu;
@@ -279,12 +305,28 @@ public sealed partial class ClientTab
         _processDetails.Text = string.Join(Environment.NewLine, new[]
         {
             $"PID {process.Pid} · {process.Name} · CPU {process.CpuPercent:0.0} % · {FormatSize(process.WorkingSetBytes)}",
+            $"CPU trend  : {Sparkline(process.Pid)}",
+            $"Agent      : {(_connection.Hello?.Elevated == true ? "elevated (admin actions possible)" : "standard user (no elevation)")}",
             $"Path       : {(process.Path.Length == 0 ? "n/a" : process.Path)}",
             $"Company    : {process.Company}",
             $"Description: {process.Description}",
             $"Title      : {process.Title}",
             $"Started    : {process.StartTime?.LocalDateTime.ToString("G") ?? "n/a"}"
         });
+    }
+
+    /// <summary>Last CPU samples of a process as a block sparkline.</summary>
+    private string Sparkline(int pid)
+    {
+        const string blocks = "▁▂▃▄▅▆▇█";
+        if (!_processCpuHistory.TryGetValue(pid, out var values) || values.Count == 0)
+        {
+            return "-";
+        }
+
+        return string.Concat(values.Select(value =>
+                   blocks[(int)Math.Clamp(value / 100.0 * (blocks.Length - 1), 0, blocks.Length - 1)]))
+               + $"  (max {values.Max():0.0} %)";
     }
 
     private async Task LoadTotalRamAsync()
@@ -323,6 +365,66 @@ public sealed partial class ClientTab
         _processDetails.Text = $"⚠ Resource alert: {detail}";
     }
 
+    /// <summary>Fills the grid from the last process list, applying the filter and the sort.</summary>
+    private void RenderProcesses(int selectedPid)
+    {
+        var filter = _processFilter.Text.Trim();
+        IEnumerable<ProcessEntryDto> entries = _processEntries;
+        if (filter.Length > 0)
+        {
+            entries = entries.Where(process =>
+                process.Name.Contains(filter, StringComparison.OrdinalIgnoreCase)
+                || process.Title.Contains(filter, StringComparison.OrdinalIgnoreCase)
+                || process.Path.Contains(filter, StringComparison.OrdinalIgnoreCase)
+                || process.Pid.ToString() == filter);
+        }
+
+        if (_processSortColumn >= 0)
+        {
+            entries = (_processSortColumn, _processSortAscending) switch
+            {
+                (0, true) => entries.OrderBy(process => process.Pid),
+                (0, false) => entries.OrderByDescending(process => process.Pid),
+                (2, true) => entries.OrderBy(process => process.CpuPercent),
+                (2, false) => entries.OrderByDescending(process => process.CpuPercent),
+                (3, true) => entries.OrderBy(process => process.WorkingSetBytes),
+                (3, false) => entries.OrderByDescending(process => process.WorkingSetBytes),
+                (_, true) => entries.OrderBy(process => process.Name, StringComparer.OrdinalIgnoreCase),
+                _ => entries.OrderByDescending(process => process.Name, StringComparer.OrdinalIgnoreCase)
+            };
+        }
+        else if (!_processTree.Checked)
+        {
+            entries = entries.OrderByDescending(process => _processFavorites.Contains(process.Name));
+        }
+
+        var array = entries.ToArray();
+        _processGrid.Rows.Clear();
+        var ordered = _processTree.Checked
+            ? BuildProcessTree(array)
+            : array.Select(process => (Process: process, Depth: 0));
+        foreach (var (process, depth) in ordered)
+        {
+            var name = (depth == 0 ? "" : new string(' ', depth * 2) + "└ ")
+                       + (_processFavorites.Contains(process.Name) ? "★ " : "")
+                       + process.Name;
+            var index = _processGrid.Rows.Add(
+                process.Pid,
+                name,
+                process.CpuPercent.ToString("0.0"),
+                FormatSize(process.WorkingSetBytes),
+                process.Company,
+                process.Path,
+                process.Title,
+                process.StartTime?.LocalDateTime.ToString("g") ?? "");
+            _processGrid.Rows[index].Tag = process;
+            if (process.Pid == selectedPid)
+            {
+                _processGrid.Rows[index].Selected = true;
+            }
+        }
+    }
+
     private async Task RefreshProcessesAsync()
     {
         if (_processBusy)
@@ -337,33 +439,29 @@ public sealed partial class ClientTab
         {
             var response = await RequestAsync(Commands.ProcessList, timeoutSeconds: 60);
             var list = response.As<ProcessListDto>() ?? throw new InvalidDataException("Invalid process list");
-            _processGrid.Rows.Clear();
-            var ordered = _processTree.Checked
-                ? BuildProcessTree(list.Processes)
-                : list.Processes
-                    .OrderByDescending(process => _processFavorites.Contains(process.Name))
-                    .Select(process => (Process: process, Depth: 0));
-            foreach (var (process, depth) in ordered)
+            _processEntries = list.Processes;
+            foreach (var process in list.Processes)
             {
-                var name = (depth == 0 ? "" : new string(' ', depth * 2) + "└ ")
-                           + (_processFavorites.Contains(process.Name) ? "★ " : "")
-                           + process.Name;
-                var index = _processGrid.Rows.Add(
-                    process.Pid,
-                    name,
-                    process.CpuPercent.ToString("0.0"),
-                    FormatSize(process.WorkingSetBytes),
-                    process.Company,
-                    process.Path,
-                    process.Title,
-                    process.StartTime?.LocalDateTime.ToString("g") ?? "");
-                _processGrid.Rows[index].Tag = process;
-                if (process.Pid == selectedPid)
+                if (!_processCpuHistory.TryGetValue(process.Pid, out var history))
                 {
-                    _processGrid.Rows[index].Selected = true;
+                    history = new List<double>();
+                    _processCpuHistory[process.Pid] = history;
+                }
+
+                history.Add(process.CpuPercent);
+                if (history.Count > 24)
+                {
+                    history.RemoveAt(0);
                 }
             }
 
+            var alive = list.Processes.Select(process => process.Pid).ToHashSet();
+            foreach (var pid in _processCpuHistory.Keys.Where(pid => !alive.Contains(pid)).ToArray())
+            {
+                _processCpuHistory.Remove(pid);
+            }
+
+            RenderProcesses(selectedPid ?? -1);
             ShowProcessDetails();
 
             _cpuHistory.Add((float)Math.Clamp(list.Processes.Sum(process => process.CpuPercent), 0, 100));
@@ -574,6 +672,62 @@ public sealed partial class ClientTab
                     .Select(connection => new[] { connection.Protocol, connection.Local, connection.Remote, connection.State })
                     .ToArray());
             dialog.ShowDialog(FindForm());
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private async Task ShowWindowsAsync()
+    {
+        try
+        {
+            var response = await RequestAsync(Commands.ProcessWindows, null, 30);
+            var list = response.As<WindowListDto>() ?? new WindowListDto(Array.Empty<WindowEntryDto>());
+            using var dialog = new TextListForm(
+                "Windows (double-click to bring to front)",
+                new[] { "Handle", "PID", "Class", "Title" },
+                list.Windows.Select(window => new[]
+                {
+                    window.Handle.ToString(),
+                    window.Pid.ToString(),
+                    window.ClassName,
+                    window.Title
+                }).ToArray(),
+                row =>
+                {
+                    if (long.TryParse(row[0], out var handle))
+                    {
+                        _ = RequestAsync(Commands.ProcessWindowActivate, new { handle }, 15);
+                    }
+                });
+            dialog.ShowDialog(FindForm());
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private async Task ShowOwnerAsync()
+    {
+        var process = SelectedProcess();
+        if (process is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var response = await RequestAsync(Commands.ProcessOwner, new { pid = process.Pid }, 30);
+            var owner = response.As<OwnerDto>();
+            MessageBox.Show(
+                FindForm(),
+                $"Owner: {owner?.Domain}\\{owner?.User}",
+                $"Owner - {process.Name}",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
         }
         catch (Exception exception)
         {

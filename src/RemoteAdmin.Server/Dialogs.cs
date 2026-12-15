@@ -1991,7 +1991,7 @@ internal sealed class KeyCombosForm : Form
 
 internal sealed class TextListForm : Form
 {
-    public TextListForm(string title, string[] columns, string[][] rows)
+    public TextListForm(string title, string[] columns, string[][] rows, Action<string[]>? onRowActivate = null)
     {
         Text = title;
         StartPosition = FormStartPosition.CenterParent;
@@ -2017,13 +2017,51 @@ internal sealed class TextListForm : Form
             list.Items.Add(new ListViewItem(row));
         }
 
+        if (onRowActivate is not null)
+        {
+            list.DoubleClick += (_, _) =>
+            {
+                if (list.SelectedItems.Count > 0)
+                {
+                    onRowActivate(list.SelectedItems[0].SubItems
+                        .Cast<ListViewItem.ListViewSubItem>()
+                        .Select(item => item.Text)
+                        .ToArray());
+                }
+            };
+        }
+
         var close = new Button { Text = "Close", Dock = DockStyle.Bottom, Height = 34, DialogResult = DialogResult.Cancel };
         var export = new Button { Text = "Export CSV", Dock = DockStyle.Bottom, Height = 30 };
         export.Click += (_, _) => ExportCsv(title, columns, rows);
 
+        var filterBox = new TextBox { Dock = DockStyle.Top, PlaceholderText = "Filter…" };
+        filterBox.TextChanged += (_, _) =>
+        {
+            var filter = filterBox.Text.Trim();
+            list.BeginUpdate();
+            try
+            {
+                list.Items.Clear();
+                foreach (var row in rows)
+                {
+                    if (filter.Length == 0
+                        || row.Any(value => (value ?? "").Contains(filter, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        list.Items.Add(new ListViewItem(row));
+                    }
+                }
+            }
+            finally
+            {
+                list.EndUpdate();
+            }
+        };
+
         Controls.Add(list);
         Controls.Add(export);
         Controls.Add(close);
+        Controls.Add(filterBox);
         CancelButton = close;
         Theme.Apply(this);
     }

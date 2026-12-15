@@ -76,6 +76,17 @@ public sealed partial class ClientTab
     private readonly CheckBox _audioSystem = new();
     private readonly CheckBox _audioMicrophone = new();
     private readonly NumericUpDown _systemVolume = new();
+    private readonly NumericUpDown _audioBuffer = new();
+    private readonly NumericUpDown _bassBoost = new();
+    private readonly NumericUpDown _gate = new();
+    private readonly EqState _systemEq = new();
+    private readonly EqState _micEq = new();
+
+    /// <summary>One-pole low-shelf state (per audio stream).</summary>
+    private sealed class EqState
+    {
+        public float Low;
+    }
     private readonly NumericUpDown _systemGain = new();
     private readonly NumericUpDown _micVolume = new();
     private readonly NumericUpDown _micGain = new();
@@ -299,6 +310,27 @@ public sealed partial class ClientTab
         _micGain.Width = 50;
         _micGain.Margin = new Padding(8, 3, 0, 0);
 
+        _audioBuffer.Minimum = 100;
+        _audioBuffer.Maximum = 5000;
+        _audioBuffer.Value = 1000;
+        _audioBuffer.Increment = 100;
+        _audioBuffer.Width = 55;
+        _audioBuffer.Margin = new Padding(8, 3, 0, 0);
+
+        _bassBoost.Minimum = 0;
+        _bassBoost.Maximum = 200;
+        _bassBoost.Value = 0;
+        _bassBoost.Increment = 10;
+        _bassBoost.Width = 50;
+        _bassBoost.Margin = new Padding(8, 3, 0, 0);
+
+        _gate.Minimum = 0;
+        _gate.Maximum = 5000;
+        _gate.Value = 300;
+        _gate.Increment = 50;
+        _gate.Width = 55;
+        _gate.Margin = new Padding(8, 3, 0, 0);
+
         _systemGain.Minimum = 0;
         _systemGain.Maximum = 300;
         _systemGain.Value = 100;
@@ -350,7 +382,7 @@ public sealed partial class ClientTab
             new Label { Text = "View", AutoSize = true, Padding = new Padding(8, 7, 2, 0) }, _desktopMode,
             new Label { Text = "Limit", AutoSize = true, Padding = new Padding(8, 7, 2, 0) }, _desktopLimit,
             _desktopControl, _keyCombo, _desktopSendKeys, _desktopSave, _desktopRecord,
-            _audioSystem, _audioMicrophone, audioDevices, audioTest, _systemVolume, _systemGain, _micVolume, _micGain, _desktopClipboard, _desktopPtt, _pttKey, _desktopTouch, _annotate, _normalize, _audioRecord, _vuMeter, _streamQuality, _desktopStatus
+            _audioSystem, _audioMicrophone, audioDevices, audioTest, _systemVolume, _systemGain, _micVolume, _micGain, _audioBuffer, _bassBoost, _gate, _desktopClipboard, _desktopPtt, _pttKey, _desktopTouch, _annotate, _normalize, _audioRecord, _vuMeter, _streamQuality, _desktopStatus
         });
 
         _desktopHost.Dock = DockStyle.Fill;
@@ -878,7 +910,7 @@ public sealed partial class ClientTab
     }
 
     /// <summary>Feeds a received audio frame to the playback buffer, decoding it when needed.</summary>
-    private static int AddAudioSamples(BufferedWaveProvider? buffer, IOpusDecoder? decoder, byte[] data, float gain = 1f, WaveFileWriter? recorder = null, bool normalize = false)
+    private static int AddAudioSamples(BufferedWaveProvider? buffer, IOpusDecoder? decoder, byte[] data, float gain = 1f, WaveFileWriter? recorder = null, bool normalize = false, EqState? equalizer = null, float bassGain = 0f)
     {
         if (buffer is null)
         {
@@ -940,6 +972,21 @@ public sealed partial class ClientTab
             }
         }
 
+        if (equalizer is not null && Math.Abs(bassGain) > 0.01f)
+        {
+            // Simple one-pole low shelf: low-passed part boosted by bassGain.
+            const float alpha = 0.05f;
+            for (var i = 0; i + 1 < pcm.Length; i += 2)
+            {
+                var sample = BitConverter.ToInt16(pcm, i) / 32768f;
+                equalizer.Low += alpha * (sample - equalizer.Low);
+                var boosted = sample + bassGain * equalizer.Low;
+                var value = (short)Math.Clamp(boosted * 32768f, short.MinValue, short.MaxValue);
+                pcm[i] = (byte)(value & 0xFF);
+                pcm[i + 1] = (byte)((value >> 8) & 0xFF);
+            }
+        }
+
         recorder?.Write(pcm, 0, pcm.Length);
         buffer.AddSamples(pcm, 0, pcm.Length);
 
@@ -978,7 +1025,7 @@ public sealed partial class ClientTab
     {
         if (channel == Commands.AudioSystemChannel)
         {
-            UpdateVu(AddAudioSamples(_systemBuffer, _systemDecoder, data, (float)_systemGain.Value / 100f, _audioRecorder, _normalize.Checked));
+            UpdateVu(AddAudioSamples(_systemBuffer, _systemDecoder, data, (float)_systemGain.Value / 100f, _audioRecorder, _normalize.Checked, _systemEq, (float)_bassBoost.Value / 100f));
             return;
         }
 
@@ -986,7 +1033,7 @@ public sealed partial class ClientTab
         {
             if (!_desktopPtt.Checked || _pttHeld)
             {
-                UpdateVu(AddAudioSamples(_microBuffer, _microDecoder, data, (float)_micGain.Value / 100f, null, _normalize.Checked));
+                UpdateVu(AddAudioSamples(_microBuffer, _microDecoder, data, (float)_micGain.Value / 100f, null, _normalize.Checked, _micEq, (float)_bassBoost.Value / 100f));
             }
 
             return;
@@ -1518,7 +1565,7 @@ public sealed partial class ClientTab
                 return;
             }
 
-            var response = await RequestAsync(Commands.AudioStart, new { system, microphone, systemDevice = _systemDeviceIndex, microphoneDevice = _micDeviceIndex });
+            var response = await RequestAsync(Commands.AudioStart, new { system, microphone, systemDevice = _systemDeviceIndex, microphoneDevice = _micDeviceIndex, gateThreshold = (int)_gate.Value });
             var format = response.As<AudioFormatDto>();
             StartAudioPlayback(format, system, microphone);
         }
@@ -1571,10 +1618,10 @@ public sealed partial class ClientTab
         }
     }
 
-    private static BufferedWaveProvider CreateAudioBuffer(WaveFormat waveFormat) => new(waveFormat)
+    private BufferedWaveProvider CreateAudioBuffer(WaveFormat waveFormat) => new(waveFormat)
     {
         DiscardOnBufferOverflow = true,
-        BufferDuration = TimeSpan.FromSeconds(1)
+        BufferDuration = TimeSpan.FromMilliseconds((double)_audioBuffer.Value)
     };
 
     private static void ConfigureVolumeControl(NumericUpDown control, int value, Action<float> apply)

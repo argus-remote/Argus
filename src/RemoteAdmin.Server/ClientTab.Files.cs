@@ -958,6 +958,8 @@ public sealed partial class ClientTab
                     transfer.SubItems[3].Text = "done";
                 }
 
+                System.Media.SystemSounds.Asterisk.Play();
+
                 if (command == Commands.FileDownload)
                 {
                     _ = VerifyDownloadAsync(remotePath, localPath, fileName);

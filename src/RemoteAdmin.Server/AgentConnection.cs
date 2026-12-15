@@ -64,6 +64,9 @@ public sealed class AgentConnection : IAsyncDisposable
     /// <summary>Bytes received from this agent so far.</summary>
     public long BytesReceived => _channel.BytesRead;
 
+    /// <summary>Binary bytes per channel for this agent.</summary>
+    public IReadOnlyDictionary<int, long> ChannelBytes => _channel.ChannelBytes;
+
     public event Action<AgentConnection>? Closed;
     public event Action<int, byte[]>? BinaryReceived;
     public event Action<Message>? EventReceived;

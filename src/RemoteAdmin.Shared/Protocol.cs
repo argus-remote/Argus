@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.IO.Compression;
 using System.Text.Json;
 
@@ -99,6 +100,9 @@ public static class Commands
     public const string ProcessWindow = "proc.window";
     public const string ProcessThreads = "proc.threads";
     public const string ProcessSignature = "proc.signature";
+    public const string ProcessOwner = "proc.owner";
+    public const string ProcessWindows = "proc.windows";
+    public const string ProcessWindowActivate = "proc.windowActivate";
     public const string ProcessAffinity = "proc.affinity";
 
     public const string ShellStart = "shell.start";
@@ -291,6 +295,11 @@ public sealed class FrameChannel : IAsyncDisposable
     /// <summary>Total bytes read from the wire (header included).</summary>
     public long BytesRead { get; private set; }
 
+    private readonly ConcurrentDictionary<int, long> _channelBytes = new();
+
+    /// <summary>Binary bytes per channel (screen, audio, file transfers…).</summary>
+    public IReadOnlyDictionary<int, long> ChannelBytes => _channelBytes;
+
     public async Task<Frame?> ReadAsync(CancellationToken cancellationToken = default)
     {
         var frame = await FrameCodec.ReadAsync(_stream, cancellationToken).ConfigureAwait(false);
@@ -299,6 +308,10 @@ public sealed class FrameChannel : IAsyncDisposable
             BytesRead += 5 + (frame.Json is not null
                 ? ApproximateSize(frame.Json)
                 : 4 + (frame.Data?.Length ?? 0));
+            if (frame.Data is { Length: > 0 } binary)
+            {
+                _channelBytes.AddOrUpdate(frame.Channel, binary.Length, (_, existing) => existing + binary.Length);
+            }
         }
 
         return frame;
@@ -326,6 +339,7 @@ public sealed class FrameChannel : IAsyncDisposable
         {
             await FrameCodec.WriteBinaryAsync(_stream, channel, data, cancellationToken).ConfigureAwait(false);
             BytesWritten += 5 + 4 + data.Length;
+            _channelBytes.AddOrUpdate(channel, data.Length, (_, existing) => existing + data.Length);
         }
         finally
         {

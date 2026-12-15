@@ -275,9 +275,88 @@ internal static class ProcessTools
         return new ThreadListDto(threads.OrderByDescending(thread => thread.CpuMs).ToArray());
     }
 
-    /// <summary>Checks the Authenticode signature of a process' executable.</summary>
-    public static SignatureDto Signature(int pid)
+    // ---------------------------------------------------------------- window enumeration
+
+    private delegate bool EnumWindowsProc(IntPtr window, IntPtr parameter);
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr parameter);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr window);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowText(IntPtr window, System.Text.StringBuilder text, int max);
+
+    [DllImport("user32.dll")]
+    private static extern int GetWindowTextLength(IntPtr window);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr window, System.Text.StringBuilder name, int max);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr window);
+
+    public static WindowListDto ListWindows()
     {
+        var windows = new List<WindowEntryDto>();
+        EnumWindows((window, _) =>
+        {
+            if (!IsWindowVisible(window))
+            {
+                return true;
+            }
+
+            var length = GetWindowTextLength(window);
+            if (length == 0)
+            {
+                return true;
+            }
+
+            var title = new System.Text.StringBuilder(length + 1);
+            GetWindowText(window, title, title.Capacity);
+            GetWindowThreadProcessId(window, out var pid);
+            var className = new System.Text.StringBuilder(256);
+            GetClassName(window, className, className.Capacity);
+            windows.Add(new WindowEntryDto(window.ToInt64(), (int)pid, title.ToString(), className.ToString(), true));
+            return true;
+        }, IntPtr.Zero);
+
+        return new WindowListDto(windows.OrderBy(window => window.Title, StringComparer.OrdinalIgnoreCase).ToArray());
+    }
+
+    public static object ActivateWindow(long handle)
+    {
+        var window = new IntPtr(handle);
+        ShowWindow(window, 9); // SW_RESTORE
+        SetForegroundWindow(window);
+        return new { };
+    }
+
+    /// <summary>Owner (user and domain) of a process, through WMI.</summary>
+    public static OwnerDto Owner(int pid)
+    {
+        using var searcher = new System.Management.ManagementObjectSearcher(
+            $"SELECT * FROM Win32_Process WHERE ProcessId = {pid}");
+        foreach (System.Management.ManagementObject process in searcher.Get())
+        {
+            using (process)
+            {
+                var owner = (System.Management.ManagementBaseObject?)process.InvokeMethod("GetOwner", null, null);
+                return new OwnerDto(
+                    owner?["User"]?.ToString() ?? "",
+                    owner?["Domain"]?.ToString() ?? "");
+            }
+        }
+
+        throw new InvalidOperationException("Process not found.");
+    }
+
+    /// <summary>Checks the Authenticode signature of a process' executable.</summary>
+    public static SignatureDto Signature(int pid)    {
         using var process = Process.GetProcessById(pid);
         var path = process.MainModule?.FileName ?? throw new InvalidOperationException("No executable path.");
         try

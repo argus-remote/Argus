@@ -138,6 +138,14 @@ public sealed record ThreadListDto(ThreadDto[] Threads);
 
 public sealed record SignatureDto(bool Signed, string Signer);
 
+public sealed record OwnerDto(string User, string Domain);
+
+public sealed record WindowEntryDto(long Handle, int Pid, string Title, string ClassName, bool Visible);
+
+public sealed record WindowListDto(WindowEntryDto[] Windows);
+
+public sealed record WindowActivateRequest(long Handle);
+
 public sealed record AffinityRequest(int Pid, long Mask);
 
 public sealed record AffinityDto(long Mask);
@@ -179,7 +187,7 @@ public sealed record ShellExitDto(int ShellId, int ExitCode = 0);
 public sealed record ScreenInfoDto(int Width, int Height, int MonitorIndex);
 
 /// <summary>Which audio sources the agent should capture.</summary>
-public sealed record AudioStartRequest(bool System, bool Microphone, string Codec = "opus", int SystemDevice = -1, int MicrophoneDevice = -1);
+public sealed record AudioStartRequest(bool System, bool Microphone, string Codec = "opus", int SystemDevice = -1, int MicrophoneDevice = -1, int GateThreshold = 300);
 
 public sealed record AudioDeviceDto(int Index, string Name);
 

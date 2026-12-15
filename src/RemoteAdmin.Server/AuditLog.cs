@@ -36,6 +36,20 @@ internal static class AuditLog
                 File.AppendAllText(FilePath, entry + "\t" + hash + Environment.NewLine);
                 _lastHash = hash;
 
+                // Rotation: keep the log small (the chain continues in the new file).
+                try
+                {
+                    var file = new FileInfo(FilePath);
+                    if (file.Length > 5 * 1024 * 1024)
+                    {
+                        File.Move(FilePath, FilePath + ".1", true);
+                    }
+                }
+                catch
+                {
+                    // Rotation is best effort.
+                }
+
                 if (!string.IsNullOrWhiteSpace(SyslogServer))
                 {
                     try

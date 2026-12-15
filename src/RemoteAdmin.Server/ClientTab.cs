@@ -42,13 +42,17 @@ public sealed partial class ClientTab : UserControl
         _closeTabButton.AutoSize = true;
         _closeTabButton.Click += (_, _) => CloseTab();
 
+        var statsButton = new Button { Text = "Stats", AutoSize = true };
+        statsButton.Click += (_, _) => ShowChannelStats();
+
         var bottomButtons = new FlowLayoutPanel
         {
             Dock = DockStyle.Right,
-            Width = 190,
+            Width = 260,
             FlowDirection = FlowDirection.LeftToRight,
             WrapContents = false
         };
+        bottomButtons.Controls.Add(statsButton);
         bottomButtons.Controls.Add(_disconnectButton);
         bottomButtons.Controls.Add(_closeTabButton);
 
@@ -138,6 +142,25 @@ public sealed partial class ClientTab : UserControl
 
         _trafficGraph.Invalidate();
     }
+
+    private void ShowChannelStats()
+    {
+        var rows = _connection.ChannelBytes
+            .OrderByDescending(pair => pair.Value)
+            .Select(pair => new[] { ChannelName(pair.Key), pair.Value.ToString(), FormatSize(pair.Value) })
+            .ToArray();
+        using var dialog = new TextListForm("Channel statistics", new[] { "Channel", "Bytes", "Size" }, rows);
+        dialog.ShowDialog(this);
+    }
+
+    private static string ChannelName(int channel) => channel switch
+    {
+        Commands.ScreenChannel => "Screen",
+        Commands.AudioSystemChannel => "Audio (system)",
+        Commands.AudioMicrophoneChannel => "Audio (microphone)",
+        _ when channel >= Commands.FirstFileChannel => $"File transfer #{channel}",
+        _ => $"Channel {channel}"
+    };
 
     private void FindInTabs()
     {

@@ -47,19 +47,18 @@ _The dashboard, remote desktop, file manager and admin tools - screenshots comin
 
 ## Features
 
-* TCP transport with automatic failover across several server addresses (IPv4, IPv6, Tailscale, DNS name)
-* Encrypted communication (TLS 1.2/1.3, pinned server certificate, mTLS client certificates, optional PSK)
-* Remote desktop: multi-monitor, quality/FPS/width, fit/100 %/stretch, view-only mode, key combos, screenshots
-* Audio streaming: target system sound (WASAPI loopback) and microphone, 16 kHz PCM
-* File manager: browse, download (files or folder as ZIP), upload files/folders, rename, copy, search, hash, edit text, delete, recursive folder sizes, play media on the target
-* Process manager: CPU %, memory, company, path, priority, suspend/resume, end process or tree
-* Services: start/stop/restart, startup type, details
-* Startup manager: Run keys and startup folder entries
-* Software inventory, network tools (connections, ping, DNS, port test, traceroute)
-* Interactive shell (`cmd.exe` or PowerShell), registry editor, clipboard, sessions, power actions
-* Admin tools (elevated agents): local users, scheduled tasks, event log, PowerShell console
-* Client builder: hosts, PSK, pinning, mTLS, install location, autostart, keepalive, hidden attributes, assembly metadata and icon
-* Background deployment: hidden launchers, keepalive, autostart, install/uninstall scripts, remote uninstall from the dashboard
+* TCP transport with automatic failover across several server addresses (IPv4, IPv6, Tailscale, DNS name), backoff + jitter, WebSocket/HTTP transport, HTTP proxy, DNS-over-HTTPS
+* Encrypted communication (TLS 1.2/1.3, pinned server certificate, mTLS client certificates with allow-list or internal CA, optional PSK, TOTP 2FA on the dashboard)
+* Remote desktop: multi-monitor, quality/FPS/width, fit/100 %/stretch, zoom, view-only mode, key combos, screenshots, delta frames, adaptive bitrate, touch input, annotation, session recording (AVI)
+* Audio streaming: target system sound (stereo, WASAPI loopback) and microphone, Opus codec, per-source volume/gain, equalizer, noise gate, push-to-talk, VU meter, device selection
+* File manager: browse (local + remote panes), download (files or folder as ZIP), upload (resume, deduplication, compression, speed limit), rename, copy, search, hash (SHA-256/MD5/SHA-1/SHA-512), edit text, hex view, diff, folder compare, manifests, archives, delete (recycle bin), recursive folder sizes, play media on the target, WebDAV mount, ACL
+* Process manager: CPU %, memory, company, path, priority, suspend/resume, end process or tree, modules, memory map, threads, signature, owner, affinity, window actions, job limits, watchdog, CPU history
+* Services, drivers, devices, startup entries, software inventory with uninstall, network tools (connections, ping, DNS, port test, traceroute, DHCP renew), SOCKS5 proxy
+* Interactive shells (several at once, `cmd.exe` or PowerShell), script editor, registry editor with search, clipboard, sessions, power actions
+* Admin tools (elevated agents): local users and groups, scheduled tasks, event log, drivers, firewall, RDP, printers, disks (partitions, SMART, volumes, speed test), pagefile, restore points, WSL, Windows features, updates, background jobs, timeline, PowerShell console
+* Client builder: hosts, PSK, pinning, mTLS, install location, autostart method, keepalive, hidden attributes, assembly metadata, icon, UAC level, code signing, start delay, profiles, dry run, build reports
+* Background deployment: hidden launchers, keepalive, autostart, install/uninstall/rollback scripts, remote uninstall and agent update from the dashboard
+* Audit log with hash chain, compliance reports, read-only role, per-client tags/notes/colors/favorites, command palette, screens wall, localization (EN/FR), MSI installers, Chocolatey/WinGet manifests
 
 ## How it works
 
