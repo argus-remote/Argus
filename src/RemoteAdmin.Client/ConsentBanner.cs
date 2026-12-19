@@ -11,6 +11,7 @@ internal sealed class ConsentBanner : IDisposable
     private readonly Thread _thread;
     private readonly ManualResetEventSlim _shown = new();
     private Form? _form;
+    private Label? _label;
 
     public ConsentBanner(string text)
     {
@@ -30,14 +31,15 @@ internal sealed class ConsentBanner : IDisposable
                     Height = 32
                 };
 
-                _form.Controls.Add(new Label
+                _label = new Label
                 {
                     Text = "● " + text,
                     Dock = DockStyle.Fill,
                     TextAlign = ContentAlignment.MiddleCenter,
                     ForeColor = Color.White,
                     Font = new Font("Segoe UI", 9f)
-                });
+                };
+                _form.Controls.Add(_label);
 
                 var area = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1024, 768);
                 _form.Location = new Point(area.Right - _form.Width - 16, area.Bottom - _form.Height - 16);
@@ -56,6 +58,25 @@ internal sealed class ConsentBanner : IDisposable
         _thread.SetApartmentState(ApartmentState.STA);
         _thread.Start();
         _shown.Wait(2000);
+    }
+
+    /// <summary>Updates the message shown to the user (for example when control is taken).</summary>
+    public void Update(string text)
+    {
+        try
+        {
+            _label?.BeginInvoke(new Action(() =>
+            {
+                if (_label is not null)
+                {
+                    _label.Text = "● " + text;
+                }
+            }));
+        }
+        catch
+        {
+            // The banner is already gone.
+        }
     }
 
     public void Dispose()

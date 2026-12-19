@@ -94,6 +94,24 @@ public sealed record ManifestResultDto(string Manifest, int Files);
 
 public sealed record ManifestVerifyDto(int Ok, string[] Missing, string[] Mismatched);
 
+public sealed record ZipEntryDto(string Name, long Size, long CompressedSize, string Modified);
+
+public sealed record ZipEntryListDto(string Path, ZipEntryDto[] Entries);
+
+public sealed record DuplicateGroupDto(string Hash, long Size, string[] Paths);
+
+public sealed record DuplicateListDto(DuplicateGroupDto[] Groups, long WastedBytes);
+
+public sealed record MetadataFieldDto(string Name, string Value);
+
+public sealed record FileMetadataDto(string Path, MetadataFieldDto[] Fields);
+
+public sealed record ImageConvertRequest(string[] Paths, string Format, int Quality = 85);
+
+public sealed record ImageConvertResultDto(int Converted, string[] Outputs, string[] Errors);
+
+public sealed record BinaryCompareDto(bool Equal, long FirstDifference, long Length, string LeftHex, string RightHex);
+
 public sealed record FileLockListDto(string Path, string[] Processes);
 
 public sealed record FilePropertiesDto(
@@ -120,7 +138,12 @@ public sealed record ProcessEntryDto(
     DateTimeOffset? StartTime,
     string Path,
     string Company,
-    string Description);
+    string Description,
+    long PrivateBytes = 0,
+    long PagedBytes = 0,
+    int Handles = 0,
+    int Threads = 0,
+    long VirtualBytes = 0);
 
 public sealed record ProcessListDto(ProcessEntryDto[] Processes);
 
@@ -176,7 +199,10 @@ public sealed record PortTestDto(string Host, int Port, bool Reachable, double E
 
 public sealed record ResolveResultDto(string Host, string[] Addresses);
 
-public sealed record ClipboardDto(string Text);
+public sealed record ClipboardDto(string Text, string Image = "");
+
+/// <summary>One line of the operator &lt;-&gt; target chat: who wrote it, the text and a timestamp.</summary>
+public sealed record ChatLineDto(string From, string Text, string Time);
 
 public sealed record ShellStartDto(int ShellId, string ShellType);
 
@@ -231,7 +257,7 @@ public sealed record UserAdminRequest(string Name, bool IsAdmin);
 
 public sealed record UserRenameRequest(string Name, string NewName);
 
-public sealed record ScheduledTaskDto(string Name, string Status, string RunAs, string Action);
+public sealed record ScheduledTaskDto(string Name, string Status, string RunAs, string Action, string Scope = "");
 
 public sealed record ScheduledTaskListDto(ScheduledTaskDto[] Tasks);
 
@@ -267,6 +293,8 @@ public sealed record FirewallRuleListDto(FirewallRuleDto[] Rules);
 
 public sealed record FirewallRuleSetRequest(string Name, bool Enabled);
 
+public sealed record FirewallRuleCreateRequest(string Name, string Direction, string Action, string Protocol, string LocalPorts, string Program);
+
 public sealed record PrinterDefaultRequest(string Name);
 
 public sealed record PrintJobDto(int Id, string Document, string Owner, int Pages, string Status);
@@ -299,6 +327,8 @@ public sealed record MsiInstallRequest(string Path);
 
 public sealed record ProductKeyDto(string Key);
 
+public sealed record ProductKeyRequest(string Key);
+
 public sealed record GrepMatchDto(string Path, int Line, string Text);
 
 public sealed record GrepResultDto(GrepMatchDto[] Matches, bool Truncated);
@@ -329,7 +359,110 @@ public sealed record HotFixDto(string Id, string Description, string InstalledOn
 
 public sealed record HotFixListDto(HotFixDto[] Updates);
 
-public sealed record PrinterDto(string Name, string Driver, string Port, string ShareName);
+// ---------------------------------------------------------------- diagnostics
+
+public sealed record BatteryInfoDto(string Name, int ChargePercent, string Status, int EstimatedMinutes, string Chemistry, int DesignVoltageMv, string DeviceId = "", string Kind = "", bool? Online = null);
+
+public sealed record BatteryListDto(
+    BatteryInfoDto[] Devices,
+    bool? AcOnline = null,
+    string PowerSupplyState = "",
+    string[]? UpsDevices = null,
+    string CmosBattery = "");
+
+public sealed record PendingCheckDto(string Name, bool Pending);
+
+public sealed record PendingRebootDto(bool RebootRequired, PendingCheckDto[] Checks);
+
+public sealed record CrashEntryDto(string Time, int EventId, string Source, string Details);
+
+public sealed record CrashListDto(CrashEntryDto[] Crashes, int Minidumps);
+
+public sealed record FontEntryDto(string Name, string File);
+
+public sealed record FontListDto(FontEntryDto[] Fonts);
+
+public sealed record FileAssociationDto(string Extension, string ProgId, string Command);
+
+public sealed record AssociationListDto(FileAssociationDto[] Associations);
+
+public sealed record CertificateEntryDto(string Store, string Subject, string Issuer, string Thumbprint, string Expires, bool HasPrivateKey);
+
+public sealed record CertificateListDto(CertificateEntryDto[] Certificates);
+
+public sealed record SmbShareDto(string Name, string Path, string Description);
+
+public sealed record SmbSessionDto(string User, string Computer, int OpenFiles);
+
+public sealed record SmbInfoDto(SmbShareDto[] Shares, SmbSessionDto[] Sessions, string[] OpenFiles);
+
+public sealed record NfsShareDto(string Name, string Path, string Permission);
+
+public sealed record NfsShareListDto(NfsShareDto[] Shares, string Note);
+
+public sealed record AntivirusProductDto(string Name, string State, string Executable);
+
+public sealed record AntivirusListDto(AntivirusProductDto[] Products);
+
+public sealed record MemoryModuleDto(string Slot, long CapacityBytes, int SpeedMHz, string Manufacturer, string PartNumber);
+
+public sealed record MemoryModuleListDto(MemoryModuleDto[] Modules, long TotalBytes);
+
+public sealed record ProcessIoDto(int Pid, string Name, long ReadBytes, long WriteBytes, long ReadOperations, long WriteOperations);
+
+public sealed record ProcessIoListDto(ProcessIoDto[] Processes);
+
+public sealed record EolItemDto(string Component, string Version, string Status);
+
+public sealed record EolReportDto(EolItemDto[] Items);
+
+public sealed record StoragePoolDto(string Name, string Health, long SizeBytes, long AllocatedBytes);
+
+public sealed record StorageDiskDto(string Name, string Media, string Health, long SizeBytes, string BusType);
+
+public sealed record StorageInfoDto(StoragePoolDto[] Pools, StorageDiskDto[] Disks, string Note);
+
+public sealed record CleanupTargetDto(string Path, long SizeBytes, bool Exists);
+
+public sealed record CleanupEstimateDto(CleanupTargetDto[] Targets, long TotalBytes);
+
+public sealed record AgentSummaryDto(string Os, string Machine, string User, int Processors, long RamBytes, int SoftwareCount, string Uptime, string AgentVersion);
+
+public sealed record EnvironmentDiffEntryDto(string Name, string Machine, string User, string State);
+
+public sealed record EnvironmentDiffDto(EnvironmentDiffEntryDto[] Entries);
+
+public sealed record UsbDeviceDto(string Name, string Status, string DeviceId);
+
+public sealed record UsbDeviceListDto(UsbDeviceDto[] Devices);
+
+public sealed record PowerProfileDto(string Name, bool Active);
+
+public sealed record PowerProfileListDto(PowerProfileDto[] Profiles, string Active);
+
+public sealed record SecureBootDto(bool? SecureBoot, string TpmVersion, string TpmManufacturer, string TpmState);
+
+public sealed record BitLockerVolumeDto(string Drive, string Status, string Protection, string Method);
+
+public sealed record BitLockerListDto(BitLockerVolumeDto[] Volumes, string Note);
+
+public sealed record HardwareErrorDto(string Time, int EventId, string Source, string Details);
+
+public sealed record HardwareErrorListDto(HardwareErrorDto[] Errors);
+
+public sealed record ThirdPartyServiceDto(string Name, string DisplayName, string State, string Account, string Path);
+
+public sealed record ThirdPartyServiceListDto(ThirdPartyServiceDto[] Services);
+
+public sealed record ActivationDto(string Product, string Status, string PartialKey, string GracePeriod);
+
+public sealed record ActivationStatusDto(ActivationDto[] Products);
+
+public sealed record SessionResourceDto(int SessionId, long MemoryBytes, double CpuSeconds);
+
+public sealed record SessionResourceListDto(SessionResourceDto[] Sessions);
+
+public sealed record PrinterDto(string Name, string Driver, string Port, string ShareName, string Status = "", bool Offline = false, int Jobs = 0);
 
 public sealed record PrinterListDto(PrinterDto[] Printers);
 
@@ -353,7 +486,19 @@ public sealed record SocksConnectRequest(int Channel, string Host, int Port);
 
 public sealed record CursorDto(int X, int Y);
 
+/// <summary>
+/// Remote cursor sample: position normalized (0..1) inside the captured area, the icon
+/// hotspot in pixels, and the icon itself (base64 PNG) only when the shape changed.
+/// </summary>
+public sealed record RemoteCursorDto(double X, double Y, int HotspotX, int HotspotY, string? Shape = null);
+
+public sealed record ConsentResultDto(bool Accepted);
+
 public sealed record UpdateRequest(int Channel, long Size, string Hash = "");
+
+public sealed record ReconnectRequest(string Host);
+
+public sealed record ReconnectDto(string[] Hosts);
 
 public sealed record UpdateDto(string Title, long SizeBytes, bool Downloaded);
 
@@ -374,6 +519,10 @@ public sealed record PartitionDto(string DeviceId, int DiskIndex, int Index, lon
 public sealed record PartitionListDto(PartitionDto[] Partitions);
 
 public sealed record SmartDto(string Instance, bool PredictFailure, int Reason);
+
+public sealed record SmartAttributeDto(string Instance, int Id, string Name, int Value, uint Raw);
+
+public sealed record SmartAttributeListDto(SmartAttributeDto[] Attributes);
 
 public sealed record SmartListDto(SmartDto[] Entries);
 

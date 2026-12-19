@@ -1,7 +1,10 @@
 using System.Diagnostics;
+using System.Diagnostics.Eventing.Reader;
 using System.DirectoryServices;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
+using System.Text.RegularExpressions;
+using Microsoft.Win32;
 using RemoteAdmin.Shared;
 
 namespace RemoteAdmin.Client;
@@ -174,17 +177,18 @@ internal static class AdminTools
 
     public static ScheduledTaskListDto ListTasks()
     {
-        var output = Run("schtasks.exe", "/query /fo CSV /nh");
+        // Verbose CSV: HostName, TaskName, Next Run, Status, Logon Mode, …, Task To Run(8), …, Run As User(14).
+        var output = Run("schtasks.exe", "/query /fo CSV /v /nh");
         var tasks = new List<ScheduledTaskDto>();
         foreach (var line in output.Split('\n', StringSplitOptions.RemoveEmptyEntries))
         {
             var columns = SplitCsv(line.Trim());
-            if (columns.Count < 3)
+            if (columns.Count < 15)
             {
                 continue;
             }
 
-            var name = columns[0];
+            var name = columns[1];
             if (name.Equals("TaskName", StringComparison.OrdinalIgnoreCase)
                 || name.StartsWith("\\Microsoft\\", StringComparison.OrdinalIgnoreCase)
                 || name.StartsWith("\\MicrosoftEdge", StringComparison.OrdinalIgnoreCase))
@@ -192,7 +196,16 @@ internal static class AdminTools
                 continue;
             }
 
-            tasks.Add(new ScheduledTaskDto(name, columns[2], "", columns[1]));
+            var runAs = columns[14].Trim();
+            // Tasks registered for the signed-in user are "user" tasks, the rest belong to the machine.
+            var scope = runAs.Equals(Environment.UserName, StringComparison.OrdinalIgnoreCase) ? "user" : "machine";
+            var action = columns[8].Trim();
+            if (action.Length > 120)
+            {
+                action = action[..120] + "…";
+            }
+
+            tasks.Add(new ScheduledTaskDto(name, columns[3], runAs, action, scope));
         }
 
         return new ScheduledTaskListDto(tasks.OrderBy(task => task.Name, StringComparer.OrdinalIgnoreCase).ToArray());
@@ -447,6 +460,40 @@ internal static class AdminTools
         return new { };
     }
 
+    /// <summary>Creates a firewall rule (netsh) - works when the agent is elevated.</summary>
+    public static object CreateFirewallRule(FirewallRuleCreateRequest request)
+    {
+        RequireElevated();
+        if (string.IsNullOrWhiteSpace(request.Name))
+        {
+            throw new ArgumentException("A rule name is required.");
+        }
+
+        var direction = request.Direction.Trim().Equals("out", StringComparison.OrdinalIgnoreCase) ? "out" : "in";
+        var action = request.Action.Trim().Equals("block", StringComparison.OrdinalIgnoreCase) ? "block" : "allow";
+        var protocol = request.Protocol.Trim().ToUpperInvariant() switch
+        {
+            "TCP" => "TCP",
+            "UDP" => "UDP",
+            "ICMPV4" => "icmpv4",
+            "ICMPV6" => "icmpv6",
+            _ => "any"
+        };
+        var arguments = $"advfirewall firewall add rule name=\"{request.Name.Trim().Replace("\"", "")}\" dir={direction} action={action} protocol={protocol}";
+        if (protocol is "TCP" or "UDP" && request.LocalPorts.Trim().Length > 0)
+        {
+            arguments += $" localport={request.LocalPorts.Trim()}";
+        }
+
+        if (request.Program.Trim().Length > 0)
+        {
+            arguments += $" program=\"{request.Program.Trim()}\"";
+        }
+
+        Run("netsh.exe", arguments);
+        return new { };
+    }
+
     public static PrintJobListDto ListPrintJobs()
     {
         var jobs = new List<PrintJobDto>();
@@ -633,6 +680,32 @@ internal static class AdminTools
 
     public static PrinterListDto ListPrinters()
     {
+        var statuses = new Dictionary<string, (string Status, bool Offline, int Jobs)>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            using var searcher = new System.Management.ManagementObjectSearcher(
+                "SELECT Name, PrinterStatus, WorkOffline, Jobs FROM Win32_Printer");
+            foreach (System.Management.ManagementObject printer in searcher.Get())
+            {
+                using (printer)
+                {
+                    var name = printer["Name"]?.ToString() ?? "";
+                    statuses[name] = (
+                        Convert.ToInt32(printer["PrinterStatus"] ?? 0) switch
+                        {
+                            1 => "other", 2 => "unknown", 3 => "idle", 4 => "printing", 5 => "warming up",
+                            6 => "stopped printing", 7 => "offline", _ => "unknown"
+                        },
+                        Convert.ToBoolean(printer["WorkOffline"] ?? false),
+                        Convert.ToInt32(printer["Jobs"] ?? 0));
+                }
+            }
+        }
+        catch
+        {
+            // Spooler unavailable: list the registry entries without live status.
+        }
+
         var printers = new List<PrinterDto>();
         using (var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Print\Printers"))
         {
@@ -646,11 +719,15 @@ internal static class AdminTools
                         continue;
                     }
 
+                    statuses.TryGetValue(name, out var status);
                     printers.Add(new PrinterDto(
                         name,
                         sub.GetValue("DriverName")?.ToString() ?? "",
                         sub.GetValue("Port")?.ToString() ?? "",
-                        sub.GetValue("Share Name")?.ToString() ?? ""));
+                        sub.GetValue("Share Name")?.ToString() ?? "",
+                        status.Status ?? "",
+                        status.Offline,
+                        status.Jobs));
                 }
             }
         }
@@ -1361,11 +1438,35 @@ internal static class AdminTools
         return new ProductKeyDto(formatted);
     }
 
+    public static AdminShellResultDto ProductKeySet(ProductKeyRequest request)
+    {
+        var raw = new string((request.Key ?? "").Where(char.IsLetterOrDigit).ToArray()).ToUpperInvariant();
+        if (raw.Length != 25)
+        {
+            throw new InvalidOperationException("A product key has exactly 25 characters (5 groups of 5).");
+        }
+
+        var key = string.Join("-", Enumerable.Range(0, 5).Select(index => raw.Substring(index * 5, 5)));
+        return RunShell("cscript.exe", $"//nologo \"{Path.Combine(Environment.SystemDirectory, "slmgr.vbs")}\" /ipk {key}");
+    }
+
+    public static AdminShellResultDto ProductKeyClear()
+    {
+        return RunShell("cscript.exe", $"//nologo \"{Path.Combine(Environment.SystemDirectory, "slmgr.vbs")}\" /upk");
+    }
+
     // ---------------------------------------------------------------- sessions / license / msi
 
     public static object LogoffSession(SessionIdRequest request)
     {
         Run("logoff.exe", request.Id.ToString());
+        return new { };
+    }
+
+    /// <summary>Disconnects a session (the user can reconnect later, unlike a logoff).</summary>
+    public static object DisconnectSession(SessionIdRequest request)
+    {
+        Run("tsdiscon.exe", request.Id.ToString());
         return new { };
     }
 
@@ -1514,8 +1615,36 @@ internal static class AdminTools
 
     // ---------------------------------------------------------------- network / tasks / updates
 
-    public static AdminShellResultDto RenewNetwork()
+    /// <summary>
+    /// Starts one PowerShell command through a UAC prompt on the target's interactive
+    /// desktop. Works even when the agent itself is not elevated (the user must accept).
+    /// </summary>
+    public static ProcessRunDto StartElevated(AdminShellRequest request)
     {
+        if (string.IsNullOrWhiteSpace(request.Command))
+        {
+            throw new ArgumentException("A command is required.");
+        }
+
+        var startInfo = new ProcessStartInfo("powershell.exe", "-NoProfile -WindowStyle Hidden -Command " + request.Command)
+        {
+            UseShellExecute = true,
+            Verb = "runas",
+            WindowStyle = ProcessWindowStyle.Hidden
+        };
+        try
+        {
+            using var process = Process.Start(startInfo) ?? throw new InvalidOperationException("Could not start the elevated process");
+            return new ProcessRunDto(process.Id, "powershell.exe");
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            throw new UnauthorizedAccessException("Elevation was refused on the target (or no user could accept the UAC prompt).");
+        }
+    }
+
+
+    public static AdminShellResultDto RenewNetwork()    {
         var renew = RunCapture("ipconfig.exe", "/renew");
         var flush = RunCapture("ipconfig.exe", "/flushdns");
         return new AdminShellResultDto((renew.Output + Environment.NewLine + flush.Output).Trim(), renew.ExitCode);
@@ -1548,6 +1677,37 @@ internal static class AdminTools
     }
 
     // ---------------------------------------------------------------- start process
+
+    /// <summary>Runs a program as SYSTEM through a temporary service (like PsExec -s). Requires elevation.</summary>
+    public static object RunAsSystem(StartProcessRequest request)
+    {
+        RequireElevated();
+        if (string.IsNullOrWhiteSpace(request.Path) || !File.Exists(request.Path))
+        {
+            throw new FileNotFoundException($"Program not found: {request.Path}");
+        }
+
+        var serviceName = "ArgusExec" + Guid.NewGuid().ToString("N")[..8];
+        var commandLine = $"cmd.exe /c start \"\" \"{request.Path}\" {request.Arguments}";
+        try
+        {
+            Run("sc.exe", $"create {serviceName} binPath= \"{commandLine}\" type= own start= demand");
+            Run("sc.exe", $"start {serviceName}");
+        }
+        finally
+        {
+            try
+            {
+                Run("sc.exe", $"delete {serviceName}");
+            }
+            catch
+            {
+                // The service may already be gone.
+            }
+        }
+
+        return new { };
+    }
 
     public static ProcessRunDto StartProcess(StartProcessRequest request)
     {
@@ -1612,6 +1772,75 @@ internal static class AdminTools
 
         return new SmartListDto(entries.ToArray());
     }
+
+    /// <summary>Raw ATA SMART attributes (temperature, reallocated sectors…) decoded from WMI.</summary>
+    public static SmartAttributeListDto SmartAttributes()
+    {
+        var attributes = new List<SmartAttributeDto>();
+        try
+        {
+            using var searcher = new System.Management.ManagementObjectSearcher(
+                @"root\wmi",
+                "SELECT InstanceName, VendorSpecific FROM MSStorageDriver_FailurePredictData");
+            foreach (System.Management.ManagementObject data in searcher.Get())
+            {
+                using (data)
+                {
+                    var instance = data["InstanceName"]?.ToString() ?? "";
+                    if (data["VendorSpecific"] is not byte[] raw || raw.Length < 2)
+                    {
+                        continue;
+                    }
+
+                    // 2-byte header, then 30 entries of 12 bytes: id, flags, value, worst, 6 raw bytes.
+                    for (var index = 0; index < 30; index++)
+                    {
+                        var offset = 2 + index * 12;
+                        if (offset + 12 > raw.Length)
+                        {
+                            break;
+                        }
+
+                        var id = raw[offset];
+                        if (id == 0)
+                        {
+                            continue;
+                        }
+
+                        var value = raw[offset + 3];
+                        var rawValue = (uint)(raw[offset + 5]
+                                              | raw[offset + 6] << 8
+                                              | raw[offset + 7] << 16
+                                              | raw[offset + 8] << 24);
+                        attributes.Add(new SmartAttributeDto(instance, id, SmartAttributeName(id), value, rawValue));
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Some machines do not expose SMART through WMI.
+        }
+
+        return new SmartAttributeListDto(attributes.ToArray());
+    }
+
+    private static string SmartAttributeName(int id) => id switch
+    {
+        0x01 => "Read error rate",
+        0x03 => "Spin-up time",
+        0x05 => "Reallocated sectors",
+        0x09 => "Power-on hours",
+        0x0C => "Power cycle count",
+        0xBB => "Uncorrectable errors",
+        0xC2 => "Temperature",
+        0xC5 => "Pending sectors",
+        0xC6 => "Offline uncorrectable",
+        0xC7 => "CRC errors",
+        0xE9 => "Media wearout",
+        0xF1 => "Total host writes",
+        _ => $"Attribute 0x{id:X2}"
+    };
 
     // ---------------------------------------------------------------- volumes
 
@@ -1700,11 +1929,1061 @@ internal static class AdminTools
         return new AdminShellResultDto(text, process.HasExited ? process.ExitCode : -1);
     }
 
+    // ---------------------------------------------------------------- diagnostics
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SystemPowerStatus
+    {
+        public byte ACLineStatus;
+        public byte BatteryFlag;
+        public byte BatteryLifePercent;
+        public byte SystemStatusFlag;
+        public int BatteryLifeTime;
+        public int BatteryFullLifeTime;
+    }
+
+    [DllImport("kernel32.dll")]
+    private static extern bool GetSystemPowerStatus(out SystemPowerStatus status);
+
+    public static BatteryListDto Battery()
+    {
+        var devices = new List<BatteryInfoDto>();
+        try
+        {
+            using var searcher = new System.Management.ManagementObjectSearcher(
+                "SELECT Name, EstimatedChargeRemaining, BatteryStatus, EstimatedRunTime, Chemistry, DesignVoltage, DeviceID FROM Win32_Battery");
+            foreach (System.Management.ManagementObject battery in searcher.Get())
+            {
+                using (battery)
+                {
+                    var status = Convert.ToInt32(battery["BatteryStatus"] ?? 0) switch
+                    {
+                        1 => "Discharging",
+                        2 => "AC power",
+                        3 => "Fully charged",
+                        4 => "Low",
+                        5 => "Critical",
+                        6 => "Charging",
+                        7 => "Charging (high)",
+                        8 => "Charging (low)",
+                        9 => "Charging (critical)",
+                        _ => "Unknown"
+                    };
+                    var name = battery["Name"]?.ToString() ?? "";
+                    var deviceId = battery["DeviceID"]?.ToString() ?? "";
+                    var kind = (name + " " + deviceId).Contains("UPS", StringComparison.OrdinalIgnoreCase) ? "ups"
+                        : (name + " " + deviceId).Contains("CMOS", StringComparison.OrdinalIgnoreCase) ? "cmos"
+                        : "battery";
+                    devices.Add(new BatteryInfoDto(
+                        name,
+                        Convert.ToInt32(battery["EstimatedChargeRemaining"] ?? 0),
+                        status,
+                        Convert.ToInt32(battery["EstimatedRunTime"] ?? 0),
+                        battery["Chemistry"]?.ToString() ?? "",
+                        Convert.ToInt32(battery["DesignVoltage"] ?? 0),
+                        deviceId,
+                        kind));
+                }
+            }
+        }
+        catch
+        {
+            // WMI unavailable.
+        }
+
+        // AC line + battery flags from the kernel (also covers UPS-backed desktops).
+        bool? acOnline = null;
+        if (GetSystemPowerStatus(out var power))
+        {
+            acOnline = power.ACLineStatus switch { 0 => false, 1 => true, _ => null };
+            if (power.BatteryFlag is not (128 or 255) && power.BatteryLifePercent != 255 && devices.Count == 0)
+            {
+                devices.Add(new BatteryInfoDto(
+                    "System battery",
+                    power.BatteryLifePercent,
+                    power.ACLineStatus == 1 ? "AC power" : "Discharging",
+                    power.BatteryLifeTime > 0 ? power.BatteryLifeTime / 60 : 0,
+                    "",
+                    0,
+                    "",
+                    "battery"));
+            }
+        }
+
+        // UPS units show up as PnP devices even when Win32_Battery does not list them.
+        var ups = new List<string>();
+        try
+        {
+            using var searcher = new System.Management.ManagementObjectSearcher(
+                "SELECT Name, Status FROM Win32_PnPEntity WHERE Name LIKE '%UPS%'");
+            foreach (System.Management.ManagementObject entity in searcher.Get())
+            {
+                using (entity)
+                {
+                    var name = entity["Name"]?.ToString() ?? "";
+                    if (name.Length > 0)
+                    {
+                        ups.Add($"{name} ({entity["Status"]})");
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // PnP query unavailable.
+        }
+
+        // Power supply state reported by the firmware: the closest thing to a CMOS/UPS health flag.
+        var supplyState = "";
+        try
+        {
+            using var searcher = new System.Management.ManagementObjectSearcher("SELECT PowerSupplyState FROM Win32_ComputerSystem");
+            foreach (System.Management.ManagementObject system in searcher.Get())
+            {
+                using (system)
+                {
+                    supplyState = Convert.ToInt32(system["PowerSupplyState"] ?? 0) switch
+                    {
+                        2 => "unknown",
+                        3 => "safe",
+                        4 => "warning",
+                        5 => "critical",
+                        _ => "other"
+                    };
+                }
+            }
+        }
+        catch
+        {
+            // No firmware state.
+        }
+
+        var cmos = devices.FirstOrDefault(device => device.Kind == "cmos") is { } cmosDevice
+            ? $"CMOS battery reported by firmware: {cmosDevice.ChargePercent} % ({cmosDevice.Status})"
+            : "CMOS battery state is not exposed by the firmware or the Windows API";
+
+        if (devices.Count == 0)
+        {
+            devices.Add(new BatteryInfoDto("No battery", 0, "AC power only", 0, "", 0));
+        }
+
+        return new BatteryListDto(devices.ToArray(), acOnline, supplyState, ups.ToArray(), cmos);
+    }
+
+    public static PendingRebootDto PendingReboot()
+    {
+        var checks = new List<PendingCheckDto>
+        {
+            new("Windows Update", KeyExists(@"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired")),
+            new("Component Based Servicing", KeyExists(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending")),
+            new("Pending file rename", HasPendingFileRename()),
+            new("Computer rename", HasPendingComputerRename())
+        };
+        return new PendingRebootDto(checks.Exists(check => check.Pending), checks.ToArray());
+    }
+
+    private static RegistryKey? OpenMachineKey(string path) =>
+        RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64).OpenSubKey(path);
+
+    private static bool KeyExists(string path)
+    {
+        using var key = OpenMachineKey(path);
+        return key is not null;
+    }
+
+    private static bool HasPendingFileRename()
+    {
+        using var key = OpenMachineKey(@"SYSTEM\CurrentControlSet\Control\Session Manager");
+        return key?.GetValue("PendingFileRenameOperations") is string[] { Length: > 0 };
+    }
+
+    private static bool HasPendingComputerRename()
+    {
+        using var active = OpenMachineKey(@"SYSTEM\CurrentControlSet\Control\ComputerName\ActiveComputerName");
+        using var pending = OpenMachineKey(@"SYSTEM\CurrentControlSet\Control\ComputerName\ComputerName");
+        return !string.Equals(
+            active?.GetValue("ComputerName")?.ToString(),
+            pending?.GetValue("ComputerName")?.ToString(),
+            StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static CrashListDto Crashes()
+    {
+        var crashes = new List<CrashEntryDto>();
+        try
+        {
+            using var reader = new EventLogReader(new EventLogQuery(
+                "System",
+                PathType.LogName,
+                "*[System[(EventID=41 or EventID=1001 or EventID=6008)]]"));
+            while (crashes.Count < 200)
+            {
+                using var record = reader.ReadEvent();
+                if (record is null)
+                {
+                    break;
+                }
+
+                var details = "";
+                try
+                {
+                    details = (record.FormatDescription() ?? "").Replace("\r", " ").Replace("\n", " ").Trim();
+                }
+                catch
+                {
+                    // The provider's message DLL may be missing.
+                }
+
+                if (details.Length > 300)
+                {
+                    details = details[..300] + "…";
+                }
+
+                crashes.Add(new CrashEntryDto(
+                    record.TimeCreated?.ToString("yyyy-MM-dd HH:mm:ss") ?? "",
+                    record.Id,
+                    record.ProviderName ?? "",
+                    details));
+            }
+        }
+        catch
+        {
+            // Event log unavailable: return what we have.
+        }
+
+        var minidumps = 0;
+        try
+        {
+            const string folder = @"C:\Windows\Minidump";
+            if (Directory.Exists(folder))
+            {
+                minidumps = Directory.GetFiles(folder, "*.dmp").Length;
+            }
+        }
+        catch
+        {
+            // Minidump folder unreadable.
+        }
+
+        return new CrashListDto(
+            crashes.OrderByDescending(crash => crash.Time, StringComparer.Ordinal).ToArray(),
+            minidumps);
+    }
+
+    public static FontListDto Fonts()
+    {
+        var fonts = new List<FontEntryDto>();
+        using var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts");
+        foreach (var name in key?.GetValueNames() ?? Array.Empty<string>())
+        {
+            fonts.Add(new FontEntryDto(name, key!.GetValue(name)?.ToString() ?? ""));
+        }
+
+        return new FontListDto(fonts.OrderBy(font => font.Name, StringComparer.OrdinalIgnoreCase).ToArray());
+    }
+
+    public static AssociationListDto Associations()
+    {
+        var associations = new List<FileAssociationDto>();
+        using var classes = Registry.ClassesRoot;
+        foreach (var extension in classes.GetSubKeyNames()
+                     .Where(name => name.StartsWith('.'))
+                     .OrderBy(name => name, StringComparer.OrdinalIgnoreCase))
+        {
+            using var extensionKey = classes.OpenSubKey(extension);
+            var progId = extensionKey?.GetValue("")?.ToString() ?? "";
+            var command = "";
+            if (progId.Length > 0)
+            {
+                using var commandKey = classes.OpenSubKey($@"{progId}\shell\open\command");
+                command = commandKey?.GetValue("")?.ToString() ?? "";
+            }
+
+            associations.Add(new FileAssociationDto(extension, progId, command));
+        }
+
+        return new AssociationListDto(associations.ToArray());
+    }
+
+    public static CertificateListDto Certificates()
+    {
+        var entries = new List<CertificateEntryDto>();
+        foreach (var storeName in new[]
+                 {
+                     System.Security.Cryptography.X509Certificates.StoreName.My,
+                     System.Security.Cryptography.X509Certificates.StoreName.Root,
+                     System.Security.Cryptography.X509Certificates.StoreName.CertificateAuthority,
+                     System.Security.Cryptography.X509Certificates.StoreName.TrustedPublisher
+                 })
+        {
+            try
+            {
+                using var store = new System.Security.Cryptography.X509Certificates.X509Store(
+                    storeName,
+                    System.Security.Cryptography.X509Certificates.StoreLocation.LocalMachine);
+                store.Open(System.Security.Cryptography.X509Certificates.OpenFlags.ReadOnly
+                           | System.Security.Cryptography.X509Certificates.OpenFlags.OpenExistingOnly);
+                foreach (var certificate in store.Certificates)
+                {
+                    using (certificate)
+                    {
+                        entries.Add(new CertificateEntryDto(
+                            storeName.ToString(),
+                            certificate.Subject,
+                            certificate.Issuer,
+                            certificate.Thumbprint,
+                            certificate.NotAfter.ToString("yyyy-MM-dd"),
+                            certificate.HasPrivateKey));
+                    }
+                }
+            }
+            catch
+            {
+                // A store that cannot be opened is skipped.
+            }
+        }
+
+        return new CertificateListDto(entries.OrderBy(entry => entry.Expires, StringComparer.Ordinal).ToArray());
+    }
+
+    public static SmbInfoDto Smb()
+    {
+        var shares = new List<SmbShareDto>();
+        var sessions = new List<SmbSessionDto>();
+        var openFiles = new List<string>();
+        try
+        {
+            using var searcher = new System.Management.ManagementObjectSearcher("SELECT Name, Path, Description FROM Win32_Share");
+            foreach (System.Management.ManagementObject share in searcher.Get())
+            {
+                using (share)
+                {
+                    shares.Add(new SmbShareDto(
+                        share["Name"]?.ToString() ?? "",
+                        share["Path"]?.ToString() ?? "",
+                        share["Description"]?.ToString() ?? ""));
+                }
+            }
+        }
+        catch
+        {
+            // Sharing service unavailable.
+        }
+
+        try
+        {
+            using var searcher = new System.Management.ManagementObjectSearcher("SELECT UserName, ComputerName, NumOpens FROM Win32_ServerSession");
+            foreach (System.Management.ManagementObject session in searcher.Get())
+            {
+                using (session)
+                {
+                    sessions.Add(new SmbSessionDto(
+                        session["UserName"]?.ToString() ?? "",
+                        session["ComputerName"]?.ToString() ?? "",
+                        Convert.ToInt32(session["NumOpens"] ?? 0)));
+                }
+            }
+        }
+        catch
+        {
+            // Listing sessions needs elevation on some systems.
+        }
+
+        try
+        {
+            using var searcher = new System.Management.ManagementObjectSearcher("SELECT PathName FROM Win32_ServerConnection");
+            foreach (System.Management.ManagementObject file in searcher.Get())
+            {
+                using (file)
+                {
+                    openFiles.Add(file["PathName"]?.ToString() ?? "");
+                }
+            }
+        }
+        catch
+        {
+            // Same: best effort.
+        }
+
+        return new SmbInfoDto(shares.ToArray(), sessions.ToArray(), openFiles.ToArray());
+    }
+
+    /// <summary>NFS exports published by the Windows NFS server (empty with a note when the role is absent).</summary>
+    public static NfsShareListDto NfsShares()
+    {
+        var shares = new List<NfsShareDto>();
+        try
+        {
+            var output = Run(
+                "powershell.exe",
+                "-NoProfile -NonInteractive -Command \"Get-NfsShare | Select-Object Name,Path,Permission | ConvertTo-Csv -NoTypeInformation\"");
+            foreach (var line in output.Split('\n', StringSplitOptions.RemoveEmptyEntries).Skip(1))
+            {
+                var columns = SplitCsv(line.Trim());
+                if (columns.Count >= 3)
+                {
+                    shares.Add(new NfsShareDto(columns[0], columns[1], columns[2]));
+                }
+            }
+
+            return new NfsShareListDto(
+                shares.ToArray(),
+                shares.Count == 0 ? "No NFS share published (the NFS server role may not be installed)." : "");
+        }
+        catch (Exception exception)
+        {
+            return new NfsShareListDto(shares.ToArray(), "NFS is not available: " + exception.Message);
+        }
+    }
+
+    public static AntivirusListDto Antivirus()
+    {
+        var products = new List<AntivirusProductDto>();
+        try
+        {
+            using var searcher = new System.Management.ManagementObjectSearcher(
+                @"root\SecurityCenter2",
+                "SELECT displayName, productState, pathToSignedProductExe FROM AntiVirusProduct");
+            foreach (System.Management.ManagementObject product in searcher.Get())
+            {
+                using (product)
+                {
+                    var state = Convert.ToInt32(product["productState"] ?? 0);
+                    var middle = (state >> 8) & 0xFF;
+                    var enabled = middle is 0x10 or 0x11;
+                    var upToDate = middle is 0x10 or 0x00;
+                    products.Add(new AntivirusProductDto(
+                        product["displayName"]?.ToString() ?? "",
+                        $"{(enabled ? "enabled" : "disabled")}, signatures {(upToDate ? "up to date" : "outdated")} (0x{state:X6})",
+                        product["pathToSignedProductExe"]?.ToString() ?? ""));
+                }
+            }
+        }
+        catch
+        {
+            // SecurityCenter2 is absent on Windows Server.
+        }
+
+        return new AntivirusListDto(products.ToArray());
+    }
+
+    public static MemoryModuleListDto MemoryModules()
+    {
+        var modules = new List<MemoryModuleDto>();
+        using var searcher = new System.Management.ManagementObjectSearcher(
+            "SELECT Capacity, Speed, Manufacturer, PartNumber, DeviceLocator, BankLabel FROM Win32_PhysicalMemory");
+        foreach (System.Management.ManagementObject memory in searcher.Get())
+        {
+            using (memory)
+            {
+                modules.Add(new MemoryModuleDto(
+                    memory["DeviceLocator"]?.ToString() is { Length: > 0 } slot ? slot : memory["BankLabel"]?.ToString() ?? "",
+                    Convert.ToInt64(memory["Capacity"] ?? 0L),
+                    Convert.ToInt32(memory["Speed"] ?? 0),
+                    memory["Manufacturer"]?.ToString() ?? "",
+                    (memory["PartNumber"]?.ToString() ?? "").Trim()));
+            }
+        }
+
+        return new MemoryModuleListDto(modules.ToArray(), modules.Sum(module => module.CapacityBytes));
+    }
+
+    public static ProcessIoListDto ProcessIo()
+    {
+        var processes = new List<ProcessIoDto>();
+        using var searcher = new System.Management.ManagementObjectSearcher(
+            "SELECT IDProcess, Name, IOReadBytesPersec, IOWriteBytesPersec, IOReadOperationsPersec, IOWriteOperationsPersec"
+            + " FROM Win32_PerfRawData_PerfProc_Process");
+        foreach (System.Management.ManagementObject process in searcher.Get())
+        {
+            using (process)
+            {
+                var name = process["Name"]?.ToString() ?? "";
+                if (name is "_Total" or "Idle")
+                {
+                    continue;
+                }
+
+                processes.Add(new ProcessIoDto(
+                    Convert.ToInt32(process["IDProcess"] ?? 0),
+                    name,
+                    Convert.ToInt64(process["IOReadBytesPersec"] ?? 0L),
+                    Convert.ToInt64(process["IOWriteBytesPersec"] ?? 0L),
+                    Convert.ToInt64(process["IOReadOperationsPersec"] ?? 0L),
+                    Convert.ToInt64(process["IOWriteOperationsPersec"] ?? 0L)));
+            }
+        }
+
+        return new ProcessIoListDto(processes
+            .OrderByDescending(process => process.ReadBytes + process.WriteBytes)
+            .Take(200)
+            .ToArray());
+    }
+
+    public static EolReportDto Eol()
+    {
+        var items = new List<EolItemDto>();
+        var build = Environment.OSVersion.Version.Build;
+        var (name, endOfSupport) = build switch
+        {
+            >= 26200 => ("Windows 11 25H2 or newer", (DateOnly?)null),
+            >= 26100 => ("Windows 11 24H2", new DateOnly(2026, 10, 13)),
+            >= 22631 => ("Windows 11 23H2", new DateOnly(2026, 11, 10)),
+            >= 22621 => ("Windows 11 22H2", new DateOnly(2025, 10, 14)),
+            >= 22000 => ("Windows 11 21H2", new DateOnly(2023, 10, 10)),
+            >= 20348 => ("Windows Server 2022", new DateOnly(2031, 10, 14)),
+            >= 19045 => ("Windows 10 22H2", new DateOnly(2025, 10, 14)),
+            >= 19044 => ("Windows 10 21H2", new DateOnly(2023, 6, 13)),
+            >= 17763 => ("Windows Server 2019", new DateOnly(2029, 1, 9)),
+            _ => ("Windows (unknown version)", (DateOnly?)null)
+        };
+        var today = DateOnly.FromDateTime(DateTime.UtcNow);
+        var osStatus = endOfSupport is not { } end
+            ? "unknown build: verify the vendor lifecycle"
+            : end < today
+                ? $"END OF SUPPORT since {end:yyyy-MM-dd}"
+                : $"supported until {end:yyyy-MM-dd}";
+        items.Add(new EolItemDto("Windows", $"{RuntimeInformation.OSDescription} - {name} (build {build})", osStatus));
+
+        var dotnet = Environment.Version;
+        var dotnetEnd = new DateOnly(2026, 11, 10); // .NET 8 LTS
+        items.Add(new EolItemDto(
+            ".NET runtime",
+            dotnet.ToString(),
+            dotnet.Major >= 8 && dotnetEnd >= today
+                ? $"supported until {dotnetEnd:yyyy-MM-dd} (LTS)"
+                : "check the Microsoft support policy"));
+
+        items.Add(new EolItemDto("Argus agent", RemoteAdmin.Shared.Versions.Agent, "current build"));
+        return new EolReportDto(items.ToArray());
+    }
+
+    public static StorageInfoDto StorageSpaces()
+    {
+        var pools = new List<StoragePoolDto>();
+        var disks = new List<StorageDiskDto>();
+        var note = "";
+        try
+        {
+            using var searcher = new System.Management.ManagementObjectSearcher(
+                @"root\Microsoft\Windows\Storage",
+                "SELECT FriendlyName, HealthStatus, Size, AllocatedSize FROM MSFT_StoragePool");
+            foreach (System.Management.ManagementObject pool in searcher.Get())
+            {
+                using (pool)
+                {
+                    pools.Add(new StoragePoolDto(
+                        pool["FriendlyName"]?.ToString() ?? "",
+                        pool["HealthStatus"]?.ToString() ?? "",
+                        Convert.ToInt64(pool["Size"] ?? 0L),
+                        Convert.ToInt64(pool["AllocatedSize"] ?? 0L)));
+                }
+            }
+        }
+        catch (Exception exception)
+        {
+            note = "Storage pool namespace unavailable (elevation needed?): " + exception.Message;
+        }
+
+        try
+        {
+            using var searcher = new System.Management.ManagementObjectSearcher(
+                @"root\Microsoft\Windows\Storage",
+                "SELECT FriendlyName, MediaType, HealthStatus, Size, BusType FROM MSFT_PhysicalDisk");
+            foreach (System.Management.ManagementObject disk in searcher.Get())
+            {
+                using (disk)
+                {
+                    disks.Add(new StorageDiskDto(
+                        disk["FriendlyName"]?.ToString() ?? "",
+                        Convert.ToInt32(disk["MediaType"] ?? 0) switch { 3 => "HDD", 4 => "SSD", 5 => "SCM", _ => "unspecified" },
+                        disk["HealthStatus"]?.ToString() ?? "",
+                        Convert.ToInt64(disk["Size"] ?? 0L),
+                        Convert.ToInt32(disk["BusType"] ?? 0) switch
+                        {
+                            3 => "ATA", 7 => "USB", 8 => "RAID", 10 => "SAS", 11 => "SATA", 17 => "NVMe", _ => "other"
+                        }));
+                }
+            }
+        }
+        catch (Exception exception)
+        {
+            if (note.Length == 0)
+            {
+                note = "Physical disk namespace unavailable (elevation needed?): " + exception.Message;
+            }
+        }
+
+        return new StorageInfoDto(pools.ToArray(), disks.ToArray(), note);
+    }
+
+    public static CleanupEstimateDto CleanupEstimate()
+    {
+        var targets = new List<CleanupTargetDto>();
+        foreach (var path in new[]
+                 {
+                     Path.GetTempPath(),
+                     @"C:\Windows\Temp",
+                     @"C:\Windows\SoftwareDistribution\Download",
+                     @"C:\Windows\Prefetch",
+                     @"C:\Windows\Minidump",
+                     @"C:\$Recycle.Bin"
+                 })
+        {
+            targets.Add(new CleanupTargetDto(path, FolderSize(path), Directory.Exists(path)));
+        }
+
+        return new CleanupEstimateDto(targets.ToArray(), targets.Sum(target => target.SizeBytes));
+    }
+
+    private static long FolderSize(string path)
+    {
+        long size = 0;
+        var files = 0;
+        try
+        {
+            var options = new EnumerationOptions
+            {
+                IgnoreInaccessible = true,
+                RecurseSubdirectories = true,
+                AttributesToSkip = FileAttributes.ReparsePoint
+            };
+            foreach (var file in Directory.EnumerateFiles(path, "*", options))
+            {
+                try
+                {
+                    size += new FileInfo(file).Length;
+                }
+                catch
+                {
+                    // A file disappeared while scanning.
+                }
+
+                if (++files > 200_000)
+                {
+                    break;
+                }
+            }
+        }
+        catch
+        {
+            // Partial size is still useful.
+        }
+
+        return size;
+    }
+
+    public static AgentSummaryDto Summary()
+    {
+        var hardware = HardwareInfo.Get();
+        var software = SoftwareInventory.List();
+        return new AgentSummaryDto(
+            $"{hardware.OsDescription} ({hardware.OsVersion})",
+            hardware.MachineName,
+            $"{hardware.UserDomain}\\{hardware.UserName}",
+            hardware.ProcessorCount,
+            hardware.RamTotalBytes,
+            software.Entries.Length,
+            $"{hardware.UptimeSeconds / 3600:0.0} h",
+            RemoteAdmin.Shared.Versions.Agent);
+    }
+
+    public static EnvironmentDiffDto EnvironmentDiff()
+    {
+        var machine = ReadEnvironment(Registry.LocalMachine, @"SYSTEM\CurrentControlSet\Control\Session Manager\Environment");
+        var user = ReadEnvironment(Registry.CurrentUser, @"Environment");
+        var entries = new List<EnvironmentDiffEntryDto>();
+        foreach (var name in machine.Keys.Union(user.Keys).OrderBy(name => name, StringComparer.OrdinalIgnoreCase))
+        {
+            machine.TryGetValue(name, out var machineValue);
+            user.TryGetValue(name, out var userValue);
+            var state = machineValue is null
+                ? "user only"
+                : userValue is null
+                    ? "machine only"
+                    : string.Equals(machineValue, userValue, StringComparison.Ordinal)
+                        ? "same"
+                        : "user overrides";
+            entries.Add(new EnvironmentDiffEntryDto(name, machineValue ?? "", userValue ?? "", state));
+        }
+
+        return new EnvironmentDiffDto(entries.ToArray());
+    }
+
+    private static Dictionary<string, string> ReadEnvironment(RegistryKey hive, string path)
+    {
+        var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        using var key = hive.OpenSubKey(path);
+        if (key is null)
+        {
+            return values;
+        }
+
+        foreach (var name in key.GetValueNames())
+        {
+            values[name] = key.GetValue(name)?.ToString() ?? "";
+        }
+
+        return values;
+    }
+
+    public static UsbDeviceListDto UsbDevices()
+    {
+        var devices = new List<UsbDeviceDto>();
+        using var searcher = new System.Management.ManagementObjectSearcher(
+            "SELECT Name, Status, PNPDeviceID FROM Win32_PnPEntity WHERE PNPDeviceID LIKE 'USB%'");
+        foreach (System.Management.ManagementObject device in searcher.Get())
+        {
+            using (device)
+            {
+                devices.Add(new UsbDeviceDto(
+                    device["Name"]?.ToString() ?? "",
+                    device["Status"]?.ToString() ?? "",
+                    device["PNPDeviceID"]?.ToString() ?? ""));
+            }
+        }
+
+        return new UsbDeviceListDto(devices.OrderBy(device => device.Name, StringComparer.OrdinalIgnoreCase).ToArray());
+    }
+
+    private static readonly Regex GuidRegex = new(
+        "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
+        RegexOptions.Compiled);
+
+    public static PowerProfileListDto PowerProfiles()
+    {
+        var active = "";
+        try
+        {
+            var match = GuidRegex.Match(Run("powercfg.exe", "/getactivescheme"));
+            if (match.Success)
+            {
+                active = match.Value;
+            }
+        }
+        catch
+        {
+            // No active scheme reported.
+        }
+
+        var profiles = new List<PowerProfileDto>();
+        try
+        {
+            foreach (var line in Run("powercfg.exe", "/list").Split('\n'))
+            {
+                var match = GuidRegex.Match(line);
+                if (!match.Success)
+                {
+                    continue;
+                }
+
+                var name = "";
+                var open = line.LastIndexOf('(');
+                var close = line.LastIndexOf(')');
+                if (open >= 0 && close > open)
+                {
+                    name = line[(open + 1)..close].Trim();
+                }
+
+                profiles.Add(new PowerProfileDto(
+                    name.Length > 0 ? name : match.Value,
+                    string.Equals(match.Value, active, StringComparison.OrdinalIgnoreCase)));
+            }
+        }
+        catch
+        {
+            // powercfg unavailable.
+        }
+
+        return new PowerProfileListDto(profiles.ToArray(), active);
+    }
+
+    public static SecureBootDto SecureBoot()
+    {
+        bool? secureBoot = null;
+        try
+        {
+            using var baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+            using var key = baseKey.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\SecureBoot\State");
+            if (key?.GetValue("UEFISecureBootEnabled") is int value)
+            {
+                secureBoot = value != 0;
+            }
+        }
+        catch
+        {
+            // Legacy BIOS or unreadable key.
+        }
+
+        var version = "";
+        var manufacturer = "";
+        var state = "";
+        try
+        {
+            using var searcher = new System.Management.ManagementObjectSearcher(
+                @"root\CIMV2\Security\MicrosoftTpm",
+                "SELECT SpecVersion, ManufacturerIdTxt, IsEnabled_InitialValue, IsActivated_InitialValue FROM Win32_Tpm");
+            foreach (System.Management.ManagementObject tpm in searcher.Get())
+            {
+                using (tpm)
+                {
+                    version = tpm["SpecVersion"]?.ToString() ?? "";
+                    manufacturer = tpm["ManufacturerIdTxt"]?.ToString() ?? "";
+                    state = $"enabled={Convert.ToBoolean(tpm["IsEnabled_InitialValue"] ?? false)}, "
+                            + $"activated={Convert.ToBoolean(tpm["IsActivated_InitialValue"] ?? false)}";
+                    break;
+                }
+            }
+        }
+        catch (Exception exception)
+        {
+            state = "unavailable: " + exception.Message;
+        }
+
+        return new SecureBootDto(secureBoot, version, manufacturer, state);
+    }
+
+    public static BitLockerListDto BitLocker()
+    {
+        var volumes = new List<BitLockerVolumeDto>();
+        var note = "";
+        try
+        {
+            using var searcher = new System.Management.ManagementObjectSearcher(
+                @"root\CIMV2\Security\MicrosoftVolumeEncryption",
+                "SELECT DriveLetter, ConversionStatus, ProtectionStatus, EncryptionMethod FROM Win32_EncryptableVolume");
+            foreach (System.Management.ManagementObject volume in searcher.Get())
+            {
+                using (volume)
+                {
+                    volumes.Add(new BitLockerVolumeDto(
+                        volume["DriveLetter"]?.ToString() ?? "",
+                        Convert.ToInt32(volume["ConversionStatus"] ?? 0) switch
+                        {
+                            0 => "fully decrypted",
+                            1 => "fully encrypted",
+                            2 => "encryption in progress",
+                            3 => "decryption in progress",
+                            4 => "encryption paused",
+                            5 => "decryption paused",
+                            _ => "unknown"
+                        },
+                        Convert.ToInt32(volume["ProtectionStatus"] ?? 0) switch
+                        {
+                            0 => "off",
+                            1 => "on",
+                            _ => "unknown"
+                        },
+                        Convert.ToInt32(volume["EncryptionMethod"] ?? 0) switch
+                        {
+                            1 => "AES 128 with diffuser",
+                            2 => "AES 256 with diffuser",
+                            3 => "AES 128",
+                            4 => "AES 256",
+                            6 => "XTS-AES 128",
+                            7 => "XTS-AES 256",
+                            _ => "unknown"
+                        }));
+                }
+            }
+        }
+        catch (Exception exception)
+        {
+            note = "BitLocker needs the agent elevated: " + exception.Message;
+        }
+
+        return new BitLockerListDto(volumes.ToArray(), note);
+    }
+
+    public static HardwareErrorListDto HardwareErrors()
+    {
+        var errors = new List<HardwareErrorDto>();
+        try
+        {
+            using var reader = new EventLogReader(new EventLogQuery(
+                "System",
+                PathType.LogName,
+                "*[System[Provider[@Name='Microsoft-Windows-WHEA-Logger']]]"));
+            while (errors.Count < 200)
+            {
+                using var record = reader.ReadEvent();
+                if (record is null)
+                {
+                    break;
+                }
+
+                var details = "";
+                try
+                {
+                    details = (record.FormatDescription() ?? "").Replace("\r", " ").Replace("\n", " ").Trim();
+                }
+                catch
+                {
+                    // Message DLL missing.
+                }
+
+                if (details.Length > 300)
+                {
+                    details = details[..300] + "…";
+                }
+
+                errors.Add(new HardwareErrorDto(
+                    record.TimeCreated?.ToString("yyyy-MM-dd HH:mm:ss") ?? "",
+                    record.Id,
+                    record.ProviderName ?? "",
+                    details));
+            }
+        }
+        catch
+        {
+            // Event log unavailable.
+        }
+
+        return new HardwareErrorListDto(errors.OrderByDescending(error => error.Time, StringComparer.Ordinal).ToArray());
+    }
+
+    public static ThirdPartyServiceListDto ThirdPartyServices()
+    {
+        var services = new List<ThirdPartyServiceDto>();
+        using var searcher = new System.Management.ManagementObjectSearcher(
+            "SELECT Name, DisplayName, State, StartName, PathName FROM Win32_Service");
+        foreach (System.Management.ManagementObject service in searcher.Get())
+        {
+            using (service)
+            {
+                var path = (service["PathName"]?.ToString() ?? "").Trim();
+                if (path.StartsWith('"'))
+                {
+                    var close = path.IndexOf('"', 1);
+                    path = close > 0 ? path[1..close] : path.Trim('"');
+                }
+                else
+                {
+                    var exe = path.IndexOf(".exe", StringComparison.OrdinalIgnoreCase);
+                    if (exe > 0)
+                    {
+                        path = path[..(exe + 4)];
+                    }
+                }
+
+                if (path.Length == 0 || IsUnderWindowsFolder(path))
+                {
+                    continue;
+                }
+
+                services.Add(new ThirdPartyServiceDto(
+                    service["Name"]?.ToString() ?? "",
+                    service["DisplayName"]?.ToString() ?? "",
+                    service["State"]?.ToString() ?? "",
+                    service["StartName"]?.ToString() ?? "",
+                    path));
+            }
+        }
+
+        return new ThirdPartyServiceListDto(services
+            .OrderBy(service => service.DisplayName, StringComparer.OrdinalIgnoreCase)
+            .ToArray());
+    }
+
+    private static bool IsUnderWindowsFolder(string path)
+    {
+        var windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        return windows.Length > 0 && path.StartsWith(windows, StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static ActivationStatusDto Activation()
+    {
+        var products = new List<ActivationDto>();
+        try
+        {
+            using var searcher = new System.Management.ManagementObjectSearcher(
+                @"root\CIMV2",
+                "SELECT Name, LicenseStatus, PartialProductKey, GracePeriodRemaining FROM SoftwareLicensingProduct WHERE PartialProductKey IS NOT NULL");
+            foreach (System.Management.ManagementObject product in searcher.Get())
+            {
+                using (product)
+                {
+                    var status = Convert.ToInt32(product["LicenseStatus"] ?? 0);
+                    var graceMinutes = Convert.ToInt64(product["GracePeriodRemaining"] ?? 0);
+                    products.Add(new ActivationDto(
+                        product["Name"]?.ToString() ?? "",
+                        status switch
+                        {
+                            0 => "unlicensed",
+                            1 => "licensed",
+                            2 => "OOB grace",
+                            3 => "OOT grace",
+                            4 => "non-genuine grace",
+                            5 => "notification",
+                            6 => "extended grace",
+                            _ => $"unknown ({status})"
+                        },
+                        product["PartialProductKey"]?.ToString() ?? "",
+                        graceMinutes > 0 ? $"{graceMinutes / 1440} day(s)" : ""));
+                }
+            }
+        }
+        catch
+        {
+            // Licensing WMI provider unavailable.
+        }
+
+        return new ActivationStatusDto(products.ToArray());
+    }
+
+    public static SessionResourceListDto SessionResources()
+    {
+        var sessions = new Dictionary<int, (long Memory, long CpuTicks)>();
+        using var searcher = new System.Management.ManagementObjectSearcher(
+            "SELECT SessionId, WorkingSetSize, UserModeTime, KernelModeTime FROM Win32_Process");
+        foreach (System.Management.ManagementObject process in searcher.Get())
+        {
+            using (process)
+            {
+                var session = Convert.ToInt32(process["SessionId"] ?? 0);
+                var memory = Convert.ToInt64(process["WorkingSetSize"] ?? 0L);
+                var cpu = Convert.ToInt64(process["UserModeTime"] ?? 0L) + Convert.ToInt64(process["KernelModeTime"] ?? 0L);
+                sessions[session] = sessions.TryGetValue(session, out var existing)
+                    ? (existing.Memory + memory, existing.CpuTicks + cpu)
+                    : (memory, cpu);
+            }
+        }
+
+        return new SessionResourceListDto(sessions
+            .OrderBy(pair => pair.Key)
+            .Select(pair => new SessionResourceDto(
+                pair.Key,
+                pair.Value.Memory,
+                TimeSpan.FromTicks(pair.Value.CpuTicks).TotalSeconds))
+            .ToArray());
+    }
+
     // ---------------------------------------------------------------- helpers
 
-    private static string Run(string fileName, string arguments)
+    /// <summary>Runs a tool and keeps its exit code, for admin operations whose output matters.</summary>
+    private static AdminShellResultDto RunShell(string fileName, string arguments)
     {
         var startInfo = new ProcessStartInfo(fileName, arguments)
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true
+        };
+        using var process = Process.Start(startInfo) ?? throw new InvalidOperationException($"Could not start {fileName}");
+        var output = process.StandardOutput.ReadToEnd();
+        var error = process.StandardError.ReadToEnd();
+        process.WaitForExit(120_000);
+        var text = string.Join(
+            Environment.NewLine,
+            new[] { output, error }
+                .Where(part => !string.IsNullOrWhiteSpace(part))
+                .Select(part => part.Trim()));
+        return new AdminShellResultDto(text, process.ExitCode);
+    }
+
+    private static string Run(string fileName, string arguments)
+    {        var startInfo = new ProcessStartInfo(fileName, arguments)
         {
             UseShellExecute = false,
             RedirectStandardOutput = true,

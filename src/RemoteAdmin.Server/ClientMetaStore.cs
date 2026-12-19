@@ -14,8 +14,22 @@ internal sealed class ClientMeta
 
     public bool Favorite { get; set; }
 
+    /// <summary>Suppresses the tray notifications for this machine.</summary>
+    public bool MuteNotifications { get; set; }
+
+    /// <summary>How many times this machine connected, and when it was last seen.</summary>
+    public int ConnectionCount { get; set; }
+
+    public string LastSeen { get; set; } = "";
+
+    /// <summary>Ticket state for this machine (empty, open, in progress, waiting, closed).</summary>
+    public string TicketStatus { get; set; } = "";
+
     /// <summary>Persisted whiteboard strokes (JSON) for this machine.</summary>
     public string Annotation { get; set; } = "";
+
+    /// <summary>Previous annotation snapshots (JSON), oldest first.</summary>
+    public List<string> AnnotationHistory { get; set; } = new();
 
     /// <summary>Warn when a drive has less free space than this percentage (0 = no alert).</summary>
     public int DiskAlertPercent { get; set; } = 10;
@@ -49,17 +63,38 @@ internal static class ClientMetaStore
     {
         lock (Entries)
         {
-            return Entries.TryGetValue(machine, out var meta)
-                ? new ClientMeta { Note = meta.Note, Tag = meta.Tag, Color = meta.Color, Favorite = meta.Favorite, DiskAlertPercent = meta.DiskAlertPercent }
-                : new ClientMeta();
+            return Entries.TryGetValue(machine, out var meta) ? Copy(meta) : new ClientMeta();
         }
     }
 
-    public static void Set(string machine, ClientMeta meta)
+    /// <summary>Snapshot of every stored machine metadata (fleet views).</summary>
+    public static (string Machine, ClientMeta Meta)[] List()
     {
         lock (Entries)
         {
-            if (meta.Note.Length == 0 && meta.Tag.Length == 0 && meta.Color.Length == 0 && !meta.Favorite && meta.DiskAlertPercent == 10)
+            return Entries.Select(pair => (pair.Key, Copy(pair.Value))).ToArray();
+        }
+    }
+
+    private static ClientMeta Copy(ClientMeta meta) => new()
+    {
+        Note = meta.Note,
+        Tag = meta.Tag,
+        Color = meta.Color,
+        Favorite = meta.Favorite,
+        MuteNotifications = meta.MuteNotifications,
+        ConnectionCount = meta.ConnectionCount,
+        LastSeen = meta.LastSeen,
+        TicketStatus = meta.TicketStatus,
+        Annotation = meta.Annotation,
+        AnnotationHistory = new List<string>(meta.AnnotationHistory),
+        DiskAlertPercent = meta.DiskAlertPercent
+    };
+
+    public static void Set(string machine, ClientMeta meta)    {
+        lock (Entries)
+        {
+            if (meta.Note.Length == 0 && meta.Tag.Length == 0 && meta.Color.Length == 0 && !meta.Favorite && !meta.MuteNotifications && meta.ConnectionCount == 0 && meta.LastSeen.Length == 0 && meta.TicketStatus.Length == 0 && meta.Annotation.Length == 0 && meta.AnnotationHistory.Count == 0 && meta.DiskAlertPercent == 10)
             {
                 Entries.Remove(machine);
             }

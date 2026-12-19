@@ -90,7 +90,7 @@ public static class Certificates
             X509KeyStorageFlags.Exportable);
     }
 
-    /// <summary>True when the certificate chains to the given authority.</summary>
+    /// <summary>True when the certificate chains to the given authority (client-authentication EKU required).</summary>
     public static bool ChainsTo(X509Certificate2 certificate, X509Certificate2 authority)
     {
         using var chain = new X509Chain();
@@ -98,6 +98,8 @@ public static class Certificates
         chain.ChainPolicy.CustomTrustStore.Add(authority);
         chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
         chain.ChainPolicy.VerificationFlags = X509VerificationFlags.NoFlag;
+        // Both callers validate client certificates: require the client-authentication EKU.
+        chain.ChainPolicy.ApplicationPolicy.Add(new Oid("1.3.6.1.5.5.7.3.2"));
         return chain.Build(certificate);
     }
 

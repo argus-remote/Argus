@@ -108,23 +108,27 @@ public sealed class WebSocketStream : Stream
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing && _ownsSocket && !_closed)
+        if (disposing)
         {
-            _closed = true;
-            try
+            if (_ownsSocket)
             {
-                if (_socket.State is WebSocketState.Open or WebSocketState.CloseReceived)
+                try
                 {
-                    _socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, null, CancellationToken.None)
-                        .Wait(TimeSpan.FromSeconds(2));
+                    if (!_closed && _socket.State is WebSocketState.Open or WebSocketState.CloseReceived)
+                    {
+                        _socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, null, CancellationToken.None)
+                            .Wait(TimeSpan.FromSeconds(2));
+                    }
                 }
-            }
-            catch
-            {
-                // Already closed.
+                catch
+                {
+                    // Already closed.
+                }
+
+                _socket.Dispose();
+                _closed = true;
             }
 
-            _socket.Dispose();
             _writeLock.Dispose();
         }
 

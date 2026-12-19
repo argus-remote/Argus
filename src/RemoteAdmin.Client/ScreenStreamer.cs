@@ -20,6 +20,7 @@ internal sealed class ScreenStreamer : IDisposable
     private readonly ClientConnection _connection;
     private readonly CancellationTokenSource _cts = new();
     private readonly Task _loop;
+    private readonly Task _cursorLoop;
     private readonly MonitorDto _monitor;
     private readonly int _maxWidth;
     private int _quality;
@@ -28,6 +29,9 @@ internal sealed class ScreenStreamer : IDisposable
     private Bitmap? _previous;
     private H264Encoder? _encoder;
     private byte[]? _bgrBuffer;
+    private long _sendWindowStart = Environment.TickCount64;
+    private long _sendTotal;
+    private int _sendCount;
 
     public ScreenStreamer(ClientConnection connection, MonitorDto monitor, int maxWidth, int quality, int fps, int maxKbps = 0, string codec = "auto")
     {
@@ -35,17 +39,18 @@ internal sealed class ScreenStreamer : IDisposable
         _monitor = monitor;
         _maxWidth = Math.Clamp(maxWidth <= 0 ? 1600 : maxWidth, 320, 3840);
         _quality = Math.Clamp(quality <= 0 ? 55 : quality, 20, 90);
-        _interval = TimeSpan.FromMilliseconds(1000.0 / Math.Clamp(fps <= 0 ? 10 : fps, 1, 30));
+        _interval = TimeSpan.FromMilliseconds(1000.0 / Math.Clamp(fps <= 0 ? 10 : fps, 1, 60));
         _maxBytesPerSecond = maxKbps <= 0 ? 0 : maxKbps * 1024L;
 
         if (!string.Equals(codec, "jpeg", StringComparison.OrdinalIgnoreCase))
         {
-            TryStartH264(Math.Clamp(fps <= 0 ? 10 : fps, 1, 30), maxKbps);
+            TryStartH264(Math.Clamp(fps <= 0 ? 10 : fps, 1, 60), maxKbps);
         }
 
         Codec = _encoder is null ? "jpeg" : "h264";
         KeyframeIntervalMs = _encoder is null ? 0 : 2000; // GOP is 2 seconds (see H264Encoder)
         _loop = Task.Run(CaptureLoopAsync);
+        _cursorLoop = Task.Run(CursorLoopAsync);
     }
 
     public ScreenInfoDto Info => new(_monitor.Width, _monitor.Height, _monitor.Index, Codec, KeyframeIntervalMs);
@@ -86,18 +91,26 @@ internal sealed class ScreenStreamer : IDisposable
 
     private async Task CaptureLoopAsync()
     {
-        using var timer = new PeriodicTimer(_interval);
         var bounds = new Rectangle(_monitor.X, _monitor.Y, _monitor.Width, _monitor.Height);
         long windowBytes = 0;
         var windowStart = Environment.TickCount64;
         while (true)
         {
+            // Fullscreen content (game, video) gets double the frame rate; low battery halves it.
+            var interval = _interval;
+            if (IsFullscreenForeground())
+            {
+                interval = TimeSpan.FromMilliseconds(Math.Max(16, interval.TotalMilliseconds / 2));
+            }
+
+            if (OnLowBattery())
+            {
+                interval = TimeSpan.FromMilliseconds(interval.TotalMilliseconds * 2);
+            }
+
             try
             {
-                if (!await timer.WaitForNextTickAsync(_cts.Token))
-                {
-                    break;
-                }
+                await Task.Delay(interval, _cts.Token);
             }
             catch (OperationCanceledException)
             {
@@ -110,7 +123,6 @@ internal sealed class ScreenStreamer : IDisposable
                 using (var graphics = Graphics.FromImage(bitmap))
                 {
                     graphics.CopyFromScreen(bounds.X, bounds.Y, 0, 0, bounds.Size, CopyPixelOperation.SourceCopy);
-                    DrawCursor(graphics, bounds);
                 }
 
                 if (_encoder is not null)
@@ -247,8 +259,101 @@ internal sealed class ScreenStreamer : IDisposable
         var payload = new byte[1 + h264.Length];
         payload[0] = 2;
         h264.CopyTo(payload, 1);
+        var started = Environment.TickCount64;
         await _connection.SendScreenFrameAsync(payload, _cts.Token);
+        AdaptH264Bitrate(Environment.TickCount64 - started);
     }
+
+    /// <summary>Adaptive bitrate for H.264: lower when sending saturates the frame budget, raise when idle.</summary>
+    private void AdaptH264Bitrate(long sendMilliseconds)
+    {
+        var encoder = _encoder;
+        if (encoder is null)
+        {
+            return;
+        }
+
+        _sendTotal += sendMilliseconds;
+        _sendCount++;
+        var now = Environment.TickCount64;
+        if (now - _sendWindowStart < 2000)
+        {
+            return;
+        }
+
+        var average = _sendTotal / (double)Math.Max(1, _sendCount);
+        _sendTotal = 0;
+        _sendCount = 0;
+        _sendWindowStart = now;
+        var budget = _interval.TotalMilliseconds;
+        if (average > budget * 0.8)
+        {
+            encoder.SetBitrate((int)(encoder.Bitrate * 0.85));
+        }
+        else if (average < budget * 0.3)
+        {
+            encoder.SetBitrate((int)(encoder.Bitrate * 1.05));
+        }
+    }
+
+    /// <summary>True when the agent runs on battery and it is low: the stream then halves its rate.</summary>
+    private static bool OnLowBattery()
+    {
+        try
+        {
+            var power = SystemInformation.PowerStatus;
+            if (power.PowerLineStatus == PowerLineStatus.Online)
+            {
+                return false;
+            }
+
+            return power.BatteryLifePercent is > 0 and < 0.2f
+                   || power.BatteryChargeStatus.HasFlag(BatteryChargeStatus.Low)
+                   || power.BatteryChargeStatus.HasFlag(BatteryChargeStatus.Critical);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>True when the foreground window covers its whole monitor (game, video, presentation).</summary>
+    private static bool IsFullscreenForeground()
+    {
+        try
+        {
+            var handle = GetForegroundWindow();
+            if (handle == IntPtr.Zero || !GetWindowRect(handle, out var rect))
+            {
+                return false;
+            }
+
+            var bounds = Screen.FromHandle(handle).Bounds;
+            return rect.Left <= bounds.Left
+                   && rect.Top <= bounds.Top
+                   && rect.Right >= bounds.Right
+                   && rect.Bottom >= bounds.Bottom;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WindowRect
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern bool GetWindowRect(IntPtr handle, out WindowRect rect);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct CursorInfo
@@ -270,13 +375,9 @@ internal sealed class ScreenStreamer : IDisposable
     }
 
     private const int CursorShowing = 1;
-    private const int DiNormal = 0x0003;
 
     [DllImport("user32.dll")]
     private static extern bool GetCursorInfo(ref CursorInfo info);
-
-    [DllImport("user32.dll")]
-    private static extern bool DrawIconEx(IntPtr hdc, int x, int y, IntPtr handle, int width, int height, int step, IntPtr flickerFree, int flags);
 
     [DllImport("user32.dll")]
     private static extern bool GetIconInfo(IntPtr icon, ref IconInfo info);
@@ -284,48 +385,85 @@ internal sealed class ScreenStreamer : IDisposable
     [DllImport("gdi32.dll")]
     private static extern bool DeleteObject(IntPtr handle);
 
-    /// <summary>CopyFromScreen does not include the mouse cursor; draw it on the frame.</summary>
-    private static void DrawCursor(Graphics graphics, Rectangle bounds)
+    /// <summary>
+    /// Streams the cursor position - and its icon when it changes - independently of the
+    /// frame rate, so the pointer stays smooth even at 10 fps. Frames no longer contain it:
+    /// the dashboard draws it as an overlay (and burns it into recordings).
+    /// </summary>
+    private async Task CursorLoopAsync()
     {
-        var info = new CursorInfo { cbSize = Marshal.SizeOf<CursorInfo>() };
-        if (!GetCursorInfo(ref info) || info.flags != CursorShowing || info.hCursor == IntPtr.Zero)
+        var lastPosition = new Point(int.MinValue, int.MinValue);
+        var lastHandle = IntPtr.Zero;
+        while (true)
         {
-            return;
-        }
+            try
+            {
+                var info = new CursorInfo { cbSize = Marshal.SizeOf<CursorInfo>() };
+                if (GetCursorInfo(ref info) && info.flags == CursorShowing && info.hCursor != IntPtr.Zero)
+                {
+                    var position = info.ptScreenPos;
+                    if (position != lastPosition || info.hCursor != lastHandle)
+                    {
+                        var x = (position.X - _monitor.X) / (double)Math.Max(1, _monitor.Width);
+                        var y = (position.Y - _monitor.Y) / (double)Math.Max(1, _monitor.Height);
+                        if (x is >= 0 and <= 1 && y is >= 0 and <= 1)
+                        {
+                            var (hotspotX, hotspotY) = GetHotspot(info.hCursor);
+                            string? shape = null;
+                            if (info.hCursor != lastHandle)
+                            {
+                                lastHandle = info.hCursor;
+                                shape = EncodeCursorShape(info.hCursor);
+                            }
 
-        if (!bounds.Contains(info.ptScreenPos))
-        {
-            return;
-        }
+                            await _connection.SendEventAsync(
+                                Commands.ScreenCursor,
+                                new RemoteCursorDto(x, y, hotspotX, hotspotY, shape));
+                            lastPosition = position;
+                        }
+                    }
+                }
 
-        var hotspotX = 0;
-        var hotspotY = 0;
+                await Task.Delay(33, _cts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch
+            {
+                // A missed sample is harmless; retry on the next tick.
+            }
+        }
+    }
+
+    private static (int X, int Y) GetHotspot(IntPtr handle)
+    {
         var icon = new IconInfo();
-        if (GetIconInfo(info.hCursor, ref icon))
+        if (!GetIconInfo(handle, ref icon))
         {
-            hotspotX = icon.xHotspot;
-            hotspotY = icon.yHotspot;
-            DeleteObject(icon.hbmMask);
-            DeleteObject(icon.hbmColor);
+            return (0, 0);
         }
 
-        var hdc = graphics.GetHdc();
+        DeleteObject(icon.hbmMask);
+        DeleteObject(icon.hbmColor);
+        return (icon.xHotspot, icon.yHotspot);
+    }
+
+    /// <summary>PNG (base64) of the cursor icon, sent once per shape change.</summary>
+    private static string EncodeCursorShape(IntPtr handle)
+    {
         try
         {
-            DrawIconEx(
-                hdc,
-                info.ptScreenPos.X - bounds.X - hotspotX,
-                info.ptScreenPos.Y - bounds.Y - hotspotY,
-                info.hCursor,
-                0,
-                0,
-                0,
-                IntPtr.Zero,
-                DiNormal);
+            using var icon = Icon.FromHandle(handle);
+            using var bitmap = icon.ToBitmap();
+            using var stream = new MemoryStream();
+            bitmap.Save(stream, ImageFormat.Png);
+            return Convert.ToBase64String(stream.ToArray());
         }
-        finally
+        catch
         {
-            graphics.ReleaseHdc(hdc);
+            return "";
         }
     }
 
@@ -462,6 +600,15 @@ internal sealed class ScreenStreamer : IDisposable
             // Ignore loop failures while shutting down.
         }
 
+        try
+        {
+            _cursorLoop.Wait(TimeSpan.FromSeconds(1));
+        }
+        catch
+        {
+            // Ignore cursor loop failures while shutting down.
+        }
+
         _cts.Dispose();
         _previous?.Dispose();
         _previous = null;
@@ -469,3 +616,4 @@ internal sealed class ScreenStreamer : IDisposable
         _encoder = null;
     }
 }
+

@@ -501,9 +501,10 @@ internal sealed class ClientMetaForm : Form
     private readonly Panel _colorPreview = new();
     private readonly CheckBox _favorite = new();
     private readonly NumericUpDown _diskAlert = new();
+    private readonly ComboBox _ticketStatus = new();
     private string _color;
 
-    public ClientMetaForm(string machine, string tag, string note, string color, bool favorite, int diskAlertPercent)
+    public ClientMetaForm(string machine, string tag, string note, string color, bool favorite, int diskAlertPercent, string ticketStatus = "")
     {
         _color = color;
         Text = $"Tag / note - {machine}";
@@ -512,7 +513,7 @@ internal sealed class ClientMetaForm : Form
         MinimizeBox = false;
         MaximizeBox = false;
         ShowInTaskbar = false;
-        ClientSize = new Size(420, 200);
+        ClientSize = new Size(420, 236);
 
         Controls.Add(new Label { Text = "Tag", Location = new Point(12, 12), AutoSize = true });
         _tag.Location = new Point(12, 30);
@@ -571,8 +572,21 @@ internal sealed class ClientMetaForm : Form
         _diskAlert.Value = Math.Clamp(diskAlertPercent, 0, 100);
         Controls.Add(_diskAlert);
 
-        var ok = new Button { Text = "OK", DialogResult = DialogResult.OK, Location = new Point(246, 164), Size = new Size(75, 26) };
-        var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel, Location = new Point(327, 164), Size = new Size(75, 26) };
+        Controls.Add(new Label { Text = "Ticket", Location = new Point(12, 162), AutoSize = true });
+        _ticketStatus.Location = new Point(58, 158);
+        _ticketStatus.Width = 150;
+        _ticketStatus.DropDownStyle = ComboBoxStyle.DropDownList;
+        _ticketStatus.Items.AddRange(new object[] { "", "open", "in progress", "waiting", "closed" });
+        _ticketStatus.SelectedItem = ticketStatus;
+        if (_ticketStatus.SelectedIndex < 0)
+        {
+            _ticketStatus.SelectedIndex = 0;
+        }
+
+        Controls.Add(_ticketStatus);
+
+        var ok = new Button { Text = "OK", DialogResult = DialogResult.OK, Location = new Point(246, 200), Size = new Size(75, 26) };
+        var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel, Location = new Point(327, 200), Size = new Size(75, 26) };
         Controls.Add(ok);
         Controls.Add(cancel);
         AcceptButton = ok;
@@ -589,6 +603,8 @@ internal sealed class ClientMetaForm : Form
     public bool Favorite => _favorite.Checked;
 
     public int DiskAlertPercent => (int)_diskAlert.Value;
+
+    public string TicketStatus => _ticketStatus.SelectedItem?.ToString() ?? "";
 
     public static Color? ParseColor(string value)
     {
@@ -1033,9 +1049,11 @@ internal sealed class TextEditorForm : Form
         _save.Click += async (_, _) => await SaveAsync();
         var close = new Button { Text = "Close", Width = 80 };
         close.Click += (_, _) => Close();
+        var highlight = new Button { Text = "Colors", Width = 70 };
+        highlight.Click += (_, _) => ShowHighlighted();
         _status.AutoSize = true;
         _status.Padding = new Padding(8, 7, 0, 0);
-        toolbar.Controls.AddRange(new Control[] { reload, _previous, _next, _save, close, _status });
+        toolbar.Controls.AddRange(new Control[] { reload, _previous, _next, _save, close, highlight, _status });
 
         Controls.Add(_text);
         Controls.Add(toolbar);
@@ -1070,6 +1088,94 @@ internal sealed class TextEditorForm : Form
     }
 
     public bool Saved { get; private set; }
+
+    /// <summary>Opens a colored read-only view of the text, highlighted for the file's language.</summary>
+    private void ShowHighlighted()
+    {
+        var text = _text.Text;
+        if (text.Length > 1_500_000)
+        {
+            _status.Text = "File too large to highlight (1.5 MB max).";
+            return;
+        }
+
+        using var dialog = new Form
+        {
+            Text = "Highlighted - " + _remotePath,
+            Size = new Size(900, 640),
+            StartPosition = FormStartPosition.CenterParent,
+            MinimizeBox = false,
+            ShowInTaskbar = false
+        };
+        var box = new RichTextBox
+        {
+            Dock = DockStyle.Fill,
+            ReadOnly = true,
+            Font = new Font("Consolas", 10f),
+            WordWrap = false,
+            ScrollBars = RichTextBoxScrollBars.Both,
+            BackColor = Color.Black,
+            ForeColor = Color.Gainsboro
+        };
+        Highlight(box, text, Path.GetExtension(_remotePath).ToLowerInvariant());
+        dialog.Controls.Add(box);
+        Theme.Apply(dialog);
+        dialog.ShowDialog(FindForm());
+    }
+
+    private static void Highlight(RichTextBox box, string text, string extension)
+    {
+        var (pattern, keywordColor) = extension switch
+        {
+            ".json" => (@"(?<string>""(?:\\.|[^""\\])*"")|(?<number>-?\b\d+(?:\.\d+)?\b)|(?<keyword>\b(?:true|false|null)\b)", Color.MediumSeaGreen),
+            ".xml" or ".html" or ".htm" or ".xaml" => (@"(?<comment><!--.*?-->)|(?<string>""[^""]*"")|(?<keyword></?[\w:.-]+)", Color.CornflowerBlue),
+            ".ps1" or ".psm1" => (@"(?<comment>#[^\n]*)|(?<string>'(?:[^']|'')*'|""(?:[^""`]|`.)*"")|(?<number>\b\d+(?:\.\d+)?\b)|(?<keyword>\$[\w:]+|\b(?:if|else|elseif|foreach|for|while|function|return|param|try|catch|finally|throw|switch|class|using|filter|process)\b)", Color.CornflowerBlue),
+            ".cs" or ".csx" => (@"(?<comment>//[^\n]*|/\*.*?\*/)|(?<string>""(?:\\.|[^""\\])*""|'(?:\\.|[^'\\])')|(?<number>\b\d+(?:\.\d+)?\b)|(?<keyword>\b(?:public|private|internal|static|class|record|struct|void|int|long|string|bool|double|var|new|return|if|else|foreach|for|while|try|catch|finally|throw|using|namespace|async|await|out|ref|in|override|sealed|partial|readonly|const|true|false|null)\b)", Color.CornflowerBlue),
+            ".sql" => (@"(?<comment>--[^\n]*|/\*.*?\*/)|(?<string>'(?:[^']|'')*')|(?<number>\b\d+\b)|(?<keyword>\b(?:SELECT|FROM|WHERE|INSERT|UPDATE|DELETE|JOIN|LEFT|RIGHT|INNER|OUTER|ON|GROUP|ORDER|BY|HAVING|CREATE|ALTER|DROP|TABLE|INDEX|VIEW|PROCEDURE|FUNCTION|BEGIN|END|DECLARE|SET|EXEC|AND|OR|NOT|NULL|INTO|VALUES|AS|UNION|ALL|DISTINCT|TOP)\b)", Color.CornflowerBlue),
+            ".ini" or ".cfg" or ".conf" => (@"(?<comment>[#;][^\n]*)|(?<string>""[^""]*"")|(?<keyword>^\s*\[[^\]]+\])", Color.CornflowerBlue),
+            _ => (@"(?<comment>#[^\n]*)|(?<string>""[^""]*""|'[^']*')|(?<number>\b\d+(?:\.\d+)?\b)", Color.CornflowerBlue)
+        };
+
+        var regex = new System.Text.RegularExpressions.Regex(
+            pattern,
+            System.Text.RegularExpressions.RegexOptions.Compiled
+            | System.Text.RegularExpressions.RegexOptions.IgnoreCase
+            | System.Text.RegularExpressions.RegexOptions.Multiline
+            | System.Text.RegularExpressions.RegexOptions.Singleline);
+        var position = 0;
+        foreach (System.Text.RegularExpressions.Match match in regex.Matches(text))
+        {
+            if (match.Index > position)
+            {
+                AppendColored(box, text[position..match.Index], box.ForeColor);
+            }
+
+            var color = match.Groups["comment"].Success ? Color.Gray
+                : match.Groups["string"].Success ? Color.SandyBrown
+                : match.Groups["number"].Success ? Color.MediumPurple
+                : keywordColor;
+            AppendColored(box, match.Value, color);
+            position = match.Index + match.Length;
+        }
+
+        if (position < text.Length)
+        {
+            AppendColored(box, text[position..], box.ForeColor);
+        }
+    }
+
+    private static void AppendColored(RichTextBox box, string text, Color color)
+    {
+        if (text.Length == 0)
+        {
+            return;
+        }
+
+        box.SelectionStart = box.TextLength;
+        box.SelectionLength = 0;
+        box.SelectionColor = color;
+        box.AppendText(text);
+    }
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
@@ -1410,11 +1516,11 @@ internal sealed class ScriptEditorForm : Form
         {
             if (_script.SelectionLength > 0)
             {
-                Clipboard.SetText(_script.SelectedText);
+                ClipboardHelper.SetText(_script.SelectedText);
             }
             else
             {
-                Clipboard.SetText(_script.Text);
+                ClipboardHelper.SetText(_script.Text);
             }
         };
         _status.AutoSize = true;
@@ -1585,93 +1691,6 @@ internal sealed class ShortcutForm : Form
     }
 
     public Dictionary<string, Keys> Result => _shortcuts;
-}
-
-internal sealed class DiffForm : Form
-{
-    public DiffForm(string title, string leftName, string rightName, string[] left, string[] right)
-    {
-        Text = title;
-        Size = new Size(1000, 700);
-        StartPosition = FormStartPosition.CenterParent;
-        MinimizeBox = false;
-        ShowInTaskbar = false;
-
-        var header = new Label
-        {
-            Dock = DockStyle.Top,
-            Height = 24,
-            Text = $"{leftName}  ↔  {rightName}   (- removed, + added)",
-            Padding = new Padding(8, 4, 0, 0)
-        };
-        var output = new RichTextBox
-        {
-            Dock = DockStyle.Fill,
-            ReadOnly = true,
-            Font = new Font("Consolas", 9.5f),
-            WordWrap = false,
-            BackColor = Color.Black,
-            ForeColor = Color.Gainsboro
-        };
-
-        Controls.Add(output);
-        Controls.Add(header);
-        AppendDiff(output, left, right);
-        Theme.Apply(this);
-    }
-
-    private static void AppendDiff(RichTextBox output, string[] left, string[] right)
-    {
-        var table = new int[left.Length + 1, right.Length + 1];
-        for (var i = left.Length - 1; i >= 0; i--)
-        {
-            for (var j = right.Length - 1; j >= 0; j--)
-            {
-                table[i, j] = left[i] == right[j]
-                    ? table[i + 1, j + 1] + 1
-                    : Math.Max(table[i + 1, j], table[i, j + 1]);
-            }
-        }
-
-        int x = 0, y = 0;
-        while (x < left.Length && y < right.Length)
-        {
-            if (left[x] == right[y])
-            {
-                Append(output, "  " + left[x], Color.Gainsboro);
-                x++;
-                y++;
-            }
-            else if (table[x + 1, y] >= table[x, y + 1])
-            {
-                Append(output, "- " + left[x], Color.IndianRed);
-                x++;
-            }
-            else
-            {
-                Append(output, "+ " + right[y], Color.LightGreen);
-                y++;
-            }
-        }
-
-        while (x < left.Length)
-        {
-            Append(output, "- " + left[x++], Color.IndianRed);
-        }
-
-        while (y < right.Length)
-        {
-            Append(output, "+ " + right[y++], Color.LightGreen);
-        }
-    }
-
-    private static void Append(RichTextBox output, string line, Color color)
-    {
-        output.SelectionStart = output.TextLength;
-        output.SelectionLength = 0;
-        output.SelectionColor = color;
-        output.AppendText(line + Environment.NewLine);
-    }
 }
 
 internal sealed class HexViewForm : Form
@@ -2128,6 +2147,73 @@ internal sealed class KeyCombosForm : Form
         var parts = selected.Split(" = ");
         _name.Text = parts[0];
         _keys.Text = parts.Length > 1 ? parts[1] : "";
+    }
+}
+
+/// <summary>Searchable documentation browser (README, ROADMAP) shipped with the dashboard.</summary>
+internal sealed class DocumentationForm : Form
+{
+    public DocumentationForm(IReadOnlyDictionary<string, string> documents)
+    {
+        Text = "Argus documentation";
+        Size = new Size(900, 640);
+        MinimumSize = new Size(500, 300);
+        StartPosition = FormStartPosition.CenterParent;
+        MinimizeBox = false;
+        ShowInTaskbar = false;
+
+        var search = new TextBox { Dock = DockStyle.Top, PlaceholderText = "Search the documentation…" };
+        var list = new ListBox { Dock = DockStyle.Left, Width = 220 };
+        var content = new TextBox
+        {
+            Dock = DockStyle.Fill,
+            Multiline = true,
+            ReadOnly = true,
+            ScrollBars = ScrollBars.Both,
+            WordWrap = false,
+            Font = new Font("Consolas", 9.5f)
+        };
+
+        void Fill(string? query)
+        {
+            var text = (query ?? "").Trim();
+            list.BeginUpdate();
+            list.Items.Clear();
+            foreach (var (key, document) in documents)
+            {
+                if (text.Length == 0
+                    || key.Contains(text, StringComparison.OrdinalIgnoreCase)
+                    || document.Contains(text, StringComparison.OrdinalIgnoreCase))
+                {
+                    list.Items.Add(key);
+                }
+            }
+
+            list.EndUpdate();
+            if (list.Items.Count > 0)
+            {
+                list.SelectedIndex = 0;
+            }
+            else
+            {
+                content.Text = "No match.";
+            }
+        }
+
+        list.SelectedIndexChanged += (_, _) =>
+        {
+            if (list.SelectedItem is string key && documents.TryGetValue(key, out var document))
+            {
+                content.Text = document;
+            }
+        };
+        search.TextChanged += (_, _) => Fill(search.Text);
+
+        Controls.Add(content);
+        Controls.Add(list);
+        Controls.Add(search);
+        Theme.Apply(this);
+        Fill("");
     }
 }
 

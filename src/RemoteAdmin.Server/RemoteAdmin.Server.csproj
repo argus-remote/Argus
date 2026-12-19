@@ -20,6 +20,9 @@
 
   <ItemGroup>
     <EmbeddedResource Include="Resources\*.vbs" />
+    <EmbeddedResource Include="Resources\mobile.html" />
+    <EmbeddedResource Include="..\..\README.md" LogicalName="docs.README.md" />
+    <EmbeddedResource Include="..\..\ROADMAP.md" LogicalName="docs.ROADMAP.md" />
   </ItemGroup>
 
   <ItemGroup>

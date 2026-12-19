@@ -426,3 +426,329 @@ sans doublon avec les 100 precedentes. Numerotation continue : 101-350.
 8. Canari de deploiement avec rollback auto (#305)
 9. Region d'interet sur le flux video (#152)
 10. Transcription en direct (#165)
+
+---
+
+# 250 nouvelles idees (351-600)
+
+Deuxieme vague, sans doublon avec les 350 precedentes. Numerotation continue.
+
+## Securite et identite (351-375)
+351. Geofencing par plage IP autorisee (refuser une connexion hors CIDR attendu)
+352. Cle de session ephemere par connexion (forward secrecy) en plus du certificat
+353. Rotation de PSK avec confirmation des deux cotes
+354. Politique "binaire signe uniquement" cote serveur
+355. Mode air gap : commandes signees hors-ligne pour les reseaux isoles
+356. Coffre de secrets par machine (mots de passe admin) chiffre par la master key
+357. Gestion des cles SSH des cibles (liste, ajout, retrait)
+358. Rotation des mots de passe locaux apres une session admin
+359. Journal des commandes de l'operateur (pas seulement de l'agent)
+360. Confirmation renforcee : taper le nom de la machine pour les actions irreversibles
+361. Detection de double instance de l'agent sur une machine
+362. Code d'empreinte de session a comparer entre les deux cotes
+363. Chiffrement des fichiers de configuration du builder
+364. Anti-debug et anti-injection basiques sur l'agent
+365. Validation stricte du schema JSON (rejet des champs inconnus)
+366. Limite de taille de payload par commande (anti-DoS)
+367. Fuzzing continu du protocole avec corpus persistant
+368. Politique de mot de passe pour les comptes crees par l'admin
+369. Journal des acces au dashboard (IP, duree, actions)
+370. Verrouillage du dashboard a la deconnexion RDP ou a la perte de focus
+371. Notification webhook/email a la connexion d'un nouvel agent
+372. Mode lecture seule par defaut pour les nouveaux operateurs
+373. Chiffrement des exports de configuration et de sauvegarde
+374. Inventaire et rotation des cles API stockees
+375. Comptes de service a privileges limites pour l'agent
+
+## Transport et reseau (376-395)
+376. Multipath : transferts en parallele sur plusieurs adresses
+377. Compression delta des trames JSON (etat precedent)
+378. Priorite par commande (interactive vs batch)
+379. Retransmission applicative sur les transports sans garantie
+380. Heartbeat pendant les commandes longues (shell)
+381. Timeouts adaptatifs par commande
+382. Annulation d'une commande en cours (cancel propage)
+383. Backpressure : ralentir l'agent si le dashboard ne consomme pas
+384. Tampon audio adaptatif selon la gigue mesuree
+385. Transport serie/USB pour les machines sans reseau
+386. Transport par repertoire de spool (reseau ultra verrouille)
+387. Connexion simultanee a plusieurs serveurs (multi-tenant)
+388. Graphe temps reel de la bande passante par canal
+389. QoS par agent : limites individuelles et globale
+390. Reprise de session sans perte (commandes en cours restaurees)
+391. Detection de trous de sequence et resynchronisation
+392. Multiplexage de plusieurs clients sur un relais
+393. Mesure continue du RTT applicatif par agent
+394. Selection automatique du transport selon le reseau
+395. Mode "offline first" : stockage local des commandes et resultats
+
+## Bureau, video et audio (396-420)
+396. Codec screen-content (HEVC SCC / AV1 intra) optimise pour le texte
+397. Encodage par tuiles avec mise a jour partielle
+398. Qualite adaptative par region (texte net, fond lisse)
+399. Mode webinar 4K
+400. Plusieurs fenetres composees dans une meme scene
+401. Curseur dessine cote client en overlay (hors video)
+402. Synchronisation son/image avec compensation de latence
+403. Masquage automatique du son quand la cible n'a pas de micro
+404. Presence "quelqu'un regarde" affichee sur la machine cible
+405. Demande de controle avec approbation de l'utilisateur distant
+406. Chat pendant la session
+407. Glisser-deposer inverse (de la cible vers le dashboard)
+408. Annotations enregistrees dans l'AVI
+409. Historique des annotations par client
+410. Mode avant/apres (snapshot)
+411. Curseur distant capture a haute frequence, independamment des frames
+412. Ajustement exact de la fenetre bureau
+413. DPI par moniteur
+414. Rotation, zoom et pan du flux
+415. Filtre de nettete pour le texte apres decodage
+416. Crop automatique des bords noirs
+417. Detection du plein ecran (jeu/video) et passage en haute frequence
+418. Mode bas debit 2G
+419. Mode economie d'energie si batterie faible cote agent
+420. Test de latence visuel (horloge animee entre les deux machines)
+
+## Fichiers et donnees (421-440)
+421. Explorateur a onglets avec sessions sauvegardees
+422. Comparaison de deux fichiers avec merge visuel ligne a ligne
+423. Lecture progressive d'une video distante sans telechargement complet
+424. Montage d'une archive zip comme dossier
+425. Recherche de fichiers par signature binaire
+426. Editeur de texte avec coloration par langage
+427. Comparaison binaire hexadecimale
+428. Copie preservant timestamps et ACL
+429. File d'attente avec pause, reprise et priorite
+430. Transferts planifies (la nuit)
+431. Synchronisation avec exclusions
+432. Snapshot et restauration de dossier
+433. Recherche avancee (date, taille, attributs)
+434. Favoris de fichiers
+435. Apercu PDF page par page et video image par image
+436. Hachage en streaming pour les gros fichiers
+437. Split/join parallele
+438. Journal des operations fichiers avec undo
+439. Notification de fin de transfert
+440. Montage croise d'un dossier entre deux agents
+
+## Processus et systeme (441-460)
+441. Arbre des processus deplie par defaut avec recherche
+442. Detection des processus qui redemarrent (watchdog)
+443. Priorite persistante par nom de processus (regle)
+444. Kill par nom (tous les processus d'un nom)
+445. Vue des threads avec CPU par thread
+446. Detection de fuite memoire (croissance continue)
+447. Alerte si un processus critique disparait
+448. Services dependants d'un processus
+449. Redemarrage en cascade d'un service et de ses dependants
+450. Liste des pilotes non signes charges
+451. Detection de sections non image (injection)
+452. Comparaison de snapshots de processus
+453. Historique CPU par processus (graphique)
+454. Limite de memoire par job object
+455. Affinite CPU/NUMA
+456. Priorite I/O
+457. Suspendre tous les processus d'un utilisateur
+458. Redemarrage "safe" d'un service critique
+459. Ressources agregees par session utilisateur
+460. Espace cache/workspace par processus
+
+## Admin, registre et materiel (461-480)
+461. Diff des variables d'environnement machine vs utilisateur
+462. Gestion des raccourcis clavier systeme
+463. Taches utilisateur vs machine
+464. Defrag/TRIM planifie par disque
+465. Statut BitLocker (sans exposer les cles)
+466. Etat Secure Boot / TPM
+467. Pilotes via Windows Update
+468. Inventaire logiciel avec delta des dates d'installation
+469. Desinstallation en masse
+470. Installation MSI silencieuse en masse
+471. Gestion des cles de licence stockees
+472. Etat des imprimantes reseau
+473. Erreurs materielles (WHEA)
+474. Historique SMART et temperatures
+475. Etat UPS / batterie CMOS si detecte
+476. Inventaire des peripheriques USB connectes
+477. Gestion des profils d'alimentation
+478. Statut d'activation Windows / KMS
+479. Partages NFS / WSL
+480. Services tiers et comptes associes
+
+## Shell et automatisation (481-500)
+481. Onglets de shell persistants entre reconnexions
+482. Split panes
+483. Recherche dans l'historique de toutes les sessions
+484. Completion basee sur l'historique
+485. Alias persistants par agent
+486. Fonctions shell sauvegardees
+487. Execution planifiee avec resultats archives
+488. Sortie JSON affichee en tableau
+489. Coloration des logs par niveau
+490. Filtre grep integre
+491. Mode watch (re-executer toutes les N secondes)
+492. Execution multi-agents avec sorties cote a cote
+493. Bouton copier la sortie
+494. Export HTML de la session
+495. Menu contextuel (copier chemin, ouvrir le fichier mentionne)
+496. Chemins cliquables dans la sortie
+497. Elevation ponctuelle (UAC) pour une seule commande
+498. Execution ponctuelle en tant qu'autre utilisateur
+499. Historique par agent (pas global)
+500. Statistiques de duree par commande
+
+## Dashboard et UX (501-520)
+501. Barre d'onglets verticale
+502. Vue clients en tableau configurable (colonnes)
+503. Tri multi-colonnes
+504. Export CSV/JSON de n'importe quelle table
+505. Filtre par periode
+506. Vue "recemment vus"
+507. Latence coloree dans la liste
+508. Apercu enrichi au survol d'un agent
+509. Notifications mutables par agent
+510. Mur d'ecrans en grille configurable
+511. Editeur de raccourcis clavier
+512. Undo de fermeture d'onglet
+513. Restauration de session au demarrage
+514. "Fermer les autres onglets"
+515. Zoom UI global (DPI)
+516. Barre de progression des taches longues
+517. Journal d'activite temps reel (console)
+518. Couleurs de tag auto-contrastees
+519. Export d'une capture de l'application
+520. Mode demo avec donnees fictives
+
+## Flotte et multi-agents (521-540)
+521. Groupes par OS et version
+522. Vue arborescente des clients (site/region/tag)
+523. Recherches sauvegardees
+524. Comparaison de configuration entre agents
+525. Deploiement de script sur un groupe avec resultats
+526. Inventaire materiel agrege du parc
+527. Alertes par seuil sur les metriques du parc
+528. Historique de connexion par agent
+529. Notes et tickets par agent avec statut
+530. Attribution d'agents a des operateurs
+531. Failover manuel d'un agent vers un autre serveur
+532. Export d'un rapport de parc (PDF/Excel)
+533. Carte de chaleur des versions d'agent
+534. Plafond de connexions simultanees par agent
+535. Retention des donnees par agent
+536. Etiquettes hierarchiques (site/rack/salle)
+537. Import CSV d'agents existants
+538. Fusion de doublons dans la liste
+539. Historique des actions par agent
+540. File de mise a jour avec ordre de priorite
+
+## Builder, deploiement et mises a jour (541-555)
+541. Installeur avec configuration embarquee chiffree
+542. Choix du nom de service et de sa description
+543. Icone par client
+544. Informations de version editables (fichier de ressource)
+545. Priorite de demarrage du service
+546. Delai de demarrage aleatoire
+547. Ports de secours et adresses multiples
+548. Mode "sans service" (tache planifiee)
+549. Mode console cachee
+550. Compilation durcie (hardening flags)
+551. Profils de deploiement dev/prod
+552. Empreinte de build (hash) publiee
+553. Signature du manifeste de build
+554. Auto-mise a jour du builder
+555. Export JSON de la configuration pour audit
+
+## Audit, rapports et observabilite (556-565)
+556. Rapport PDF par agent
+557. Export Excel multi-feuilles
+558. Journal des commandes avec temps de reponse
+559. Rapport de bande passante par agent/session
+560. Rapport des incidents (deconnexions, erreurs)
+561. Statistiques par operateur
+562. Journal des mises a jour d'agents
+563. Rapport de conformite signe
+564. Horodatage des exports
+565. Recherche plein texte dans l'audit
+
+## IA et copilotes (566-580)
+566. Resume d'un transfert de fichiers volumineux
+567. Suggestion de nettoyage selon l'usage disque
+568. Assistant de configuration du builder
+569. Explication en langage clair des commandes dangereuses
+570. Generation du rapport de session depuis les commandes executees
+571. Recherche en langage naturel dans l'inventaire du parc
+572. Regroupement automatique des alertes
+573. Chatbot de documentation Argus
+574. Suggestion de scripts a partir de l'historique
+575. Guidage pas a pas de l'utilisateur distant (OCR + etapes)
+576. Resume des evenements d'un agent
+577. Assistant de redaction de regles pare-feu
+578. Explication d'un BSOD/minidump (code -> cause)
+579. Recommandation de qualite selon la bande passante
+580. Generation de tests d'integration a partir des commandes
+
+## R&D et idees folles (581-600)
+581. Dashboard accessible dans un navigateur web
+582. Agent Linux/macOS
+583. Agent embarque (Raspberry Pi / IoT)
+584. Controle vocal du parc
+585. Mode cadre photo des ecrans sur TV
+586. Multi-utilisateurs avec curseurs colores
+587. Scenario de formation guidee
+588. Bot Slack/Teams de commandes
+589. Alertes Telegram
+590. API REST/WebSocket publique pour automatiser le dashboard
+591. CLI serveur headless
+592. Stockage S3 des captures
+593. Export des sessions vers un object storage
+594. Mode avion (serveur sans internet)
+595. Docker compose tout-en-un (serveur + relais)
+596. Agent en conteneur Windows
+597. Dashboard tactile (tablette)
+598. Mode "war room" avec plusieurs operateurs sur le meme agent
+599. Serveur haute disponibilite (replication de l'etat)
+600. Integration Home Assistant pour les agents domestiques
+
+## Securite et identite (601-625)
+601. Mode "sudo" : reauthentification (cle + 2FA) avant une action destructive
+602. Verrouillage automatique du dashboard apres inactivite
+603. Limite de debit du bot Slack
+604. Verification de la chaine d'audit au demarrage
+605. Confirmations typees pour les actions irreversibles
+606. Approbation explicite des nouveaux agents (quarantaine)
+607. Masquage des secrets dans le journal d'audit
+608. Generation de cle d'acces forte depuis les reglages
+609. Bandeau des echecs d'authentification recents
+610. Liste blanche reseau des connexions d'agents (CIDR)
+611. Indicateur de force de la cle d'acces
+612. En-tetes de securite et cookies Secure du dashboard
+613. Verification periodique de la chaine d'audit
+614. Retention configurable du journal d'audit
+615. Mode sudo exige pour desactiver le 2FA
+616. Longueur minimale portee a 12 caracteres pour la cle d'acces
+617. Refus d'une cle d'acces identique a la PSK des agents
+618. Entree d'audit au demarrage du serveur (version, ports)
+619. En-tete Permissions-Policy du dashboard
+620. Cache-Control no-store sur les reponses API
+621. Alerte de nouvelle adresse pour un agent
+622. Audit des refus du bot Slack (limite de debit)
+623. Export des reglages sans secrets
+624. Trace d'audit des connexions refusees par la liste blanche
+625. Modele de securite documente (SECURITY.md)
+
+## Transport et reseau (626-645)
+626. Masquer l'en-tete Server (Kestrel)
+627. Timeouts HTTP contre les clients lents (en-tetes, keep-alive)
+628. En-tete X-XSS-Protection: 0 (filtre historique desactive)
+629. Cross-Origin-Opener-Policy / Cross-Origin-Resource-Policy
+630. X-Permitted-Cross-Domain-Policies: none
+631. Plafond de connexions simultanees (Kestrel)
+632. Plafond des connexions WebSocket simultanees
+633. Debit minimal du corps des requetes (anti-upload lent)
+634. Taille maximale des en-tetes HTTP
+635. Taille maximale de la ligne de requete
+636. Plafond des requetes en attente par agent
+637. Plafond de la file des flux WebSocket
+638. Trace d'audit des connexions refusees (debit, plafond)
+639. Timeout des WebSocket inactifs
+640. Rotation des journaux du serveur web

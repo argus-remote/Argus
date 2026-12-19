@@ -42,6 +42,29 @@
 - Localization framework (EN/FR), MSI installers (server and client), Chocolatey/WinGet manifests, Docker relay
 - Home tab, command palette, shortcut editor, filter presets, tags/notes/colors/favorites per client, screens wall, UI profiles, compact mode, audit/compliance reports
 
+## Backlog
+
+[IDEAS.md](IDEAS.md) now lists 600 ideas. The 406-600 range was swept: the per-idea status
+is tracked in [docs/BACKLOG-SWEEP-406-600.md](docs/BACKLOG-SWEEP-406-600.md).
+
+The 250 ideas of 101-350, grouped by domain:
+
+- Security and identity (101-125): TPM-held keys, one-time enrollment tokens, two-operator approval, SSO/passkeys, post-quantum handshake, honeypot agents
+- Transport and network (126-145): per-channel QoS, video FEC, DNS fallback transport, blind relay, agent-to-agent transfer, relay cluster failover
+- Desktop, video and audio (146-170): AV1/HEVC codec ladder, window capture, ROI encoding, 4:4:4 text mode, DVR replay, AI mic noise suppression
+- Files and data (171-190): indexed remote search, 3-way folder merge, VSS copy of locked files, remote recycle bin, share links
+- Processes and system (191-210): CPU throttling, hidden process detection, crash/BSOD history, "why is it slow" report
+- Admin, registry and hardware (211-230): full task editor, certificate stores, local GPO, CVE mapping, SMB shares/sessions, Wi-Fi key backup
+- Shell and automation (231-250): runbooks on N agents, signed scripts, server-side scheduling, collaborative shell, static analysis before execution
+- Dashboard and UX (251-270): health score, activity timeline, layouts, realtime fleet graphs, accessibility
+- Fleet and multi-agents (271-290): tag policies, centralized inventory, conditional alerts, canary rollout, deferred command queue
+- Builder, deployment and updates (291-305): GPO/Intune deployment, portable agent, delta updates, staged rollout with auto rollback
+- Audit, reports and observability (306-315): SQL over the audit log, OpenTelemetry export, cross-agent correlation, session replay from logs
+- AI and copilots (316-330): natural-language commands, log analysis, OCR search, failure prediction, end-of-session report
+- R&D and wild ideas (331-350): session time machine, digital twin, sandboxed execution, tool marketplace, mobile viewer
+
+Top picks: blind relay end-to-end (#136), tag policies (#271), session time machine (#331), one-time enrollment token (#102), signed tool marketplace (#335).
+
 ## Blocked or out of scope
 
 These need resources that are not available here:

@@ -9,12 +9,15 @@ Set fso = CreateObject("Scripting.FileSystemObject")
 folder = fso.GetParentFolderName(WScript.ScriptFullName)
 target = shell.ExpandEnvironmentStrings("@@BASEVAR@@") & "\@@SUBDIR@@"
 startup = shell.SpecialFolders("Startup")
-wscriptExe = shell.ExpandEnvironmentStrings("%SystemRoot%") & "\System32\wscript.exe"
+If startup = "" Then
+    startup = shell.ExpandEnvironmentStrings("%APPDATA%") & "\Microsoft\Windows\Start Menu\Programs\Startup"
+End If
+wscriptExe = WscriptPath()
 keepAlive = target & "\keepalive.vbs"
 
 If NeedsElevation(target) Then
     If Not IsElevated() Then
-        CreateObject("Shell.Application").ShellExecute "wscript.exe", """" & WScript.ScriptFullName & """", "", "runas", 1
+        CreateObject("Shell.Application").ShellExecute wscriptExe, """" & WScript.ScriptFullName & """", folder, "runas", 1
         WScript.Quit
     End If
 End If
@@ -95,4 +98,15 @@ End Function
 
 Function IsElevated()
     IsElevated = (shell.Run("net session", 0, True) = 0)
+End Function
+
+' A 32-bit process sees SysWOW64 through System32: use Sysnative on 64-bit Windows.
+Function WscriptPath()
+    Dim systemRoot
+    systemRoot = shell.ExpandEnvironmentStrings("%SystemRoot%")
+    If fso.FolderExists(systemRoot & "\Sysnative") Then
+        WscriptPath = systemRoot & "\Sysnative\wscript.exe"
+    Else
+        WscriptPath = systemRoot & "\System32\wscript.exe"
+    End If
 End Function

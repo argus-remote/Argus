@@ -41,6 +41,9 @@ internal static class Localization
         ["Note"] = "Note",
         // context menus
         ["Open dashboard"] = "Ouvrir le dashboard",
+        ["Open in a new tab (multi-operator)…"] = "Ouvrir dans un nouvel onglet (multi-opérateur)…",
+        ["Open in a new window (same session)…"] = "Ouvrir dans une nouvelle fenêtre (même session)…",
+        ["Open this tab in a new window"] = "Ouvrir cet onglet dans une nouvelle fenêtre",
         ["Close dashboard tab"] = "Fermer l'onglet dashboard",
         ["Remove from list"] = "Retirer de la liste",
         ["Uninstall client from target…"] = "Désinstaller le client de la cible…",
@@ -49,6 +52,10 @@ internal static class Localization
         ["Pin tab"] = "Épingler l'onglet",
         ["Move left"] = "Déplacer à gauche",
         ["Move right"] = "Déplacer à droite",
+        ["Detach tab"] = "Détacher l'onglet (nouvelle fenêtre)",
+        ["Duplicate tab"] = "Dupliquer l'onglet",
+        ["Close other tabs"] = "Fermer les autres onglets",
+        ["Reopen closed tab"] = "Rouvrir l'onglet fermé",
         ["Close tab"] = "Fermer l'onglet",
         ["Exit"] = "Quitter",
         // settings

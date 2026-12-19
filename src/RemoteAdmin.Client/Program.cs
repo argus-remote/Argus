@@ -8,6 +8,55 @@ internal static class Program
     [DllImport("user32.dll")]
     private static extern bool SetProcessDPIAware();
 
+    [DllImport("user32.dll")]
+    private static extern bool SetProcessDpiAwarenessContext(IntPtr context);
+
+    [DllImport("shcore.dll")]
+    private static extern int SetProcessDpiAwareness(int awareness);
+
+    /// <summary>DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 (-4).</summary>
+    private static readonly IntPtr PerMonitorAwareV2 = new(-4);
+
+    /// <summary>
+    /// Per-monitor DPI awareness: capture, monitor bounds and cursor positions stay in
+    /// physical pixels on every monitor, including mixed-DPI setups. Falls back on older Windows.
+    /// </summary>
+    private static void EnableDpiAwareness()
+    {
+        try
+        {
+            if (SetProcessDpiAwarenessContext(PerMonitorAwareV2))
+            {
+                return;
+            }
+        }
+        catch
+        {
+            // Older Windows: try the next API.
+        }
+
+        try
+        {
+            if (SetProcessDpiAwareness(2) == 0) // PROCESS_PER_MONITOR_DPI_AWARE
+            {
+                return;
+            }
+        }
+        catch
+        {
+            // Windows 7: fall back on the legacy call.
+        }
+
+        try
+        {
+            SetProcessDPIAware();
+        }
+        catch
+        {
+            // Not fatal: the agent just works with scaled coordinates.
+        }
+    }
+
     private const int ProcessExtensionPointDisablePolicy = 6;
 
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -42,19 +91,37 @@ internal static class Program
         }
 
         // Capture and input injection work in physical pixels only when the process is DPI aware.
-        try
-        {
-            SetProcessDPIAware();
-        }
-        catch
-        {
-            // Not fatal: the agent just works with scaled coordinates.
-        }
+        EnableDpiAwareness();
 
         Console.Title = "RemoteAdmin Client";
+        // A UI error in a dialog thread must not take the agent down.
+        Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+        Application.ThreadException += (_, eventArgs) =>
+        {
+            try
+            {
+                Console.WriteLine("[!] UI error: " + eventArgs.Exception.Message);
+            }
+            catch
+            {
+                // No console: ignore.
+            }
+        };
         var config = AgentConfig.Load(args);
         config.ProtectSecrets();
         AdminTools.LimitSelf(config.MaxMemoryMb);
+        if (config.Trace)
+        {
+            try
+            {
+                var writer = new StreamWriter(Path.Combine(AppContext.BaseDirectory, "trace.log"), true) { AutoFlush = true };
+                RemoteAdmin.Shared.FrameChannel.TraceSink = line => writer.WriteLine($"{DateTime.Now:HH:mm:ss.fff} {line}");
+            }
+            catch
+            {
+                // Tracing is optional.
+            }
+        }
         if (config.LogToFile)
         {
             try
@@ -149,6 +216,23 @@ internal static class Program
         try
         {
             var endpoints = config.GetEndpoints();
+            if (endpoints.Any(endpoint => endpoint.Host.Equals("auto", StringComparison.OrdinalIgnoreCase)))
+            {
+                Console.WriteLine("[*] Discovering the server on the LAN…");
+                if (await RemoteAdmin.Shared.LanDiscovery.DiscoverAsync(TimeSpan.FromSeconds(3)) is { } found)
+                {
+                    Console.WriteLine($"[+] Server found: {found.Host}:{found.AgentPort}");
+                    endpoints = endpoints
+                        .Select(endpoint => endpoint.Host.Equals("auto", StringComparison.OrdinalIgnoreCase)
+                            ? (found.Host, found.AgentPort)
+                            : endpoint)
+                        .ToArray();
+                }
+                else
+                {
+                    Console.WriteLine("[-] No server answered the discovery.");
+                }
+            }
             if (config.ShuffleHosts && endpoints.Length > 1)
             {
                 endpoints = endpoints.OrderBy(_ => Random.Shared.Next()).ToArray();

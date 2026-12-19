@@ -49,6 +49,7 @@ public static class RoleContext
         Commands.AdminTaskCreate,
         Commands.AdminTaskDelete,
         Commands.AdminFirewallSet,
+        Commands.AdminFirewallRuleCreate,
         Commands.AdminRdpSet,
         Commands.AdminServiceSchedule,
         Commands.AdminJobRun,
@@ -57,11 +58,19 @@ public static class RoleContext
         Commands.AdminRunAs,
         Commands.AdminWslShutdown,
         Commands.AdminShell,
+        Commands.AdminElevatedCommand,
         Commands.AdminSoftwareUninstall,
         Commands.AdminMsiInstall,
         Commands.AdminSessionLogoff,
+        Commands.AdminSessionDisconnect,
+        Commands.AdminRunAsSystem,
         Commands.SelfUninstall,
-        Commands.SelfUpdate
+        Commands.AgentReconnect,
+        Commands.SelfUpdate,
+        Commands.ChatMessage,
+        Commands.ChatClose,
+        Commands.ScreenClock,
+        Commands.ScreenClockClose
     };
 
     public static bool ReadOnly { get; set; }

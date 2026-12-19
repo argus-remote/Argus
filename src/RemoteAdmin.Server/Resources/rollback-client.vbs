@@ -2,7 +2,7 @@
 ' Genere par le Client Builder de RemoteAdmin.
 Option Explicit
 
-Dim shell, fso, target, exe, previous, keepAlive
+Dim shell, fso, target, exe, previous, keepAlive, attempt, copied
 Set shell = CreateObject("WScript.Shell")
 Set fso = CreateObject("Scripting.FileSystemObject")
 
@@ -20,9 +20,23 @@ StopKeepAlive
 shell.Run "taskkill /IM @@EXE@@ /F", 0, True
 WScript.Sleep 1000
 
-On Error Resume Next
-fso.CopyFile previous, exe, True
+copied = False
+For attempt = 1 To 5
+    On Error Resume Next
+    fso.CopyFile previous, exe, True
+    If Err.Number = 0 Then
+        copied = True
+        Exit For
+    End If
+    Err.Clear
+    WScript.Sleep 500
+Next
 On Error GoTo 0
+
+If Not copied Then
+    WScript.Echo "Echec de la restauration : le fichier est verrouille."
+    WScript.Quit 1
+End If
 
 If fso.FileExists(keepAlive) Then
     shell.Run "wscript.exe """ & keepAlive & """", 0, False

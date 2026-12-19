@@ -59,6 +59,7 @@ _The dashboard, remote desktop, file manager and admin tools - screenshots comin
 * Client builder: hosts, PSK, pinning, mTLS, install location, autostart method, keepalive, hidden attributes, assembly metadata, icon, UAC level, code signing, start delay, profiles, dry run, build reports
 * Background deployment: hidden launchers, keepalive, autostart, install/uninstall/rollback scripts, remote uninstall and agent update from the dashboard
 * Audit log with hash chain, compliance reports, read-only role, per-client tags/notes/colors/favorites, command palette, screens wall, localization (EN/FR), MSI installers, Chocolatey/WinGet manifests
+* Mobile web dashboard (PWA) served by the web dashboard at `/mobile/`: installable on Android and iPhone, agent list with tags/notes/latency, MJPEG and H.264 (WebCodecs) screen view with pinch zoom and region capture, PNG/GIF/video/audio captures, chat, files, processes, services, sessions, registry, security panels, Web Push notifications, TOTP 2FA, session management; optional native Android/iOS shells in `mobile/` (see `docs\WEB-DASHBOARD-MOBILE.md`)
 
 ## How it works
 

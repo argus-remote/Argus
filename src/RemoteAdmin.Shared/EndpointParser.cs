@@ -24,21 +24,37 @@ public static class EndpointParser
             }
 
             host = value[1..close];
-            if (close + 2 < value.Length
-                && value[close + 1] == ':'
-                && int.TryParse(value[(close + 2)..], out var bracketedPort))
+            var rest = value[(close + 1)..];
+            if (rest.Length == 0)
             {
-                port = bracketedPort;
+                return true;
             }
 
+            if (rest[0] != ':'
+                || !int.TryParse(rest[1..], out var bracketedPort)
+                || bracketedPort is < 1 or > 65535)
+            {
+                return false;
+            }
+
+            port = bracketedPort;
             return true;
         }
 
         var separator = value.LastIndexOf(':');
-        if (separator > 0
-            && value.IndexOf(':') == separator
-            && int.TryParse(value[(separator + 1)..], out var singlePort))
+        if (separator == 0)
         {
+            return false; // no host part
+        }
+
+        if (separator > 0 && value.IndexOf(':') == separator)
+        {
+            // Exactly one colon: what follows must be a valid port.
+            if (!int.TryParse(value[(separator + 1)..], out var singlePort) || singlePort is < 1 or > 65535)
+            {
+                return false;
+            }
+
             host = value[..separator];
             port = singlePort;
             return true;

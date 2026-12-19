@@ -25,6 +25,19 @@ internal static class ProcessTools
     [DllImport("kernel32.dll")]
     private static extern bool CloseHandle(IntPtr handle);
 
+    /// <summary>Reads a process counter that protected processes may refuse.</summary>
+    private static long SafeValue(Func<long> read)
+    {
+        try
+        {
+            return read();
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
     public static ProcessListDto List()
     {
         var now = DateTime.UtcNow;
@@ -128,7 +141,12 @@ internal static class ProcessTools
                         started,
                         path,
                         company,
-                        description));
+                        description,
+                        SafeValue(() => process.PrivateMemorySize64),
+                        SafeValue(() => process.PagedMemorySize64),
+                        (int)SafeValue(() => process.HandleCount),
+                        (int)SafeValue(() => process.Threads.Count),
+                        SafeValue(() => process.VirtualMemorySize64)));
                 }
                 catch
                 {
@@ -237,6 +255,30 @@ internal static class ProcessTools
 
         using var process = Process.GetProcessById(pid);
         process.PriorityClass = value;
+    }
+
+    [DllImport("ntdll.dll")]
+    private static extern int NtSetInformationProcess(IntPtr processHandle, int processInformationClass, ref int processInformation, int processInformationLength);
+
+    private const int ProcessIoPriority = 33;
+
+    /// <summary>Sets the I/O priority of a running process (VeryLow, Low, Normal, High).</summary>
+    public static void SetIoPriority(int pid, string priority)
+    {
+        var value = priority.ToLowerInvariant() switch
+        {
+            "verylow" => 0,
+            "low" => 1,
+            "normal" => 2,
+            "high" => 3,
+            _ => throw new ArgumentException($"Unknown I/O priority '{priority}'")
+        };
+        using var process = Process.GetProcessById(pid);
+        var status = NtSetInformationProcess(process.Handle, ProcessIoPriority, ref value, sizeof(int));
+        if (status < 0)
+        {
+            throw new InvalidOperationException($"NtSetInformationProcess failed (0x{status:X8}) - the process may be protected.");
+        }
     }
 
     public static void Suspend(int pid) => ToggleSuspend(pid, true);
@@ -523,6 +565,85 @@ internal static class ProcessTools
             _ => 9
         });
         return new { };
+    }
+
+    /// <summary>Suspends or resumes every process owned by a user (owner read from tasklist).</summary>
+    public static AdminShellResultDto SuspendUserProcesses(string user, bool suspend)
+    {
+        user = (user ?? "").Trim();
+        if (user.Length == 0)
+        {
+            throw new ArgumentException("A user name is required.");
+        }
+
+        var startInfo = new ProcessStartInfo("tasklist.exe", "/FO CSV /NH")
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            CreateNoWindow = true
+        };
+        using var tasklist = Process.Start(startInfo) ?? throw new InvalidOperationException("Could not start tasklist.exe");
+        var output = tasklist.StandardOutput.ReadToEnd();
+        tasklist.WaitForExit(30000);
+
+        var done = new List<string>();
+        var failed = new List<string>();
+        foreach (var line in output.Split('\n'))
+        {
+            var fields = SplitCsvLine(line.Trim());
+            if (fields.Count < 6 || !int.TryParse(fields[1], out var pid))
+            {
+                continue;
+            }
+
+            var owner = fields[5];
+            if (!owner.Equals(user, StringComparison.OrdinalIgnoreCase)
+                && !owner.EndsWith("\\" + user, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            try
+            {
+                ToggleSuspend(pid, suspend);
+                done.Add($"{fields[0]} ({pid})");
+            }
+            catch (Exception exception)
+            {
+                failed.Add($"{fields[0]} ({pid}): {exception.Message}");
+            }
+        }
+
+        return new AdminShellResultDto(
+            $"{(suspend ? "Suspended" : "Resumed")} {done.Count} process(es) of {user}: {string.Join(", ", done)}"
+            + (failed.Count > 0 ? Environment.NewLine + "Failed: " + string.Join("; ", failed) : ""),
+            failed.Count == 0 ? 0 : 1);
+    }
+
+    private static List<string> SplitCsvLine(string line)
+    {
+        var values = new List<string>();
+        var current = new System.Text.StringBuilder();
+        var quoted = false;
+        foreach (var character in line)
+        {
+            if (character == '"')
+            {
+                quoted = !quoted;
+            }
+            else if (character == ',' && !quoted)
+            {
+                values.Add(current.ToString());
+                current.Clear();
+            }
+            else
+            {
+                current.Append(character);
+            }
+        }
+
+        values.Add(current.ToString());
+        return values;
     }
 
     private static void ToggleSuspend(int pid, bool suspend)

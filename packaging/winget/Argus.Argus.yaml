@@ -14,7 +14,7 @@ InstallerType: zip
 NestedInstallerType: portable
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/evannn212012-tech/Argus/releases/download/v2.0.0/Argus.Server-2.0.0.zip
+    InstallerUrl: https://github.com/argus-remote/Argus/releases/download/v2.0.0/Argus.Server-2.0.0.zip
     InstallerSha256: REMPLACER-PAR-LE-SHA256
     NestedInstallerFiles:
       - RelativeFilePath: RemoteAdmin.Server.exe

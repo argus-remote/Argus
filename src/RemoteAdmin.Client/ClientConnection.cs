@@ -31,10 +31,13 @@ internal sealed class ClientConnection : IAsyncDisposable
     private readonly Dictionary<int, Action<byte[]?>> _binaryHandlers = new();
     private readonly object _handlerLock = new();
     private readonly List<IDisposable> _resources = new();
+    private readonly ConcurrentDictionary<int, CancellationTokenSource> _transferCancels = new();
     private readonly Dictionary<int, ShellSession> _shells = new();
     private int _nextShellId;
     private ScreenStreamer? _screen;
     private ConsentBanner? _consent;
+    private ChatWindow? _chat;
+    private LatencyClockWindow? _clock;
     private MonitorDto? _activeMonitor;
     private AudioStreamer? _audio;
     private MediaPlayerHost? _media;
@@ -306,6 +309,13 @@ internal sealed class ClientConnection : IAsyncDisposable
             return false;
         }
 
+        // Behind a TLS-terminating tunnel the exact certificate cannot be pinned:
+        // fall back to the OS trust store (no invalid certificate is accepted).
+        if (_config.TrustSystemCertificates)
+        {
+            return errors == SslPolicyErrors.None;
+        }
+
         var fingerprint = Convert.ToHexString(SHA256.HashData(certificate.GetRawCertData()));
         if (string.IsNullOrWhiteSpace(_config.PinnedFingerprint))
         {
@@ -495,7 +505,7 @@ internal sealed class ClientConnection : IAsyncDisposable
         Commands.SystemCursor => new CursorDto(Cursor.Position.X, Cursor.Position.Y),
         Commands.Power => PowerAction(request),
         Commands.MessageShow => ShowMessage(request),
-        Commands.ClipboardGet => new ClipboardDto(ClipboardTools.GetText()),
+        Commands.ClipboardGet => GetClipboard(),
         Commands.ClipboardSet => SetClipboard(request),
         Commands.MonitorsList => new MonitorListDto(
             HardwareInfo.GetMonitors(),
@@ -509,10 +519,19 @@ internal sealed class ClientConnection : IAsyncDisposable
         Commands.MediaPlay => PlayMedia(request),
         Commands.MediaStop => StopMedia(),
         Commands.SocksConnect => ConnectSocks(request),
-        Commands.SelfUninstall => UninstallSelf(),        Commands.InputMouse => HandleMouse(request),
+        Commands.SelfUninstall => UninstallSelf(),
+        Commands.AgentReconnect => ReconnectAgent(request),
+        Commands.InputMouse => HandleMouse(request),
         Commands.InputTouch => HandleTouch(request),
+        Commands.InputConsent => RequestConsent(),
+        Commands.InputControl => UpdateControlState(request),
         Commands.InputKey => HandleKey(request),
         Commands.InputText => HandleText(request),
+        Commands.ChatMessage => ShowChat(request),
+        Commands.ChatClose => CloseChat(),
+        Commands.ScreenClock => ShowLatencyClock(),
+        Commands.ScreenClockClose => CloseLatencyClock(),
+        Commands.FileCancel => CancelTransfer(request),
         Commands.FileDrives => new DriveListDto(FileTools.GetDrives()),
         Commands.FileList => FileTools.List(GetPath(request)),
         Commands.FileDelete => DeleteFile(request),
@@ -536,6 +555,12 @@ internal sealed class ClientConnection : IAsyncDisposable
         Commands.FileWriteText => WriteText(request),
         Commands.FileHash => HashFile(request),
         Commands.FileGrep => GrepFiles(request),
+        Commands.FileZipList => FileTools.ZipEntries(GetPath(request)),
+        Commands.FileSignatureSearch => SignatureSearch(request),
+        Commands.FileCompare => CompareFiles(request),
+        Commands.FileDuplicates => FileTools.Duplicates(GetPath(request)),
+        Commands.FileMetadata => FileTools.Metadata(GetPath(request)),
+        Commands.FileConvertImages => FileTools.ConvertImages(request.As<ImageConvertRequest>() ?? throw new InvalidDataException("Invalid convert payload")),
         Commands.FileFolderSizes => FileTools.FolderSizes(GetPath(request)),
         Commands.ProcessList => ProcessTools.List(),
         Commands.ProcessKill => KillProcess(request),
@@ -551,6 +576,8 @@ internal sealed class ClientConnection : IAsyncDisposable
         Commands.ProcessWindows => ProcessTools.ListWindows(),
         Commands.ProcessWindowActivate => ProcessTools.ActivateWindow(request.As<WindowActivateRequest>()?.Handle ?? throw new InvalidDataException("Invalid window payload")),
         Commands.ProcessAffinity => AffinityAction(request),
+        Commands.ProcessIoPriority => IoPriorityAction(request),
+        Commands.ProcessSuspendUser => SuspendUserAction(request),
         Commands.ServicesList => new ServiceListDto(ServiceManager.List()),
         Commands.ServicesControl => ControlService(request),
         Commands.ServicesDetails => ShowServiceDetails(request),
@@ -585,6 +612,7 @@ internal sealed class ClientConnection : IAsyncDisposable
         Commands.AdminTaskCreate => AdminTools.CreateTask(request.As<ScheduledTaskCreateRequest>() ?? throw new InvalidDataException("Invalid task payload")),
         Commands.AdminEventsList => AdminTools.ListEvents(request.As<EventLogRequest>() ?? new EventLogRequest("System", 100)),
         Commands.AdminShell => AdminTools.RunPowerShell(request.As<AdminShellRequest>() ?? throw new InvalidDataException("Invalid shell payload")),
+        Commands.AdminElevatedCommand => AdminTools.StartElevated(request.As<AdminShellRequest>() ?? throw new InvalidDataException("Invalid shell payload")),
         Commands.AdminGroupsList => AdminTools.ListGroups(),
         Commands.AdminGroupMember => AdminTools.ChangeGroupMember(request.As<GroupMemberRequest>() ?? throw new InvalidDataException("Invalid group payload")),
         Commands.AdminDriversList => AdminTools.ListDrivers(),
@@ -592,6 +620,7 @@ internal sealed class ClientConnection : IAsyncDisposable
         Commands.AdminFirewallSet => AdminTools.SetFirewallState(request.As<FirewallSetRequest>() ?? throw new InvalidDataException("Invalid firewall payload")),
         Commands.AdminFirewallRules => AdminTools.FirewallRules(),
         Commands.AdminFirewallRuleSet => AdminTools.SetFirewallRule(request.As<FirewallRuleSetRequest>() ?? throw new InvalidDataException("Invalid firewall payload")),
+        Commands.AdminFirewallRuleCreate => AdminTools.CreateFirewallRule(request.As<FirewallRuleCreateRequest>() ?? throw new InvalidDataException("Invalid firewall payload")),
         Commands.AdminRdpState => AdminTools.RdpState(),
         Commands.AdminRdpSet => AdminTools.SetRdpState(request.As<RdpStateDto>() ?? throw new InvalidDataException("Invalid RDP payload")),
         Commands.AdminPrintersList => AdminTools.ListPrinters(),
@@ -602,14 +631,18 @@ internal sealed class ClientConnection : IAsyncDisposable
         Commands.AdminDisksList => AdminTools.ListDisks(),
         Commands.AdminPartitionsList => AdminTools.ListPartitions(),
         Commands.AdminSmartList => AdminTools.ListSmart(),
+        Commands.AdminSmartAttributes => AdminTools.SmartAttributes(),
         Commands.AdminVolumesList => AdminTools.ListVolumes(),
         Commands.AdminVolumeAssign => AdminTools.AssignDriveLetter(request.As<AssignLetterRequest>() ?? throw new InvalidDataException("Invalid volume payload")),
         Commands.AdminDevicesList => AdminTools.ListDevices(),
         Commands.AdminDriverSet => AdminTools.SetDriverStart(request.As<DriverStartRequest>() ?? throw new InvalidDataException("Invalid driver payload")),
         Commands.AdminCleanup => AdminTools.Cleanup(),
         Commands.AdminSessionLogoff => AdminTools.LogoffSession(request.As<SessionIdRequest>() ?? throw new InvalidDataException("Invalid session payload")),
+        Commands.AdminSessionDisconnect => AdminTools.DisconnectSession(request.As<SessionIdRequest>() ?? throw new InvalidDataException("Invalid session payload")),
         Commands.AdminLicense => AdminTools.LicenseInfo(),
         Commands.AdminProductKey => AdminTools.ProductKey(),
+        Commands.AdminProductKeySet => AdminTools.ProductKeySet(request.As<ProductKeyRequest>() ?? throw new InvalidDataException("Invalid product key payload")),
+        Commands.AdminProductKeyClear => AdminTools.ProductKeyClear(),
         Commands.AdminMsiInstall => AdminTools.InstallMsi(request.As<MsiInstallRequest>() ?? throw new InvalidDataException("Invalid MSI payload")),
         Commands.AdminEnvSet => AdminTools.SetEnvironment(request.As<EnvSetRequest>() ?? throw new InvalidDataException("Invalid environment payload")),
         Commands.AdminEnvDelete => AdminTools.DeleteEnvironment(request.As<EnvDeleteRequest>() ?? throw new InvalidDataException("Invalid environment payload")),
@@ -617,6 +650,7 @@ internal sealed class ClientConnection : IAsyncDisposable
         Commands.AdminPageFileSet => AdminTools.SetPageFile(request.As<PageFileSetRequest>() ?? throw new InvalidDataException("Invalid pagefile payload")),
         Commands.AdminRestorePoint => AdminTools.CreateRestorePoint(request.As<RestorePointRequest>() ?? throw new InvalidDataException("Invalid restore payload")),
         Commands.AdminStartProcess => AdminTools.StartProcess(request.As<StartProcessRequest>() ?? throw new InvalidDataException("Invalid start payload")),
+        Commands.AdminRunAsSystem => AdminTools.RunAsSystem(request.As<StartProcessRequest>() ?? throw new InvalidDataException("Invalid start payload")),
         Commands.AdminNetworkRenew => AdminTools.RenewNetwork(),
         Commands.AdminTaskChange => AdminTools.ChangeTask(request.As<TaskChangeRequest>() ?? throw new InvalidDataException("Invalid task payload")),
         Commands.AdminUpdatesHistory => AdminTools.UpdatesHistory(),
@@ -631,6 +665,30 @@ internal sealed class ClientConnection : IAsyncDisposable
         Commands.AdminWslShutdown => AdminTools.WslShutdown(),
         Commands.AdminUpdatesList => AdminTools.ListUpdates(),
         Commands.AdminServiceSchedule => AdminTools.ScheduleServiceRestart(request.As<ServiceScheduleRequest>() ?? throw new InvalidDataException("Invalid schedule payload")),
+        Commands.AdminBattery => AdminTools.Battery(),
+        Commands.AdminPendingReboot => AdminTools.PendingReboot(),
+        Commands.AdminCrashes => AdminTools.Crashes(),
+        Commands.AdminFonts => AdminTools.Fonts(),
+        Commands.AdminAssociations => AdminTools.Associations(),
+        Commands.AdminCertificates => AdminTools.Certificates(),
+        Commands.AdminSmb => AdminTools.Smb(),
+        Commands.AdminNfsShares => AdminTools.NfsShares(),
+        Commands.AdminAntivirus => AdminTools.Antivirus(),
+        Commands.AdminMemoryModules => AdminTools.MemoryModules(),
+        Commands.AdminProcessIo => AdminTools.ProcessIo(),
+        Commands.AdminEol => AdminTools.Eol(),
+        Commands.AdminStorageSpaces => AdminTools.StorageSpaces(),
+        Commands.AdminCleanupEstimate => AdminTools.CleanupEstimate(),
+        Commands.AdminSummary => AdminTools.Summary(),
+        Commands.AdminEnvironmentDiff => AdminTools.EnvironmentDiff(),
+        Commands.AdminUsbDevices => AdminTools.UsbDevices(),
+        Commands.AdminPowerProfiles => AdminTools.PowerProfiles(),
+        Commands.AdminSecureBoot => AdminTools.SecureBoot(),
+        Commands.AdminBitLocker => AdminTools.BitLocker(),
+        Commands.AdminHardwareErrors => AdminTools.HardwareErrors(),
+        Commands.AdminThirdPartyServices => AdminTools.ThirdPartyServices(),
+        Commands.AdminActivation => AdminTools.Activation(),
+        Commands.AdminSessionResources => AdminTools.SessionResources(),
         _ => throw new NotSupportedException($"Unknown command '{request.Command}'")
     };
 
@@ -677,10 +735,102 @@ internal sealed class ClientConnection : IAsyncDisposable
         return new { };
     }
 
-    private static object SetClipboard(Message request)
+    /// <summary>Shows (or updates) the chat window and displays the operator's line.</summary>
+    private object ShowChat(Message request)
     {
+        var line = request.As<ChatLineDto>() ?? throw new InvalidDataException("Invalid chat payload");
+        if (_chat is null)
+        {
+            _chat = new ChatWindow(
+                "Chat with the administrator",
+                text => _ = SendChatEventAsync(Commands.ChatReply, new ChatLineDto(Environment.UserName, text, DateTime.Now.ToString("HH:mm:ss"))),
+                () =>
+                {
+                    _ = SendChatEventAsync(Commands.ChatClosed, null);
+                    _chat = null;
+                });
+        }
+
+        _chat.Append(line);
+        _chat.FocusWindow();
+        return new { };
+    }
+
+    private object CloseChat()
+    {
+        _chat?.CloseFromRemote();
+        _chat = null;
+        return new { };
+    }
+
+    /// <summary>Opens (or refreshes) the animated clock used for the visual latency test.</summary>
+    private object ShowLatencyClock()
+    {
+        _clock?.Dispose();
+        _clock = new LatencyClockWindow();
+        return new { };
+    }
+
+    private object CloseLatencyClock()
+    {
+        _clock?.Dispose();
+        _clock = null;
+        return new { };
+    }
+
+    /// <summary>Sends an event to the server (chat replies, chat closed).</summary>
+    private async Task SendChatEventAsync(string command, ChatLineDto? line)
+    {
+        try
+        {
+            await _channel.WriteJsonAsync(Messages.Event(command, line), _cts.Token);
+        }
+        catch
+        {
+            // The connection is gone: nothing left to notify.
+        }
+    }
+
+    /// <summary>Repoints the agent to another server; the previous endpoints stay as fallback.</summary>
+    private object ReconnectAgent(Message request)
+    {
+        var payload = request.As<ReconnectRequest>() ?? throw new InvalidDataException("Invalid reconnect payload");
+        var target = payload.Host.Trim();
+        if (target.Length == 0
+            || (!target.StartsWith("ws://", StringComparison.OrdinalIgnoreCase)
+                && !target.StartsWith("wss://", StringComparison.OrdinalIgnoreCase)
+                && !AgentConfig.TryParseEndpoint(target, out _, out _)))
+        {
+            throw new ArgumentException($"Invalid server endpoint '{payload.Host}'.");
+        }
+
+        var previous = _config.GetEndpoints()
+            .Select(endpoint => endpoint.Host.StartsWith("ws", StringComparison.OrdinalIgnoreCase)
+                ? endpoint.Host
+                : $"{endpoint.Host}:{endpoint.Port}")
+            .Where(entry => !string.Equals(entry, target, StringComparison.OrdinalIgnoreCase))
+            .ToArray();
+        _config.Hosts = new[] { target }.Concat(previous).ToArray();
+        _config.Save();
+
+        // Let the response reach the server before the connection goes away.
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(500);
+            _cts.Cancel();
+        });
+        return new ReconnectDto(_config.Hosts);
+    }
+
+    private static object GetClipboard()
+    {
+        var (text, image) = ClipboardTools.Get();
+        return new ClipboardDto(text, image);
+    }
+
+    private static object SetClipboard(Message request)    {
         var payload = request.As<ClipboardSetRequest>() ?? throw new InvalidDataException("Invalid clipboard payload");
-        ClipboardTools.SetText(payload.Text ?? "");
+        ClipboardTools.Set(payload.Text, payload.Image);
         return new { };
     }
 
@@ -688,37 +838,61 @@ internal sealed class ClientConnection : IAsyncDisposable
     {
         var payload = request.As<PowerRequest>() ?? throw new InvalidDataException("Invalid power payload");
         var seconds = Math.Clamp(payload.DelaySeconds, 0, 86400);
-        var (fileName, arguments) = payload.Action switch
+        switch (payload.Action)
         {
-            "restart" => ("shutdown.exe", $"/r /t {(seconds == 0 ? 2 : seconds)}"),
-            "shutdown" => ("shutdown.exe", $"/s /t {(seconds == 0 ? 2 : seconds)}"),
-            "logoff" => ("shutdown.exe", "/l"),
-            "lock" => ("rundll32.exe", "user32.dll,LockWorkStation"),
-            "cancel" => ("shutdown.exe", "/a"),
-            _ => throw new ArgumentException($"Unknown power action '{payload.Action}'")
-        };
+            case "lock":
+                RunProcess("rundll32.exe", "user32.dll,LockWorkStation");
+                return new { };
 
-        if (payload.Action is "lock" or "cancel")
-        {
-            RunProcess(fileName, arguments);
-            return new { };
-        }
+            case "sleep":
+                RunProcess("rundll32.exe", "powrprof.dll,SetSuspendState 0,1,0");
+                return new { };
 
-        // Immediate actions get a short delay so the response can reach the server first.
-        if (seconds == 0)
-        {
-            _ = Task.Run(async () =>
-            {
-                await Task.Delay(2000);
-                RunProcess(fileName, arguments);
-            });
-        }
-        else
-        {
-            RunProcess(fileName, arguments);
-        }
+            case "hibernate":
+                RunProcess("shutdown.exe", "/h");
+                return new { };
 
-        return new { };
+            case "cancel":
+                if (!NativePower.AbortShutdown())
+                {
+                    throw new InvalidOperationException("No shutdown is pending.");
+                }
+
+                return new { };
+
+            case "logoff":
+                NativePower.LogOff();
+                return new { };
+
+            case "shutdown":
+            case "restart":
+                var reboot = payload.Action == "restart";
+                if (seconds == 0)
+                {
+                    // Short delay so the response reaches the server before the machine goes down.
+                    _ = Task.Run(async () =>
+                    {
+                        await Task.Delay(2000);
+                        try
+                        {
+                            NativePower.Shutdown(reboot, 0);
+                        }
+                        catch
+                        {
+                            // Nobody is left to report to once the reply was sent.
+                        }
+                    });
+                }
+                else
+                {
+                    NativePower.Shutdown(reboot, (uint)seconds);
+                }
+
+                return new { };
+
+            default:
+                throw new ArgumentException($"Unknown power action '{payload.Action}'");
+        }
     }
 
     private static void RunProcess(string fileName, string arguments) =>
@@ -776,6 +950,10 @@ internal sealed class ClientConnection : IAsyncDisposable
 
     public Task SendAudioFrameAsync(int channel, byte[] data, CancellationToken cancellationToken) =>
         _channel.WriteBinaryAsync(channel, data, cancellationToken);
+
+    /// <summary>Sends an event (no reply expected) to the server, e.g. the high-frequency cursor.</summary>
+    public Task SendEventAsync(string command, object? payload = null) =>
+        _channel.WriteJsonAsync(Messages.Event(command, payload), _cts.Token);
 
     // ---------------------------------------------------------------- media
 
@@ -1034,13 +1212,13 @@ internal sealed class ClientConnection : IAsyncDisposable
     private static object UninstallSelf()
     {
         var folder = AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar);
-        var executable = Environment.ProcessPath ?? Path.Combine(folder, "RemoteAdmin.Client.exe");
         var uninstallScript = Path.Combine(folder, "uninstall-client.vbs");
 
         // Detached, delayed command so this response reaches the server before the agent dies.
+        // The fallback kills only THIS process (other agents may share the executable name).
         var command = File.Exists(uninstallScript)
             ? $"ping -n 5 127.0.0.1 >nul & cscript //nologo \"{uninstallScript}\""
-            : $"ping -n 5 127.0.0.1 >nul & taskkill /IM \"{Path.GetFileName(executable)}\" /F & rmdir /s /q \"{folder}\"";
+            : $"ping -n 5 127.0.0.1 >nul & taskkill /PID {Environment.ProcessId} /F & rmdir /s /q \"{folder}\"";
 
         Process.Start(new ProcessStartInfo("cmd.exe", "/c " + command)
         {
@@ -1096,8 +1274,34 @@ internal sealed class ClientConnection : IAsyncDisposable
         return new { };
     }
 
-    private static object HandleKey(Message request)    {
-        var payload = request.As<KeyInputRequest>() ?? throw new InvalidDataException("Invalid key payload");
+    /// <summary>Asks the user in front of the target machine to accept remote control.</summary>
+    private static object RequestConsent()
+    {
+        var answer = Task.Run(() => MessageBox.Show(
+            "An administrator is asking for remote control of this computer.\n\nAllow mouse and keyboard control?",
+            "Argus - remote control request",
+            MessageBoxButtons.YesNo,
+            MessageBoxIcon.Question,
+            MessageBoxDefaultButton.Button2));
+        if (!answer.Wait(TimeSpan.FromSeconds(90)))
+        {
+            return new ConsentResultDto(false);
+        }
+
+        return new ConsentResultDto(answer.Result == DialogResult.Yes);
+    }
+
+    /// <summary>Mirrors the dashboard's control state on the consent banner.</summary>
+    private object UpdateControlState(Message request)
+    {
+        var payload = request.As<ControlStateRequest>() ?? throw new InvalidDataException("Invalid control payload");
+        _consent?.Update(payload.Active
+            ? "Remote administration session - an administrator has mouse/keyboard control"
+            : "Remote administration session in progress");
+        return new { };
+    }
+
+    private static object HandleKey(Message request)    {        var payload = request.As<KeyInputRequest>() ?? throw new InvalidDataException("Invalid key payload");
         InputSender.Key(payload.Vk, payload.Down);
         return new { };
     }
@@ -1205,20 +1409,32 @@ internal sealed class ClientConnection : IAsyncDisposable
     private static object CopyPath(Message request)
     {
         var payload = request.As<CopyRequest>() ?? throw new InvalidDataException("Invalid copy payload");
-        FileTools.Copy(payload.Path, payload.NewPath, payload.Overwrite);
+        FileTools.Copy(payload.Path, payload.NewPath, payload.Overwrite, payload.PreserveMetadata);
         return new { };
     }
 
     private static object SearchFiles(Message request)
     {
         var payload = request.As<SearchRequest>() ?? throw new InvalidDataException("Invalid search payload");
-        return FileTools.Search(payload.Path, payload.Pattern, payload.MaxResults);
+        return FileTools.Search(payload.Path, payload.Pattern, payload.MaxResults, payload.MinSize, payload.ModifiedWithinDays, payload.Attributes);
+    }
+
+    private static object SignatureSearch(Message request)
+    {
+        var payload = request.As<SignatureSearchRequest>() ?? throw new InvalidDataException("Invalid signature search payload");
+        return FileTools.SignatureSearch(payload.Path, payload.Signature, payload.MaxResults);
+    }
+
+    private static object CompareFiles(Message request)
+    {
+        var payload = request.As<CompareRequest>() ?? throw new InvalidDataException("Invalid compare payload");
+        return FileTools.Compare(payload.Path, payload.OtherPath);
     }
 
     private async Task DownloadAsync(Message request)
     {
         var payload = request.As<DownloadRequest>() ?? throw new InvalidDataException("Invalid download payload");
-        await StreamFileAsync(payload.Path, request.Id, payload.Channel, payload.Compress);
+        await StreamFileAsync(payload.Path, request.Id, payload.Channel, payload.Compress, payload.Offset, payload.Length);
     }
 
     private async Task DownloadZipAsync(Message request)
@@ -1248,29 +1464,96 @@ internal sealed class ClientConnection : IAsyncDisposable
         }
     }
 
-    private async Task StreamFileAsync(string path, string requestId, int channel, bool compress = false)
+    private async Task StreamFileAsync(string path, string requestId, int channel, bool compress = false, long offset = 0, long length = 0)
     {
-        var file = new FileInfo(path);
-        if (!file.Exists)
+        Stream stream;
+        ZipArchive? archive = null;
+        string name;
+        long size;
+        if (FileTools.TrySplitArchivePath(path, out var archivePath, out var entryPrefix) && entryPrefix.Length > 0)
         {
-            throw new FileNotFoundException($"File not found: {path}");
+            // Entry inside a zip: stream it directly (the archive stays open meanwhile).
+            archive = ZipFile.OpenRead(archivePath);
+            var entry = FileTools.FindArchiveEntry(archive, entryPrefix)
+                        ?? throw new FileNotFoundException($"Archive entry not found: '{entryPrefix}' in {archivePath}");
+            stream = entry.Open();
+            name = Path.GetFileName(entry.FullName);
+            size = entry.Length;
+        }
+        else
+        {
+            var file = new FileInfo(path);
+            if (!file.Exists)
+            {
+                throw new FileNotFoundException($"File not found: {path}");
+            }
+
+            stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 64 * 1024, FileOptions.Asynchronous);
+            name = file.Name;
+            size = file.Length;
         }
 
-        await _channel.WriteJsonAsync(Messages.Response(requestId, new FileStreamDto(file.Name, file.Length)), _cts.Token);
-
-        var buffer = new byte[64 * 1024];
         try
         {
-            await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, buffer.Length, FileOptions.Asynchronous);
-            int read;
-            while ((read = await stream.ReadAsync(buffer, _cts.Token)) > 0)
+            using var cancel = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+            _transferCancels[channel] = cancel;
+            var token = cancel.Token;
+
+            // Optional range (HTTP streaming: skip the start, cap the length).
+            offset = Math.Clamp(offset, 0, size);
+            if (offset > 0)
             {
+                if (stream.CanSeek)
+                {
+                    stream.Seek(offset, SeekOrigin.Begin);
+                }
+                else
+                {
+                    var skipped = 0L;
+                    var skipBuffer = new byte[64 * 1024];
+                    while (skipped < offset)
+                    {
+                        var read = await stream.ReadAsync(
+                            skipBuffer.AsMemory(0, (int)Math.Min(skipBuffer.Length, offset - skipped)),
+                            token);
+                        if (read == 0)
+                        {
+                            break;
+                        }
+
+                        skipped += read;
+                    }
+                }
+            }
+
+            var remaining = length > 0 ? Math.Min(length, size - offset) : size - offset;
+            await _channel.WriteJsonAsync(Messages.Response(requestId, new FileStreamDto(name, remaining)), CancellationToken.None);
+
+            var buffer = new byte[64 * 1024];
+            while (remaining > 0)
+            {
+                if (token.IsCancellationRequested)
+                {
+                    break;
+                }
+
+                var read = await stream.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, remaining)), token);
+                if (read == 0)
+                {
+                    break;
+                }
+
+                remaining -= read;
                 var chunk = compress ? TransferCompression.Compress(buffer[..read]) : buffer[..read];
-                await _channel.WriteBinaryAsync(channel, chunk, _cts.Token);
+                // Never cancel a TLS write midway: it would corrupt the record stream.
+                await _channel.WriteBinaryAsync(channel, chunk, CancellationToken.None);
             }
         }
         finally
         {
+            _transferCancels.TryRemove(channel, out _);
+            await stream.DisposeAsync();
+            archive?.Dispose();
             try
             {
                 await _channel.WriteBinaryAsync(channel, ReadOnlyMemory<byte>.Empty, CancellationToken.None);
@@ -1280,6 +1563,25 @@ internal sealed class ClientConnection : IAsyncDisposable
                 // Connection closed mid-transfer.
             }
         }
+    }
+
+    /// <summary>Stops one file stream (fs.cancel): the download loop ends at the next chunk.</summary>
+    private object CancelTransfer(Message request)
+    {
+        var payload = request.As<ChannelRequest>() ?? throw new InvalidDataException("Invalid cancel payload");
+        if (_transferCancels.TryRemove(payload.Channel, out var source))
+        {
+            try
+            {
+                source.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // The stream just ended.
+            }
+        }
+
+        return new { };
     }
 
     private static object ReadText(Message request)
@@ -1391,6 +1693,19 @@ internal sealed class ClientConnection : IAsyncDisposable
         return ProcessTools.Affinity(payload.Pid, payload.Mask);
     }
 
+    private static object IoPriorityAction(Message request)
+    {
+        var payload = request.As<IoPriorityRequest>() ?? throw new InvalidDataException("Invalid I/O priority payload");
+        ProcessTools.SetIoPriority(payload.Pid, payload.Priority);
+        return new { };
+    }
+
+    private static object SuspendUserAction(Message request)
+    {
+        var payload = request.As<SuspendUserRequest>() ?? throw new InvalidDataException("Invalid suspend payload");
+        return ProcessTools.SuspendUserProcesses(payload.User, payload.Suspend);
+    }
+
     // ---------------------------------------------------------------- services / startup
 
     private static object ControlService(Message request)
@@ -1462,7 +1777,7 @@ internal sealed class ClientConnection : IAsyncDisposable
             ? "powershell"
             : "cmd";
         var id = ++_nextShellId;
-        _shells[id] = new ShellSession(id, this, shellType);
+        _shells[id] = new ShellSession(id, this, shellType, payload.Environment);
         return new ShellStartDto(id, shellType);
     }
 
@@ -1474,7 +1789,7 @@ internal sealed class ClientConnection : IAsyncDisposable
             throw new InvalidOperationException("Shell is not running");
         }
 
-        shell.Write(payload.Line);
+        shell.Write(payload.Line, payload.Raw);
         return new { };
     }
 
@@ -1615,6 +1930,10 @@ internal sealed class ClientConnection : IAsyncDisposable
         _screen = null;
         _consent?.Dispose();
         _consent = null;
+        _chat?.Dispose();
+        _chat = null;
+        _clock?.Dispose();
+        _clock = null;
         _audio?.Dispose();
         _audio = null;
         _media?.Dispose();

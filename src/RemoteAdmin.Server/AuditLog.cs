@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace RemoteAdmin.Server;
 
@@ -14,8 +15,42 @@ internal static class AuditLog
 
     public static string FilePath => Path.Combine(AppContext.BaseDirectory, "audit.log");
 
+    /// <summary>Rotate the live log to .1 once it reaches this size (default 5 MB).</summary>
+    public static long RotateBytes { get; set; } = 5 * 1024 * 1024;
+
     /// <summary>Optional syslog collector (host or host:port) that receives every entry too.</summary>
     public static string? SyslogServer { get; set; }
+
+    /// <summary>Masks secret values that could slip into details (keys, tokens, passwords).</summary>
+    public static string Redact(string text) =>
+        string.IsNullOrEmpty(text)
+            ? text
+            : Regex.Replace(
+                text,
+                @"(?i)\b(psk|password|passwd|token|secret|access[-_ ]?key|api[-_ ]?key|signing[-_ ]?secret)\b\s*[:=]\s*(""[^""]*""|'[^']*'|\S+)",
+                match => match.Groups[1].Value + "=***");
+
+    /// <summary>Deletes the rotated archive once it is older than the retention window (0 = keep).</summary>
+    public static void ApplyRetention(int days)
+    {
+        if (days <= 0)
+        {
+            return;
+        }
+
+        try
+        {
+            var archive = new FileInfo(FilePath + ".1");
+            if (archive.Exists && archive.LastWriteTimeUtc < DateTime.UtcNow.AddDays(-days))
+            {
+                archive.Delete();
+            }
+        }
+        catch
+        {
+            // Best effort.
+        }
+    }
 
     public static void Write(string action, string details)
     {
@@ -23,6 +58,9 @@ internal static class AuditLog
         {
             try
             {
+                // Tabs and line breaks would corrupt the one-entry-per-line hash chain.
+                action = Clean(action);
+                details = Clean(Redact(details));
                 if (_lastHash.Length == 0 && File.Exists(FilePath))
                 {
                     var lastLine = File.ReadLines(FilePath).LastOrDefault() ?? "";
@@ -40,7 +78,7 @@ internal static class AuditLog
                 try
                 {
                     var file = new FileInfo(FilePath);
-                    if (file.Length > 5 * 1024 * 1024)
+                    if (file.Length > RotateBytes)
                     {
                         File.Move(FilePath, FilePath + ".1", true);
                     }
@@ -73,6 +111,10 @@ internal static class AuditLog
             }
         }
     }
+
+    /// <summary>Keeps one entry on one line: separators and breaks become spaces.</summary>
+    private static string Clean(string value) =>
+        (value ?? "").Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' ');
 
     /// <summary>Recomputes the hash chain and reports the first broken entry.</summary>
     public static (bool Ok, string Message) Verify()

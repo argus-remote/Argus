@@ -29,6 +29,9 @@ public sealed class WebDavServer : IDisposable
 
     public int Port { get; }
 
+    /// <summary>Remote folder exposed by this endpoint.</summary>
+    public string Root => _root;
+
     public string Url => $"http://localhost:{Port}/";
 
     private async Task LoopAsync(CancellationToken cancellationToken)
@@ -70,7 +73,7 @@ public sealed class WebDavServer : IDisposable
 
                 case "GET":
                 case "HEAD":
-                    await GetAsync(remotePath, request.HttpMethod.Equals("HEAD", StringComparison.OrdinalIgnoreCase), response);
+                    await GetAsync(remotePath, request.HttpMethod.Equals("HEAD", StringComparison.OrdinalIgnoreCase), request, response);
                     break;
 
                 default:
@@ -203,7 +206,34 @@ public sealed class WebDavServer : IDisposable
         writer.WriteEndDocument();
     }
 
-    private async Task GetAsync(string remotePath, bool headOnly, HttpListenerResponse response)
+    /// <summary>MIME type by extension, so a browser can play media served by GET.</summary>
+    private static string ContentTypeFor(string path) => Path.GetExtension(path).ToLowerInvariant() switch
+    {
+        ".mp4" or ".m4v" => "video/mp4",
+        ".webm" => "video/webm",
+        ".mkv" => "video/x-matroska",
+        ".avi" => "video/x-msvideo",
+        ".mov" => "video/quicktime",
+        ".mp3" => "audio/mpeg",
+        ".wav" => "audio/wav",
+        ".ogg" or ".oga" => "audio/ogg",
+        ".opus" => "audio/opus",
+        ".flac" => "audio/flac",
+        ".pdf" => "application/pdf",
+        ".txt" or ".log" or ".md" => "text/plain; charset=utf-8",
+        ".png" => "image/png",
+        ".jpg" or ".jpeg" => "image/jpeg",
+        ".gif" => "image/gif",
+        ".json" => "application/json",
+        ".html" or ".htm" => "text/html; charset=utf-8",
+        _ => "application/octet-stream"
+    };
+
+    /// <summary>
+    /// Serves a file, honouring HTTP Range requests: media players and browsers can then
+    /// read a remote video progressively instead of downloading it completely.
+    /// </summary>
+    private async Task GetAsync(string remotePath, bool headOnly, HttpListenerRequest request, HttpListenerResponse response)
     {
         var propertiesResponse = await _connection.RequestAsync(
             Commands.FileProperties, new { path = remotePath }, TimeSpan.FromSeconds(30));
@@ -215,9 +245,54 @@ public sealed class WebDavServer : IDisposable
             return;
         }
 
-        response.ContentType = "application/octet-stream";
-        response.ContentLength64 = properties.Size;
+        response.ContentType = ContentTypeFor(remotePath);
+        response.AddHeader("Accept-Ranges", "bytes");
         response.AddHeader("Last-Modified", properties.Modified.ToUniversalTime().ToString("R"));
+
+        var start = 0L;
+        var length = properties.Size;
+        var partial = false;
+        var range = request.Headers["Range"];
+        if (!string.IsNullOrWhiteSpace(range) && range.StartsWith("bytes=", StringComparison.OrdinalIgnoreCase))
+        {
+            var spec = range["bytes=".Length..].Split(',')[0].Trim();
+            var dash = spec.IndexOf('-');
+            if (dash >= 0)
+            {
+                var startText = spec[..dash];
+                var endText = spec[(dash + 1)..];
+                if (startText.Length == 0)
+                {
+                    // Suffix range: the last N bytes.
+                    if (long.TryParse(endText, out var suffix) && suffix > 0)
+                    {
+                        start = Math.Max(0, properties.Size - suffix);
+                        length = properties.Size - start;
+                        partial = true;
+                    }
+                }
+                else if (long.TryParse(startText, out var parsedStart) && properties.Size > 0)
+                {
+                    start = Math.Clamp(parsedStart, 0, properties.Size - 1);
+                    var end = properties.Size - 1;
+                    if (endText.Length > 0 && long.TryParse(endText, out var parsedEnd))
+                    {
+                        end = Math.Clamp(parsedEnd, start, properties.Size - 1);
+                    }
+
+                    length = end - start + 1;
+                    partial = true;
+                }
+            }
+        }
+
+        if (partial)
+        {
+            response.StatusCode = 206;
+            response.AddHeader("Content-Range", $"bytes {start}-{start + length - 1}/{properties.Size}");
+        }
+
+        response.ContentLength64 = length;
         if (headOnly)
         {
             return;
@@ -231,7 +306,7 @@ public sealed class WebDavServer : IDisposable
             () => finished.TrySetResult());
         await _connection.RequestAsync(
             Commands.FileDownload,
-            new { path = remotePath, channel },
+            new { path = remotePath, channel, offset = start, length },
             TimeSpan.FromSeconds(30));
         await finished.Task.WaitAsync(TimeSpan.FromSeconds(120));
     }

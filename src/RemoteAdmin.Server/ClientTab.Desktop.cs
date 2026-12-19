@@ -102,6 +102,14 @@ public sealed partial class ClientTab
     private readonly CheckBox _followCursor = new();
     private readonly Button _freeze = new();
     private Image? _frozenImage;
+    private readonly Button _snapshotButton = new();
+    private readonly Button _compareToggle = new();
+    private Bitmap? _snapshot;
+    private bool _compareDragging;
+    private RemoteCursorDto? _remoteCursor;
+    private Image? _remoteCursorShape;
+    private string _remoteCursorShapeData = "";
+    private OperatorPresence.Entry? _presence;
     private Form? _fullscreenForm;
     private Control? _desktopHome;
     private readonly System.Windows.Forms.Timer _followTimer = new() { Interval = 2000 };
@@ -115,11 +123,13 @@ public sealed partial class ClientTab
     private readonly System.Windows.Forms.Timer _recordBlink = new() { Interval = 500 };
     private readonly NumericUpDown _segmentMinutes = new();
     private string _recordingPath = "";
+    private readonly List<string> _recordingFiles = new();
     private long _segmentStart;
     private int _segmentIndex;
     private readonly System.Windows.Forms.Timer _autoCaptureTimer = new() { Interval = 5000 };
     private string _autoCaptureFolder = "";
     private readonly CheckBox _normalize = new();
+    private readonly CheckBox _sharpen = new();
     private int _systemDeviceIndex = -1;
     private int _micDeviceIndex = -1;
     private readonly Button _audioRecord = new();
@@ -152,6 +162,8 @@ public sealed partial class ClientTab
             {
                 _strokes.Add((new Point(stroke.X1, stroke.Y1), new Point(stroke.X2, stroke.Y2), stroke.Tool));
             }
+
+            _lastHistoryStrokeCount = _strokes.Count;
         }
         catch
         {
@@ -164,16 +176,106 @@ public sealed partial class ClientTab
         try
         {
             var meta = ClientMetaStore.Get(AnnotationOwner);
-            meta.Annotation = _strokes.Count == 0
+            var json = _strokes.Count == 0
                 ? ""
                 : System.Text.Json.JsonSerializer.Serialize(
                     _strokes.Select(stroke => new StoredStroke(stroke.From.X, stroke.From.Y, stroke.To.X, stroke.To.Y, stroke.Tool)));
+            if (json.Length > 0
+                && _strokes.Count != _lastHistoryStrokeCount
+                && (meta.AnnotationHistory.Count == 0 || meta.AnnotationHistory[^1] != json))
+            {
+                meta.AnnotationHistory.Add(json);
+                if (meta.AnnotationHistory.Count > 20)
+                {
+                    meta.AnnotationHistory.RemoveAt(0);
+                }
+            }
+
+            _lastHistoryStrokeCount = _strokes.Count;
+            meta.Annotation = json;
             ClientMetaStore.Set(AnnotationOwner, meta);
         }
         catch
         {
             // Best effort.
         }
+    }
+
+    private int _lastHistoryStrokeCount;
+    private ChatForm? _chatForm;
+    private readonly List<ChatLineDto> _chatBacklog = new();
+
+    /// <summary>Restores an earlier annotation snapshot by index.</summary>
+    private void ShowAnnotationHistory()
+    {
+        var meta = ClientMetaStore.Get(AnnotationOwner);
+        if (meta.AnnotationHistory.Count == 0)
+        {
+            _desktopStatus.Text = "No annotation history for this client yet.";
+            return;
+        }
+
+        var rows = meta.AnnotationHistory
+            .Select((json, index) => new[]
+            {
+                index.ToString(),
+                CountStrokes(json).ToString(),
+                string.Join(", ", Tools(json)),
+                json.Length > 90 ? json[..90] + "…" : json
+            })
+            .ToArray();
+
+        using var dialog = new TextListForm(
+            $"Annotation history - {AnnotationOwner}",
+            new[] { "Index", "Strokes", "Tools", "Preview" },
+            rows,
+            row =>
+            {
+                // Double-click a row to restore that snapshot.
+                if (int.TryParse(row[0], out var index))
+                {
+                    RestoreAnnotationHistory(index);
+                }
+            });
+        dialog.ShowDialog(FindForm());
+    }
+
+    private static List<StoredStroke> ParseStrokes(string json)
+    {
+        try
+        {
+            return System.Text.Json.JsonSerializer.Deserialize<List<StoredStroke>>(json) ?? new List<StoredStroke>();
+        }
+        catch
+        {
+            return new List<StoredStroke>();
+        }
+    }
+
+    private static int CountStrokes(string json) => ParseStrokes(json).Count;
+
+    private static string[] Tools(string json) =>
+        ParseStrokes(json).Select(stroke => stroke.Tool).Distinct().ToArray();
+
+    private void RestoreAnnotationHistory(int index)
+    {
+        var meta = ClientMetaStore.Get(AnnotationOwner);
+        if (index < 0 || index >= meta.AnnotationHistory.Count)
+        {
+            return;
+        }
+
+        var stored = ParseStrokes(meta.AnnotationHistory[index]);
+        _strokes.Clear();
+        foreach (var stroke in stored)
+        {
+            _strokes.Add((new Point(stroke.X1, stroke.Y1), new Point(stroke.X2, stroke.Y2), stroke.Tool));
+        }
+
+        _lastHistoryStrokeCount = _strokes.Count;
+        SaveAnnotation();
+        _desktop.Invalidate();
+        _desktopStatus.Text = $"Annotation history entry {index} restored.";
     }
     private Point? _strokeStart;
     private WaveFileWriter? _audioRecorder;
@@ -182,7 +284,9 @@ public sealed partial class ClientTab
     private readonly Label _streamQuality = new();
     private readonly System.Windows.Forms.Timer _fpsTimer = new() { Interval = 1000 };
     private int _framesThisSecond;
-    private bool _pttHeld;
+    private volatile bool _pttHeld;
+    private IntPtr _keyboardHook;
+    private LowLevelKeyboardProc? _keyboardHookProc;
     private bool _touchDown;
     private readonly HashSet<Keys> _sentKeys = new();
     private WaveOutEvent? _systemPlayer;
@@ -208,6 +312,9 @@ public sealed partial class ClientTab
 
     private StreamOptions? _lastScreenOptions;
     private DateTime _lastMouseSend;
+    private bool _panning;
+    private Point _panStart;
+    private Point _panScroll;
 
     // H.264 decoding runs on the receive thread; the UI thread renders the latest frame.
     private H264Decoder? _h264Decoder;
@@ -221,7 +328,198 @@ public sealed partial class ClientTab
     /// <summary>PictureBox that receives arrow keys and Tab instead of using them for navigation.</summary>
     private sealed class DesktopView : PictureBox
     {
+        /// <summary>View-only rotation in degrees (0, 90, 180, 270); input is disabled while rotated.</summary>
+        public int Rotation { get; set; }
+
+        /// <summary>View-only crop in image coordinates (Empty = whole image); input is disabled while set.</summary>
+        public Rectangle SourceRect { get; set; }
+
+        /// <summary>Snapshot shown on the left side of the divider in before/after mode.</summary>
+        public Image? BeforeImage { get; set; }
+
+        public bool CompareMode { get; set; }
+
+        /// <summary>Position of the before/after divider, 0..1 of the displayed image width.</summary>
+        public float CompareSplit { get; set; } = 0.5f;
+
+        /// <summary>Latest cursor sample streamed by the agent, drawn over the picture.</summary>
+        public RemoteCursorDto? RemoteCursor { get; set; }
+
+        /// <summary>Icon of the remote cursor (decoded from the agent's PNG).</summary>
+        public Image? RemoteCursorShape { get; set; }
+
         protected override bool IsInputKey(Keys keyData) => true;
+
+        /// <summary>Rectangle where the image is actually displayed, for the current size mode.</summary>
+        public Rectangle ImageRectangle()
+        {
+            if (Image is null)
+            {
+                return Rectangle.Empty;
+            }
+
+            switch (SizeMode)
+            {
+                case PictureBoxSizeMode.Zoom:
+                    var scale = Math.Min((float)ClientSize.Width / Image.Width, (float)ClientSize.Height / Image.Height);
+                    var width = (int)(Image.Width * scale);
+                    var height = (int)(Image.Height * scale);
+                    return new Rectangle((ClientSize.Width - width) / 2, (ClientSize.Height - height) / 2, width, height);
+
+                case PictureBoxSizeMode.StretchImage:
+                    return ClientRectangle;
+
+                default:
+                    return new Rectangle(0, 0, Image.Width, Image.Height);
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            PaintContent(e);
+            PaintRemoteCursor(e.Graphics);
+            PaintPeerCursors(e.Graphics);
+        }
+
+        /// <summary>Operator entry of this view (multi-operator presence).</summary>
+        public OperatorPresence.Entry? Presence { get; set; }
+
+        /// <summary>Draws the cursors of the other operators working on the same machine.</summary>
+        private void PaintPeerCursors(Graphics graphics)
+        {
+            if (Presence is null || Image is null || CompareMode || Rotation != 0 || !SourceRect.IsEmpty)
+            {
+                return;
+            }
+
+            var rectangle = ImageRectangle();
+            if (rectangle.Width <= 0 || rectangle.Height <= 0)
+            {
+                return;
+            }
+
+            foreach (var peer in OperatorPresence.Others(Presence))
+            {
+                var x = rectangle.Left + (float)(peer.X * rectangle.Width);
+                var y = rectangle.Top + (float)(peer.Y * rectangle.Height);
+                using var brush = new SolidBrush(peer.Color);
+                using var pen = new Pen(Color.White, 1f);
+                var arrow = new[]
+                {
+                    new PointF(x, y),
+                    new PointF(x + 10, y + 10),
+                    new PointF(x + 4, y + 11),
+                    new PointF(x, y + 16)
+                };
+                graphics.FillPolygon(brush, arrow);
+                graphics.DrawPolygon(pen, arrow);
+                graphics.DrawString(peer.Operator, Font, brush, x + 12, y + 4);
+            }
+        }
+
+        private void PaintContent(PaintEventArgs e)
+        {
+            if (CompareMode && BeforeImage is not null && Image is not null && Rotation == 0 && SourceRect.IsEmpty)
+            {
+                PaintCompare(e.Graphics);
+                return;
+            }
+
+            if ((Rotation == 0 && SourceRect.IsEmpty) || Image is null)
+            {
+                base.OnPaint(e);
+                return;
+            }
+
+            var graphics = e.Graphics;
+            if (Rotation == 0)
+            {
+                var scale = Math.Min((float)ClientSize.Width / SourceRect.Width, (float)ClientSize.Height / SourceRect.Height);
+                var width = SourceRect.Width * scale;
+                var height = SourceRect.Height * scale;
+                graphics.DrawImage(
+                    Image,
+                    new RectangleF((ClientSize.Width - width) / 2f, (ClientSize.Height - height) / 2f, width, height),
+                    SourceRect,
+                    GraphicsUnit.Pixel);
+                return;
+            }
+
+            graphics.TranslateTransform(ClientSize.Width / 2f, ClientSize.Height / 2f);
+            graphics.RotateTransform(Rotation);
+            var available = Rotation is 90 or 270
+                ? new Size(ClientSize.Height, ClientSize.Width)
+                : ClientSize;
+            var zoom = Math.Min((float)available.Width / Image.Width, (float)available.Height / Image.Height);
+            var rotatedWidth = Image.Width * zoom;
+            var rotatedHeight = Image.Height * zoom;
+            graphics.DrawImage(Image, -rotatedWidth / 2f, -rotatedHeight / 2f, rotatedWidth, rotatedHeight);
+        }
+
+        /// <summary>Draws the remote cursor (streamed at high frequency) over the picture.</summary>
+        private void PaintRemoteCursor(Graphics graphics)
+        {
+            if (RemoteCursor is not { } cursor
+                || Image is null
+                || CompareMode
+                || Rotation != 0
+                || !SourceRect.IsEmpty)
+            {
+                return;
+            }
+
+            var rectangle = ImageRectangle();
+            if (rectangle.Width <= 0 || rectangle.Height <= 0)
+            {
+                return;
+            }
+
+            var scaleX = rectangle.Width / (float)Image.Width;
+            var scaleY = rectangle.Height / (float)Image.Height;
+            var x = rectangle.Left + (float)(cursor.X * rectangle.Width);
+            var y = rectangle.Top + (float)(cursor.Y * rectangle.Height);
+            if (RemoteCursorShape is { } shape)
+            {
+                graphics.DrawImage(
+                    shape,
+                    x - cursor.HotspotX * scaleX,
+                    y - cursor.HotspotY * scaleY,
+                    shape.Width * scaleX,
+                    shape.Height * scaleY);
+            }
+            else
+            {
+                using var pen = new Pen(Color.Orange, 1.5f);
+                graphics.DrawEllipse(pen, x - 4, y - 4, 8, 8);
+            }
+        }
+
+        /// <summary>Draws the snapshot on the left of the divider and the live picture on the right.</summary>
+        private void PaintCompare(Graphics graphics)
+        {
+            var rectangle = ImageRectangle();
+            if (rectangle.Width <= 0 || rectangle.Height <= 0 || BeforeImage is null || Image is null)
+            {
+                return;
+            }
+
+            var splitX = rectangle.Left + Math.Clamp((int)(rectangle.Width * CompareSplit), 1, rectangle.Width - 1);
+            graphics.SetClip(new Rectangle(rectangle.Left, rectangle.Top, splitX - rectangle.Left, rectangle.Height));
+            graphics.DrawImage(BeforeImage, rectangle);
+            graphics.ResetClip();
+            graphics.SetClip(new Rectangle(splitX, rectangle.Top, rectangle.Right - splitX, rectangle.Height));
+            graphics.DrawImage(Image, rectangle);
+            graphics.ResetClip();
+
+            using var divider = new Pen(Color.Orange, 2f);
+            graphics.DrawLine(divider, splitX, rectangle.Top, splitX, rectangle.Bottom);
+
+            using var badge = new SolidBrush(Color.FromArgb(170, 0, 0, 0));
+            graphics.FillRectangle(badge, rectangle.Left + 4, rectangle.Top + 4, 62, 20);
+            graphics.FillRectangle(badge, splitX + 4, rectangle.Top + 4, 40, 20);
+            TextRenderer.DrawText(graphics, "Before", Font, new Point(rectangle.Left + 8, rectangle.Top + 6), Color.White);
+            TextRenderer.DrawText(graphics, "Live", Font, new Point(splitX + 8, rectangle.Top + 6), Color.White);
+        }
     }
 
     private TabPage CreateDesktopTab()
@@ -254,25 +552,43 @@ public sealed partial class ClientTab
         _desktopQuality.Width = 120;
 
         _desktopFps.Minimum = 1;
-        _desktopFps.Maximum = 30;
+        _desktopFps.Maximum = 60;
         _desktopFps.Value = 10;
         _desktopFps.Width = 50;
 
         _desktopWidth.DropDownStyle = ComboBoxStyle.DropDownList;
-        _desktopWidth.Items.AddRange(new object[] { "1024", "1280", "1600", "1920", "2560" });
+        _desktopWidth.Items.AddRange(new object[] { "640", "800", "1024", "1280", "1600", "1920", "2560", "3840" });
         _desktopWidth.SelectedIndex = 2;
         _desktopWidth.Width = 70;
 
         _desktopMode.DropDownStyle = ComboBoxStyle.DropDownList;
-        _desktopMode.Items.AddRange(new object[] { "Fit", "100 %", "Stretch" });
+        _desktopMode.Items.AddRange(new object[] { "Fit", "100 %", "Stretch", "Exact" });
         _desktopMode.SelectedIndex = 0;
         _desktopMode.Width = 70;
         _desktopMode.SelectedIndexChanged += (_, _) => ApplyDisplayMode();
 
         _desktopLimit.DropDownStyle = ComboBoxStyle.DropDownList;
-        _desktopLimit.Items.AddRange(new object[] { "No limit", "512 KB/s", "1 MB/s", "2 MB/s", "5 MB/s" });
+        _desktopLimit.Items.AddRange(new object[] { "No limit", "128 KB/s", "256 KB/s", "512 KB/s", "1 MB/s", "2 MB/s", "5 MB/s" });
         _desktopLimit.SelectedIndex = 0;
         _desktopLimit.Width = 90;
+        _desktopLimit.SelectedIndexChanged += (_, _) =>
+        {
+            // Heuristic recommendation for the selected bandwidth cap.
+            var (width, quality, fps) = _desktopLimit.SelectedIndex switch
+            {
+                1 => ("640", 25, 2),
+                2 => ("800", 30, 4),
+                3 => ("1024", 40, 10),
+                4 => ("1280", 50, 10),
+                5 => ("1600", 60, 15),
+                6 => ("1920", 70, 20),
+                _ => ("", 0, 0)
+            };
+            if (width.Length > 0)
+            {
+                _desktopStatus.Text = $"For {_desktopLimit.SelectedItem}: {width} px, quality {quality}, {fps} fps suggested.";
+            }
+        };
 
         _codecCombo.DropDownStyle = ComboBoxStyle.DropDownList;
         _codecCombo.Items.AddRange(new object[] { "Auto", "JPEG", "H.264" });
@@ -282,7 +598,7 @@ public sealed partial class ClientTab
         _desktopControl.Text = "Take control";
         _desktopControl.Width = 105;
         _desktopControl.Enabled = false;
-        _desktopControl.Click += (_, _) => ToggleControl();
+        _desktopControl.Click += (_, _) => _ = RequestControlAsync();
 
         _keyCombo.DropDownStyle = ComboBoxStyle.DropDownList;
         _keyCombo.Width = 170;
@@ -327,6 +643,9 @@ public sealed partial class ClientTab
         _desktopSendKeys.Text = "Send keys";
         _desktopSendKeys.Width = 80;
         _desktopSendKeys.Click += SendKeyCombo;
+
+        var chat = new Button { Text = "Chat…", Width = 70 };
+        chat.Click += (_, _) => OpenChat();
 
         _desktopSave.Text = "Save screenshot";
         _desktopSave.Width = 110;
@@ -395,7 +714,7 @@ public sealed partial class ClientTab
             try
             {
                 var path = Path.Combine(_autoCaptureFolder, $"capture-{DateTime.Now:yyyyMMdd-HHmmss}.png");
-                _canvas.Save(path, System.Drawing.Imaging.ImageFormat.Png);
+                SaveCanvasWithCursor(path);
             }
             catch
             {
@@ -548,9 +867,52 @@ public sealed partial class ClientTab
         };
         _followTimer.Tick += async (_, _) => await FollowCursorTickAsync();
 
+        var latency = new Button { Text = "Latency", Width = 70 };
+        latency.Click += (_, _) => _ = MeasureLatencyAsync();
+
+        var visualLatency = new Button { Text = "Visual latency", Width = 100 };
+        visualLatency.Click += (_, _) => _ = ShowVisualLatencyAsync();
+
+        var rotate = new Button { Text = "Rotate", Width = 70 };
+        rotate.Click += (_, _) =>
+        {
+            _desktop.Rotation = (_desktop.Rotation + 90) % 360;
+            _desktop.Invalidate();
+            _desktopStatus.Text = _desktop.Rotation == 0
+                ? "Rotation reset - input enabled."
+                : $"View rotated {_desktop.Rotation}° - input is disabled while rotated.";
+        };
+
+        var autoCrop = new Button { Text = "Auto-crop", Width = 80 };
+        autoCrop.Click += (_, _) =>
+        {
+            if (!_desktop.SourceRect.IsEmpty)
+            {
+                _desktop.SourceRect = Rectangle.Empty;
+                _desktop.Invalidate();
+                _desktopStatus.Text = "Crop reset - input enabled.";
+                return;
+            }
+
+            if (_canvas is null)
+            {
+                return;
+            }
+
+            var bounds = DetectContentBounds(_canvas);
+            if (bounds.Width < 16 || bounds.Height < 16 || bounds == new Rectangle(0, 0, _canvas.Width, _canvas.Height))
+            {
+                _desktopStatus.Text = "No uniform border detected.";
+                return;
+            }
+
+            _desktop.SourceRect = bounds;
+            _desktop.Invalidate();
+            _desktopStatus.Text = $"Cropped to {bounds.Width}×{bounds.Height} - input is disabled while cropped.";
+        };
+
         _freeze.Text = "Freeze";
-        _freeze.Width = 70;
-        _freeze.Click += (_, _) =>
+        _freeze.Width = 70;        _freeze.Click += (_, _) =>
         {
             if (_frozenImage is not null)
             {
@@ -575,6 +937,15 @@ public sealed partial class ClientTab
             _desktopStatus.Text = "Frozen image - the session keeps running underneath.";
         };
 
+        _snapshotButton.Text = "Snapshot";
+        _snapshotButton.Width = 80;
+        _snapshotButton.Click += (_, _) => TakeSnapshot();
+
+        _compareToggle.Text = "A/B compare";
+        _compareToggle.Width = 90;
+        _compareToggle.Enabled = false;
+        _compareToggle.Click += (_, _) => ToggleCompare();
+
         var annotationColor = new Button { Text = "Color", Width = 55, BackColor = Color.Red };
         annotationColor.Click += (_, _) =>
         {
@@ -591,6 +962,9 @@ public sealed partial class ClientTab
         _annotationWidth.Value = 2;
         _annotationWidth.Width = 45;
 
+        var annotationHistory = new Button { Text = "History…", Width = 80 };
+        annotationHistory.Click += (_, _) => ShowAnnotationHistory();
+
         _annotationTool.DropDownStyle = ComboBoxStyle.DropDownList;
         _annotationTool.Items.AddRange(new object[] { "Line", "Rectangle", "Arrow", "Laser" });
         _annotationTool.SelectedIndex = 0;
@@ -599,6 +973,30 @@ public sealed partial class ClientTab
         _normalize.Text = "Normalize";
         _normalize.AutoSize = true;
         _normalize.Padding = new Padding(8, 7, 0, 0);
+
+        _sharpen.Text = "Sharpen";
+        _sharpen.AutoSize = true;
+        _sharpen.Padding = new Padding(8, 7, 0, 0);
+
+        var lowBandwidth = new Button { Text = "Low bandwidth", Width = 110 };
+        lowBandwidth.Click += (_, _) =>
+        {
+            _desktopWidth.SelectedItem = "1024";
+            _desktopQuality.Value = 30;
+            _desktopFps.Value = 5;
+            _desktopLimit.SelectedIndex = 3; // 512 KB/s
+            _desktopStatus.Text = "Low bandwidth preset set - (re)start the stream to apply.";
+        };
+
+        var mobile2G = new Button { Text = "2G mode", Width = 80 };
+        mobile2G.Click += (_, _) =>
+        {
+            _desktopWidth.SelectedItem = "640";
+            _desktopQuality.Value = 20;
+            _desktopFps.Value = 2;
+            _desktopLimit.SelectedIndex = 1; // 128 KB/s
+            _desktopStatus.Text = "2G preset set (640 px, quality 20, 2 fps, 128 KB/s) - (re)start the stream to apply.";
+        };
 
         _audioRecord.Text = "Rec audio";
         _audioRecord.Width = 80;
@@ -613,12 +1011,13 @@ public sealed partial class ClientTab
             new Label { Text = "Width", AutoSize = true, Padding = new Padding(8, 7, 2, 0) }, _desktopWidth,
             new Label { Text = "View", AutoSize = true, Padding = new Padding(8, 7, 2, 0) }, _desktopMode,
             new Label { Text = "Limit", AutoSize = true, Padding = new Padding(8, 7, 2, 0) }, _desktopLimit,
-            _desktopControl, _keyCombo, _desktopSendKeys, _desktopSave, _desktopRecord, _recordPause, _segmentMinutes, _autoCapture,
-            _audioSystem, _audioMicrophone, audioDevices, audioTest, _systemVolume, _systemGain, _micVolume, _micGain, _audioBuffer, _bassBoost, _gate, _desktopClipboard, _desktopPtt, _pttKey, _desktopTouch, _annotate, _captureArea, _followCursor, _freeze, annotationColor, _annotationWidth, _annotationTool, _normalize, _audioRecord, _vuMeter, _streamQuality, _desktopStatus
+            _desktopControl, _keyCombo, _desktopSendKeys, chat, _desktopSave, _desktopRecord, _recordPause, _segmentMinutes, _autoCapture,
+            _audioSystem, _audioMicrophone, audioDevices, audioTest, _systemVolume, _systemGain, _micVolume, _micGain, _audioBuffer, _bassBoost, _gate, _desktopClipboard, _desktopPtt, _pttKey, _desktopTouch, _annotate, _captureArea, _followCursor, _freeze, _snapshotButton, _compareToggle, latency, visualLatency, rotate, autoCrop, annotationColor, annotationHistory, _annotationWidth, _annotationTool, _normalize, _sharpen, _audioRecord, lowBandwidth, mobile2G, _vuMeter, _streamQuality, _desktopStatus
         });
 
         _desktopHost.Dock = DockStyle.Fill;
         _desktopHost.AutoScroll = false;
+        _desktopHost.Resize += (_, _) => LayoutExactView();
 
         _desktop.Dock = DockStyle.Fill;
         _desktop.BackColor = Color.Black;
@@ -669,6 +1068,12 @@ public sealed partial class ClientTab
         };
 
         LoadAnnotation();
+        _connection.EventReceived += OnDesktopAgentEvent;
+
+        // Multi-operator presence: other tabs of this machine see this operator's cursor.
+        _presence ??= OperatorPresence.Register(_connection.Hello?.Name ?? "");
+        _desktop.Presence = _presence;
+        OperatorPresence.Changed += OnPresenceChanged;
 
         // A checkbox that keeps the focus would swallow the PTT key (Space toggles it):
         // give the focus back to the desktop view after every toggle.
@@ -676,6 +1081,26 @@ public sealed partial class ClientTab
         {
             checkBox.CheckedChanged += (_, _) => _desktop.Focus();
         }
+
+        // Push-to-talk is meaningless without the microphone: turn it on automatically.
+        _desktopPtt.CheckedChanged += (_, _) =>
+        {
+            if (!_desktopPtt.Checked)
+            {
+                return;
+            }
+
+            if (!_streaming)
+            {
+                _desktopStatus.Text = "PTT: start the desktop stream first.";
+                return;
+            }
+
+            if (!_audioMicrophone.Checked)
+            {
+                _audioMicrophone.Checked = true;
+            }
+        };
 
         page.Controls.Add(_desktopHost);
         page.Controls.Add(toolbar);
@@ -698,7 +1123,140 @@ public sealed partial class ClientTab
             }
         };
         page.Leave += async (_, _) => await PauseForVisibilityAsync();
+        page.Enter += (_, _) => AttachPttCapture();
+        page.Leave += (_, _) => DetachPttCapture();
+        page.Disposed += (_, _) => DetachPttCapture();
         return page;
+    }
+
+    // ---------------------------------------------------------------- push-to-talk
+
+    private const int WhKeyboardLl = 13;
+    private const int WmKeyDown = 0x0100;
+    private const int WmKeyUp = 0x0101;
+    private const int WmSysKeyDown = 0x0104;
+    private const int WmSysKeyUp = 0x0105;
+
+    private delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct KbdLlHookStruct
+    {
+        public uint VkCode;
+        public uint ScanCode;
+        public uint Flags;
+        public uint Time;
+        public IntPtr ExtraInfo;
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr SetWindowsHookEx(int idHook, LowLevelKeyboardProc callback, IntPtr module, uint threadId);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool UnhookWindowsHookEx(IntPtr hook);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr CallNextHookEx(IntPtr hook, int nCode, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr GetModuleHandle(string? moduleName);
+
+    /// <summary>
+    /// Installs a low-level keyboard hook while the Desktop page is active so push-to-talk
+    /// works whatever the focus is (even from another application), like a real PTT.
+    /// </summary>
+    private void AttachPttCapture()
+    {
+        if (_keyboardHook != IntPtr.Zero)
+        {
+            return;
+        }
+
+        _keyboardHookProc = KeyboardHookProc;
+        _keyboardHook = SetWindowsHookEx(WhKeyboardLl, _keyboardHookProc, GetModuleHandle(null), 0);
+    }
+
+    private void DetachPttCapture()
+    {
+        EndPtt();
+        if (_keyboardHook != IntPtr.Zero)
+        {
+            UnhookWindowsHookEx(_keyboardHook);
+            _keyboardHook = IntPtr.Zero;
+        }
+
+        _keyboardHookProc = null;
+    }
+
+    private IntPtr KeyboardHookProc(int nCode, IntPtr wParam, IntPtr lParam)
+    {
+        if (nCode >= 0 && _streaming && _desktopPtt.Checked)
+        {
+            var info = Marshal.PtrToStructure<KbdLlHookStruct>(lParam);
+            if ((Keys)info.VkCode == PttKey)
+            {
+                var message = (int)wParam;
+                if (message is WmKeyDown or WmSysKeyDown)
+                {
+                    BeginPtt();
+                }
+                else if (message is WmKeyUp or WmSysKeyUp)
+                {
+                    EndPtt();
+                }
+
+                // Only swallow the key while Argus is in front: elsewhere it is a normal key.
+                if (IsArgusForeground())
+                {
+                    return 1;
+                }
+            }
+        }
+
+        return CallNextHookEx(_keyboardHook, nCode, wParam, lParam);
+    }
+
+    private bool IsArgusForeground()
+    {
+        var foreground = GetForegroundWindow();
+        if (foreground == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        return (FindForm() is { } form && form.Handle == foreground)
+               || (_fullscreenForm is { } fullscreen && fullscreen.Handle == foreground);
+    }
+
+    private void BeginPtt()
+    {
+        if (!_audioMicrophone.Checked)
+        {
+            _desktopStatus.Text = "PTT: enable the microphone first (or it failed to start).";
+            return;
+        }
+
+        if (_pttHeld)
+        {
+            return;
+        }
+
+        _pttHeld = true;
+        _desktopStatus.Text = $"PTT: transmitting the microphone (hold {_pttKey.SelectedItem}).";
+    }
+
+    private void EndPtt()
+    {
+        if (!_pttHeld)
+        {
+            return;
+        }
+
+        _pttHeld = false;
+        _desktopStatus.Text = "PTT: microphone muted.";
     }
 
     /// <summary>Stops the stream when the tab is hidden (bandwidth and privacy), resumable on return.</summary>
@@ -785,12 +1343,41 @@ public sealed partial class ClientTab
                 _desktop.SizeMode = PictureBoxSizeMode.StretchImage;
                 break;
 
+            case 3: // Exact: the view wraps the image aspect ratio, no dead zones around it
+                _desktopHost.AutoScroll = false;
+                _desktop.Dock = DockStyle.None;
+                _desktop.SizeMode = PictureBoxSizeMode.Zoom;
+                LayoutExactView();
+                break;
+
             default: // Fit
                 _desktopHost.AutoScroll = false;
                 _desktop.Dock = DockStyle.Fill;
                 _desktop.SizeMode = PictureBoxSizeMode.Zoom;
                 break;
         }
+    }
+
+    /// <summary>
+    /// "Exact" mode: sizes the view to the largest rectangle with the stream's aspect ratio,
+    /// centered in the host, so the pointer maps 1:1 with no dead zones around the image.
+    /// </summary>
+    private void LayoutExactView()
+    {
+        if (_desktopMode.SelectedIndex != 3 || _desktop.Image is null || _desktopHost.ClientSize.Width <= 0)
+        {
+            return;
+        }
+
+        var available = new Size(
+            _desktopHost.ClientSize.Width,
+            Math.Max(1, _desktopHost.ClientSize.Height - _watermark.Height));
+        var image = _desktop.Image.Size;
+        var scale = Math.Min((float)available.Width / image.Width, (float)available.Height / image.Height);
+        var width = Math.Max(1, (int)(image.Width * scale));
+        var height = Math.Max(1, (int)(image.Height * scale));
+        _desktop.Size = new Size(width, height);
+        _desktop.Location = new Point((available.Width - width) / 2, (available.Height - height) / 2);
     }
 
     private async void DesktopStart(object? sender, EventArgs e)
@@ -802,7 +1389,7 @@ public sealed partial class ClientTab
                 int.TryParse(_desktopWidth.SelectedItem?.ToString(), out var width) ? width : 1600,
                 _desktopQuality.Value,
                 (int)_desktopFps.Value,
-                _desktopLimit.SelectedIndex switch { 1 => 512, 2 => 1024, 3 => 2048, 4 => 5120, _ => 0 },
+                _desktopLimit.SelectedIndex switch { 1 => 128, 2 => 256, 3 => 512, 4 => 1024, 5 => 2048, 6 => 5120, _ => 0 },
                 0,
                 0,
                 0,
@@ -863,6 +1450,30 @@ public sealed partial class ClientTab
         _desktop.Focus();
     }
 
+    /// <summary>Asks the remote user before enabling control; releasing never asks.</summary>
+    private async Task RequestControlAsync()
+    {
+        if (!_controlActive)
+        {
+            try
+            {
+                var response = await RequestAsync(Commands.InputConsent, null, 120);
+                if (response.As<ConsentResultDto>() is not { Accepted: true })
+                {
+                    _desktopStatus.Text = "The remote user declined remote control.";
+                    return;
+                }
+            }
+            catch (Exception exception)
+            {
+                ShowError(exception);
+                return;
+            }
+        }
+
+        ToggleControl();
+    }
+
     private void ToggleControl()
     {
         _controlActive = !_controlActive;
@@ -880,6 +1491,9 @@ public sealed partial class ClientTab
             ReleaseHeldKeys();
             _desktopStatus.Text = "View only - click Take control to send input";
         }
+
+        // Tell the target so its consent banner shows whether it is controlled.
+        SendInput(Commands.InputControl, new { active = _controlActive });
     }
 
     private void ReleaseHeldKeys()
@@ -904,6 +1518,12 @@ public sealed partial class ClientTab
         _desktopPause.Enabled = false;
         _desktopPause.Text = "Pause";
         _followTimer.Stop();
+        ResetRemoteCursor();
+        _desktop.CompareMode = false;
+        _compareDragging = false;
+        _compareToggle.Text = "A/B compare";
+        _compareToggle.BackColor = Theme.SurfaceAlt;
+        _compareToggle.ForeColor = Theme.TextColor;
         _desktopSave.Enabled = false;
         _desktopRecord.Enabled = false;
         StopRecording();
@@ -1135,6 +1755,7 @@ public sealed partial class ClientTab
                     Path.GetDirectoryName(_recordingPath) ?? ".",
                     $"{Path.GetFileNameWithoutExtension(_recordingPath)}-{_segmentIndex:000}{Path.GetExtension(_recordingPath)}");
                 _recorder = new AviRecorder(_recordingPath, (int)_desktopFps.Value, _remoteScreen.Width, _remoteScreen.Height);
+                _recordingFiles.Add(_recordingPath);
                 _segmentStart = Environment.TickCount64;
                 _desktopStatus.Text = $"Recording segment {_segmentIndex} - {Path.GetFileName(_recordingPath)}";
             }
@@ -1146,16 +1767,40 @@ public sealed partial class ClientTab
 
         try
         {
+            using var annotated = new Bitmap(_canvas);
+            using (var graphics = Graphics.FromImage(annotated))
+            {
+                DrawAnnotationsOnRecording(graphics, annotated.Size);
+                DrawRemoteCursorOnRecording(graphics, annotated.Size);
+            }
+
             using var stream = new MemoryStream();
             using var parameters = new EncoderParameters(1);
             parameters.Param[0] = new EncoderParameter(Encoder.Quality, 45L);
-            _canvas.Save(stream, JpegCodec, parameters);
+            annotated.Save(stream, JpegCodec, parameters);
             _recorder.WriteFrame(stream.ToArray());
         }
         catch
         {
             // Skip a frame that cannot be encoded.
         }
+    }
+
+    /// <summary>Burns the streamed cursor into the recorded frame (frames no longer contain it).</summary>
+    private void DrawRemoteCursorOnRecording(Graphics graphics, Size size)
+    {
+        if (_remoteCursor is not { } cursor || _remoteCursorShape is null || _remoteScreen.Width <= 0)
+        {
+            return;
+        }
+
+        var scale = size.Width / (float)_remoteScreen.Width;
+        graphics.DrawImage(
+            _remoteCursorShape,
+            (float)(cursor.X * size.Width) - cursor.HotspotX * scale,
+            (float)(cursor.Y * size.Height) - cursor.HotspotY * scale,
+            _remoteCursorShape.Width * scale,
+            _remoteCursorShape.Height * scale);
     }
 
     private async Task ChooseAudioDevicesAsync()
@@ -1241,6 +1886,51 @@ public sealed partial class ClientTab
         }
     }
 
+    /// <summary>Draws the whiteboard strokes onto the recorded frame, mapped from the view to the image.</summary>
+    private void DrawAnnotationsOnRecording(Graphics graphics, Size size)
+    {
+        if (_strokes.Count == 0 || _desktop.Width <= 0)
+        {
+            return;
+        }
+
+        var scale = (float)size.Width / _desktop.Width;
+        using var pen = new Pen(_annotationColor, Math.Max(1f, (float)_annotationWidth.Value * scale));
+        foreach (var (from, to, tool) in _strokes)
+        {
+            var mappedFrom = MapPoint(from);
+            var mappedTo = MapPoint(to);
+            if (mappedFrom is null || mappedTo is null)
+            {
+                continue;
+            }
+
+            var start = new PointF((float)(mappedFrom.Value.X * size.Width), (float)(mappedFrom.Value.Y * size.Height));
+            var end = new PointF((float)(mappedTo.Value.X * size.Width), (float)(mappedTo.Value.Y * size.Height));
+            switch (tool)
+            {
+                case "Rectangle":
+                    graphics.DrawRectangle(
+                        pen,
+                        Rectangle.FromLTRB(
+                            (int)Math.Min(start.X, end.X),
+                            (int)Math.Min(start.Y, end.Y),
+                            (int)Math.Max(start.X, end.X),
+                            (int)Math.Max(start.Y, end.Y)));
+                    break;
+
+                case "Arrow":
+                    graphics.DrawLine(pen, start, end);
+                    DrawArrowHead(graphics, pen, Point.Round(start), Point.Round(end));
+                    break;
+
+                default:
+                    graphics.DrawLine(pen, start, end);
+                    break;
+            }
+        }
+    }
+
     private void ToggleRecording()    {
         if (_recorder is not null)
         {
@@ -1267,6 +1957,8 @@ public sealed partial class ClientTab
         {
             _recorder = new AviRecorder(dialog.FileName, (int)_desktopFps.Value, _remoteScreen.Width, _remoteScreen.Height);
             _recordingPath = dialog.FileName;
+            _recordingFiles.Clear();
+            _recordingFiles.Add(dialog.FileName);
             _segmentStart = Environment.TickCount64;
             _segmentIndex = 0;
             _recordTimer.Start();
@@ -1300,6 +1992,31 @@ public sealed partial class ClientTab
         _recorder = null;
         _desktopRecord.Text = "● Record";
         _desktopStatus.Text = $"Recording stopped ({frames} frames).";
+        if (S3Uploader.IsConfigured)
+        {
+            // Every segment of the session, not only the last one.
+            foreach (var file in _recordingFiles.Where(File.Exists).ToArray())
+            {
+                _ = UploadCaptureToS3Async(file);
+            }
+        }
+
+        _recordingFiles.Clear();
+    }
+
+    /// <summary>Pushes a finished capture to S3 when object storage is configured.</summary>
+    private async Task UploadCaptureToS3Async(string path)
+    {
+        try
+        {
+            var key = $"captures/{_connection.Hello?.Name ?? "agent"}/{Path.GetFileName(path)}";
+            await S3Uploader.UploadAsync(path, key);
+            _desktopStatus.Text = $"Capture uploaded to S3: {key}";
+        }
+        catch (Exception exception)
+        {
+            _desktopStatus.Text = "S3 upload failed: " + exception.Message;
+        }
     }
 
     private void SaveScreenshot(object? sender, EventArgs e)
@@ -1319,8 +2036,29 @@ public sealed partial class ClientTab
             return;
         }
 
-        _desktop.Image.Save(dialog.FileName, System.Drawing.Imaging.ImageFormat.Png);
+        SaveCanvasWithCursor(dialog.FileName, _desktop.Image);
         _desktopStatus.Text = $"Saved {Path.GetFileName(dialog.FileName)}";
+    }
+
+    /// <summary>
+    /// Saves the current picture to a PNG with the remote cursor burned in: frames no longer
+    /// carry it, so screenshots and recordings draw the latest streamed position.
+    /// </summary>
+    private void SaveCanvasWithCursor(string path, Image? image = null)
+    {
+        var source = image ?? _canvas;
+        if (source is null)
+        {
+            return;
+        }
+
+        using var copy = new Bitmap(source);
+        using (var graphics = Graphics.FromImage(copy))
+        {
+            DrawRemoteCursorOnRecording(graphics, copy.Size);
+        }
+
+        copy.Save(path, System.Drawing.Imaging.ImageFormat.Png);
     }
 
     /// <summary>Feeds a received audio frame to the playback buffer, decoding it when needed.</summary>
@@ -1528,6 +2266,7 @@ public sealed partial class ClientTab
                 }
             }
 
+            SharpenCanvas();
             if (_frozenImage is null)
             {
                 _desktop.Invalidate();
@@ -1535,6 +2274,10 @@ public sealed partial class ClientTab
             if (_desktopMode.SelectedIndex == 1 && _desktop.Image is { } displayed && _desktop.Size != displayed.Size)
             {
                 _desktop.Size = displayed.Size;
+            }
+            else if (_desktopMode.SelectedIndex == 3)
+            {
+                LayoutExactView();
             }
         });
     }
@@ -1623,6 +2366,7 @@ public sealed partial class ClientTab
                 _canvas.UnlockBits(bits);
             }
 
+            SharpenCanvas();
             Interlocked.Increment(ref _framesThisSecond);
         }
 
@@ -1632,6 +2376,10 @@ public sealed partial class ClientTab
             if (_desktopMode.SelectedIndex == 1 && _desktop.Image is { } displayed && _desktop.Size != displayed.Size)
             {
                 _desktop.Size = displayed.Size;
+            }
+            else if (_desktopMode.SelectedIndex == 3)
+            {
+                LayoutExactView();
             }
         }
     }
@@ -1678,8 +2426,187 @@ public sealed partial class ClientTab
         _h264Decoder = null;
     }
 
+    /// <summary>Opens the animated clock on both machines to compare the visual delay.</summary>
+    private async Task ShowVisualLatencyAsync()
+    {
+        try
+        {
+            await RequestAsync(Commands.ScreenClock, null, 10);
+            var form = new LatencyClockForm(_connection);
+            form.Show(FindForm());
+            _desktopStatus.Text = "Compare the two clocks - a clock window opened on the target.";
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    /// <summary>Ten round trips to the agent: min / average / max, shown in the status line.</summary>
+    private async Task MeasureLatencyAsync()
+    {
+        var samples = new List<double>();
+        try
+        {
+            for (var index = 0; index < 10; index++)
+            {
+                var started = System.Diagnostics.Stopwatch.GetTimestamp();
+                await _connection.RequestAsync(Commands.SystemPing, null, TimeSpan.FromSeconds(5));
+                samples.Add((System.Diagnostics.Stopwatch.GetTimestamp() - started) * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
+            }
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+
+        if (samples.Count == 0)
+        {
+            return;
+        }
+
+        _desktopStatus.Text =
+            $"Latency ({samples.Count} pings): min {samples.Min():0} ms, avg {samples.Average():0} ms, max {samples.Max():0} ms";
+    }
+
+    /// <summary>Bounding box of the pixels that differ from the top-left corner color (uniform borders).</summary>
+    private static Rectangle DetectContentBounds(Bitmap bitmap)
+    {
+        var rect = new Rectangle(0, 0, bitmap.Width, bitmap.Height);
+        var data = bitmap.LockBits(rect, ImageLockMode.ReadOnly, bitmap.PixelFormat);
+        try
+        {
+            var stride = data.Stride;
+            var bytesPerPixel = Math.Max(1, Image.GetPixelFormatSize(bitmap.PixelFormat) / 8);
+            var buffer = new byte[stride * bitmap.Height];
+            Marshal.Copy(data.Scan0, buffer, 0, buffer.Length);
+            var referenceB = buffer[0];
+            var referenceG = buffer[1];
+            var referenceR = buffer[2];
+            bool Differs(int x, int y)
+            {
+                var offset = y * stride + x * bytesPerPixel;
+                return Math.Abs(buffer[offset] - referenceB) > 12
+                       || Math.Abs(buffer[offset + 1] - referenceG) > 12
+                       || Math.Abs(buffer[offset + 2] - referenceR) > 12;
+            }
+
+            int left = 0, top = 0, right = bitmap.Width, bottom = bitmap.Height;
+            bool AnyInColumn(int x)
+            {
+                for (var y = top; y < bottom; y++)
+                {
+                    if (Differs(x, y))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+
+            bool AnyInRow(int y)
+            {
+                for (var x = left; x < right; x++)
+                {
+                    if (Differs(x, y))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+
+            while (left < right && !AnyInColumn(left))
+            {
+                left++;
+            }
+
+            while (right > left && !AnyInColumn(right - 1))
+            {
+                right--;
+            }
+
+            while (top < bottom && !AnyInRow(top))
+            {
+                top++;
+            }
+
+            while (bottom > top && !AnyInRow(bottom - 1))
+            {
+                bottom--;
+            }
+
+            return Rectangle.FromLTRB(left, top, right, bottom);
+        }
+        finally
+        {
+            bitmap.UnlockBits(data);
+        }
+    }
+
+    /// <summary>Optional unsharp mask on the canvas (opt-in: it costs CPU on every frame).</summary>
+    private void SharpenCanvas()
+    {
+        if (!_sharpen.Checked || _canvas is null || _canvas.Width < 3 || _canvas.Height < 3)
+        {
+            return;
+        }
+
+        var width = _canvas.Width;
+        var height = _canvas.Height;
+        var data = _canvas.LockBits(
+            new Rectangle(0, 0, width, height),
+            ImageLockMode.ReadWrite,
+            _canvas.PixelFormat);
+        try
+        {
+            var bytesPerPixel = Math.Max(1, Image.GetPixelFormatSize(_canvas.PixelFormat) / 8);
+            var channels = Math.Min(3, bytesPerPixel);
+            var stride = data.Stride;
+            var previous = new byte[stride];
+            var current = new byte[stride];
+            var next = new byte[stride];
+            var original = new byte[stride];
+            Marshal.Copy(data.Scan0, previous, 0, stride);
+            Marshal.Copy(IntPtr.Add(data.Scan0, stride), current, 0, stride);
+            for (var y = 1; y < height - 1; y++)
+            {
+                Marshal.Copy(IntPtr.Add(data.Scan0, (y + 1) * stride), next, 0, stride);
+                Buffer.BlockCopy(current, 0, original, 0, stride);
+                for (var x = 1; x < width - 1; x++)
+                {
+                    for (var channel = 0; channel < channels; channel++)
+                    {
+                        var offset = x * bytesPerPixel + channel;
+                        int center = original[offset];
+                        var average = (original[offset - bytesPerPixel]
+                                       + original[offset + bytesPerPixel]
+                                       + previous[offset]
+                                       + next[offset]) / 4;
+                        current[offset] = (byte)Math.Clamp(center + (center - average), 0, 255);
+                    }
+                }
+
+                Marshal.Copy(current, 0, IntPtr.Add(data.Scan0, y * stride), stride);
+                (previous, current, next) = (original, next, previous);
+            }
+        }
+        finally
+        {
+            _canvas.UnlockBits(data);
+        }
+    }
+
     private (double X, double Y)? MapPoint(Point location)
     {
+        if (_desktop.Rotation != 0 || !_desktop.SourceRect.IsEmpty)
+        {
+            // The displayed image is rotated/cropped: local coordinates no longer map to the remote screen.
+            return null;
+        }
+
         if (_remoteScreen.Width <= 0 || _remoteScreen.Height <= 0 || _desktop.Image is null || _desktop.Width <= 0 || _desktop.Height <= 0)
         {
             return null;
@@ -1781,6 +2708,27 @@ public sealed partial class ClientTab
 
     private void DesktopMouseDown(object? sender, MouseEventArgs e)
     {
+        if (_desktop.CompareMode)
+        {
+            if (e.Button == MouseButtons.Left)
+            {
+                _compareDragging = true;
+                UpdateCompareSplit(e.Location);
+            }
+
+            return;
+        }
+
+        if (e.Button == MouseButtons.Middle && _desktopHost.AutoScroll)
+        {
+            // Middle-drag pans the view when it is larger than the window (100 % / zoomed).
+            _panning = true;
+            _panStart = e.Location;
+            _panScroll = new Point(-_desktopHost.AutoScrollPosition.X, -_desktopHost.AutoScrollPosition.Y);
+            _desktop.Cursor = Cursors.SizeAll;
+            return;
+        }
+
         if (_captureArea.Checked)
         {
             _areaStart = e.Location;
@@ -1833,6 +2781,19 @@ public sealed partial class ClientTab
 
     private void DesktopMouseUp(object? sender, MouseEventArgs e)
     {
+        if (_desktop.CompareMode)
+        {
+            _compareDragging = false;
+            return;
+        }
+
+        if (_panning && e.Button == MouseButtons.Middle)
+        {
+            _panning = false;
+            _desktop.Cursor = Cursors.Default;
+            return;
+        }
+
         if (_captureArea.Checked)
         {
             var start = _areaStart;
@@ -1904,6 +2865,29 @@ public sealed partial class ClientTab
 
     private void DesktopMouseMove(object? sender, MouseEventArgs e)
     {
+        if (_presence is not null && MapPoint(e.Location) is { } presencePoint)
+        {
+            OperatorPresence.Update(_presence, presencePoint.X, presencePoint.Y);
+        }
+
+        if (_desktop.CompareMode)
+        {
+            if (_compareDragging)
+            {
+                UpdateCompareSplit(e.Location);
+            }
+
+            return;
+        }
+
+        if (_panning)
+        {
+            _desktopHost.AutoScrollPosition = new Point(
+                Math.Max(0, _panScroll.X - (e.X - _panStart.X)),
+                Math.Max(0, _panScroll.Y - (e.Y - _panStart.Y)));
+            return;
+        }
+
         if (_captureArea.Checked)
         {
             if (_areaStart is not null)
@@ -1978,6 +2962,11 @@ public sealed partial class ClientTab
         {
             _zoom = Math.Clamp(_zoom + (e.Delta > 0 ? 0.25f : -0.25f), 0.5f, 4f);
             ApplyZoom();
+            return;
+        }
+
+        if (_desktop.CompareMode)
+        {
             return;
         }
 
@@ -2060,6 +3049,23 @@ public sealed partial class ClientTab
             return;
         }
 
+        if (_desktop.CompareMode && e.KeyCode == Keys.Escape)
+        {
+            e.SuppressKeyPress = true;
+            ToggleCompare();
+            return;
+        }
+
+        // Push-to-talk only needs the microphone stream (view-only mode included):
+        // it must be handled before the control check. The global hook normally
+        // swallows this key first; this is the fallback when the hook is unavailable.
+        if (_streaming && _desktopPtt.Checked && e.KeyCode == PttKey)
+        {
+            BeginPtt();
+            e.SuppressKeyPress = true;
+            return;
+        }
+
         if (!_streaming || !_controlActive)
         {
             return;
@@ -2069,13 +3075,6 @@ public sealed partial class ClientTab
         if (_desktopClipboard.Checked && e.Control && (e.KeyCode == Keys.C || e.KeyCode == Keys.V))
         {
             _ = SyncClipboardAsync(e.KeyCode == Keys.C);
-            return;
-        }
-
-        // Push-to-talk: the configured key unmutes the microphone instead of being typed.
-        if (_desktopPtt.Checked && _audioMicrophone.Checked && e.KeyCode == PttKey)
-        {
-            _pttHeld = true;
             return;
         }
 
@@ -2090,7 +3089,7 @@ public sealed partial class ClientTab
     {
         if (e.KeyCode == PttKey)
         {
-            _pttHeld = false;
+            EndPtt();
             if (_desktopPtt.Checked && _audioMicrophone.Checked)
             {
                 return;
@@ -2110,6 +3109,13 @@ public sealed partial class ClientTab
 
     private void DesktopKeyPress(object? sender, KeyPressEventArgs e)
     {
+        if (_pttHeld)
+        {
+            // The PTT key is held: do not type it on the remote machine.
+            e.Handled = true;
+            return;
+        }
+
         if (!_streaming || !_controlActive || char.IsControl(e.KeyChar))
         {
             return;
@@ -2130,7 +3136,7 @@ public sealed partial class ClientTab
 
     private void DesktopLeave(object? sender, EventArgs e)
     {
-        _pttHeld = false;
+        EndPtt();
         ReleaseHeldKeys();
     }
 
@@ -2145,17 +3151,35 @@ public sealed partial class ClientTab
                 await Task.Delay(200);
                 var response = await _connection.RequestAsync(Commands.ClipboardGet, null, TimeSpan.FromSeconds(5));
                 var clipboard = response.As<ClipboardDto>();
-                if (!string.IsNullOrEmpty(clipboard?.Text))
+                if (clipboard is not null && clipboard.Image.Length > 0)
                 {
-                    Clipboard.SetText(clipboard.Text);
+                    using var memory = new MemoryStream(Convert.FromBase64String(clipboard.Image));
+                    using var image = Image.FromStream(memory);
+                    Clipboard.SetImage(image);
+                }
+                else if (!string.IsNullOrEmpty(clipboard?.Text))
+                {
+                    ClipboardHelper.SetText(clipboard.Text);
                 }
             }
             else
             {
                 var text = Clipboard.ContainsText() ? Clipboard.GetText() : "";
-                if (text.Length > 0)
+                var image = "";
+                if (Clipboard.ContainsImage())
                 {
-                    await _connection.RequestAsync(Commands.ClipboardSet, new { text }, TimeSpan.FromSeconds(5));
+                    using var bitmap = Clipboard.GetImage();
+                    if (bitmap is not null)
+                    {
+                        using var memory = new MemoryStream();
+                        bitmap.Save(memory, System.Drawing.Imaging.ImageFormat.Png);
+                        image = Convert.ToBase64String(memory.ToArray());
+                    }
+                }
+
+                if (text.Length > 0 || image.Length > 0)
+                {
+                    await _connection.RequestAsync(Commands.ClipboardSet, new { text, image }, TimeSpan.FromSeconds(10));
                 }
 
                 await SendKeyAsync((int)Keys.V);
@@ -2222,6 +3246,193 @@ public sealed partial class ClientTab
             or Keys.Insert or Keys.Delete or Keys.Home or Keys.End
             or Keys.PageUp or Keys.PageDown
             || (key >= Keys.F1 && key <= Keys.F24);
+    }
+
+    // ---------------------------------------------------------------- before/after
+
+    /// <summary>Captures the current frame as the "before" reference for the A/B compare mode.</summary>
+    private void TakeSnapshot()
+    {
+        if (_canvas is null)
+        {
+            _desktopStatus.Text = "Nothing to capture yet - start the stream first.";
+            return;
+        }
+
+        _snapshot?.Dispose();
+        _snapshot = new Bitmap(_canvas);
+        _desktop.BeforeImage = _snapshot;
+        _compareToggle.Enabled = true;
+        _desktopStatus.Text = $"Snapshot taken at {DateTime.Now:HH:mm:ss} - A/B compare is available.";
+        _desktop.Invalidate();
+    }
+
+    /// <summary>Toggles the split view: snapshot on the left, live picture on the right.</summary>
+    private void ToggleCompare()
+    {
+        if (_snapshot is null)
+        {
+            return;
+        }
+
+        var active = !_desktop.CompareMode;
+        _desktop.CompareMode = active;
+        _desktop.BeforeImage = _snapshot;
+        _compareDragging = false;
+        _compareToggle.Text = active ? "A/B: on" : "A/B compare";
+        _compareToggle.BackColor = active ? Theme.Accent : Theme.SurfaceAlt;
+        _compareToggle.ForeColor = active ? Color.White : Theme.TextColor;
+        _desktopStatus.Text = active
+            ? "Before/after mode - drag the orange divider; no input is forwarded."
+            : "Live view.";
+        _desktop.Invalidate();
+    }
+
+    private void UpdateCompareSplit(Point location)
+    {
+        var rectangle = _desktop.ImageRectangle();
+        if (rectangle.Width <= 0)
+        {
+            return;
+        }
+
+        _desktop.CompareSplit = Math.Clamp((location.X - rectangle.Left) / (float)rectangle.Width, 0.02f, 0.98f);
+        _desktop.Invalidate();
+    }
+
+    // ---------------------------------------------------------------- chat
+
+    /// <summary>Events sent by the agent: chat replies and chat closed.</summary>
+    private void OnDesktopAgentEvent(Message message)
+    {
+        switch (message.Command)
+        {
+            case Commands.ScreenCursor:
+                if (message.As<RemoteCursorDto>() is { } cursor)
+                {
+                    UpdateRemoteCursor(cursor);
+                }
+
+                break;
+
+            case Commands.ChatReply:
+                if (message.As<ChatLineDto>() is { } line)
+                {
+                    HandleChatLine(line);
+                }
+
+                break;
+
+            case Commands.ChatClosed:
+                if (_chatForm is { IsDisposed: false } closedForm)
+                {
+                    closedForm.TargetClosed();
+                }
+
+                break;
+        }
+    }
+
+    /// <summary>
+    /// Applies a cursor sample on the UI thread: decodes the icon when it changed and
+    /// repaints the desktop view. Frames no longer contain the cursor.
+    /// </summary>
+    private void UpdateRemoteCursor(RemoteCursorDto cursor)
+    {
+        if (IsDisposed || !IsHandleCreated)
+        {
+            return;
+        }
+
+        BeginInvoke(() =>
+        {
+            if (IsDisposed)
+            {
+                return;
+            }
+
+            if (cursor.Shape is { Length: > 0 } shape && shape != _remoteCursorShapeData)
+            {
+                try
+                {
+                    using var stream = new MemoryStream(Convert.FromBase64String(shape));
+                    using var decoded = Image.FromStream(stream);
+                    _remoteCursorShape?.Dispose();
+                    _remoteCursorShape = new Bitmap(decoded);
+                    _remoteCursorShapeData = shape;
+                }
+                catch
+                {
+                    // Keep the previous icon when the shape cannot be decoded.
+                }
+            }
+
+            _remoteCursor = cursor;
+            _desktop.RemoteCursor = cursor;
+            _desktop.RemoteCursorShape = _remoteCursorShape;
+            _desktop.Invalidate();
+        });
+    }
+
+    private void ResetRemoteCursor()
+    {
+        _remoteCursor = null;
+        _remoteCursorShapeData = "";
+        _remoteCursorShape?.Dispose();
+        _remoteCursorShape = null;
+        _desktop.RemoteCursor = null;
+        _desktop.RemoteCursorShape = null;
+    }
+
+    private void HandleChatLine(ChatLineDto line)
+    {
+        if (_chatForm is { IsDisposed: false } form)
+        {
+            form.Append(line);
+        }
+        else
+        {
+            _chatBacklog.Add(line);
+            _desktopStatus.Text = $"Chat reply from {line.From} - open Chat… to read it.";
+        }
+    }
+
+    private void OpenChat()
+    {
+        if (_chatForm is { IsDisposed: false } existing)
+        {
+            existing.Activate();
+            return;
+        }
+
+        _chatForm = new ChatForm(_connection.Hello?.Name ?? "target", SendChatLineAsync, () => _ = CloseChatAsync());
+        _chatForm.Show(FindForm());
+        foreach (var line in _chatBacklog)
+        {
+            _chatForm.Append(line);
+        }
+
+        _chatBacklog.Clear();
+    }
+
+    private async Task SendChatLineAsync(string text)
+    {
+        await RequestAsync(
+            Commands.ChatMessage,
+            new ChatLineDto(Environment.UserName, text, DateTime.Now.ToString("HH:mm:ss")),
+            15);
+    }
+
+    private async Task CloseChatAsync()
+    {
+        try
+        {
+            await RequestAsync(Commands.ChatClose, null, 5);
+        }
+        catch
+        {
+            // The connection may be gone.
+        }
     }
 
     // ---------------------------------------------------------------- audio
@@ -2295,6 +3506,10 @@ public sealed partial class ClientTab
             _microDecoder = opus ? OpusCodecFactory.CreateDecoder(format.SampleRate, micChannels, null!) : null;
             _microPlayer = CreateAudioPlayer(_microBuffer, _micVolume);
         }
+        else if (microphone)
+        {
+            _desktopStatus.Text = "The target has no microphone (or it could not be opened) - check its privacy settings.";
+        }
     }
 
     private BufferedWaveProvider CreateAudioBuffer(WaveFormat waveFormat) => new(waveFormat)
@@ -2357,9 +3572,26 @@ public sealed partial class ClientTab
         }
     }
 
+    private void OnPresenceChanged()
+    {
+        if (!IsDisposed)
+        {
+            _desktop.Invalidate();
+        }
+    }
+
     private void CleanupDesktop()
     {
         _streaming = false;
+        _connection.EventReceived -= OnDesktopAgentEvent;
+        OperatorPresence.Changed -= OnPresenceChanged;
+        if (_presence is not null)
+        {
+            OperatorPresence.Unregister(_presence);
+            _presence = null;
+        }
+        _chatForm?.Dispose();
+        _chatForm = null;
         ResetH264Stream();
         StopRecording();
         _recordTimer.Stop();
@@ -2370,6 +3602,9 @@ public sealed partial class ClientTab
         _canvas = null;
         _frozenImage?.Dispose();
         _frozenImage = null;
+        _snapshot?.Dispose();
+        _snapshot = null;
+        ResetRemoteCursor();
         SetAudioChecks(false, false);
         StopAudioPlayback();
 
@@ -2392,3 +3627,4 @@ public sealed partial class ClientTab
         }
     }
 }
+

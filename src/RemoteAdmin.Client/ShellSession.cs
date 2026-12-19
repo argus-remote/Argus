@@ -10,12 +10,20 @@ internal sealed class ShellSession : IDisposable
 
     private readonly Process _process;
 
-    public ShellSession(int id, ClientConnection connection, string shellType)
+    public ShellSession(int id, ClientConnection connection, string shellType, IReadOnlyDictionary<string, string>? environment = null)
     {
         var isPowerShell = string.Equals(shellType, "powershell", StringComparison.OrdinalIgnoreCase);
         var startInfo = isPowerShell
             ? new ProcessStartInfo("powershell.exe", "-NoLogo -NoExit -Command \"[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $OutputEncoding=[System.Text.Encoding]::UTF8\"")
             : new ProcessStartInfo("cmd.exe", "/Q /K chcp 65001>nul");
+
+        if (environment is not null)
+        {
+            foreach (var (name, value) in environment)
+            {
+                startInfo.Environment[name] = value;
+            }
+        }
 
         startInfo.UseShellExecute = false;
         startInfo.RedirectStandardInput = true;
@@ -31,14 +39,14 @@ internal sealed class ShellSession : IDisposable
         {
             if (eventArgs.Data is not null)
             {
-                _ = connection.SendShellOutputAsync(id, eventArgs.Data + "\r\n", false);
+                _ = connection.SendShellOutputAsync(id, NormalizeEncoding(eventArgs.Data) + "\r\n", false);
             }
         };
         _process.ErrorDataReceived += (_, eventArgs) =>
         {
             if (eventArgs.Data is not null)
             {
-                _ = connection.SendShellOutputAsync(id, eventArgs.Data + "\r\n", true);
+                _ = connection.SendShellOutputAsync(id, NormalizeEncoding(eventArgs.Data) + "\r\n", true);
             }
         };
         _process.Exited += (_, _) =>
@@ -61,9 +69,37 @@ internal sealed class ShellSession : IDisposable
         _process.BeginErrorReadLine();
     }
 
-    public void Write(string line)
+    /// <summary>Repairs UTF-16LE output that was decoded as UTF-8 (NUL bytes between characters).</summary>
+    private static string NormalizeEncoding(string data)
     {
-        _process.StandardInput.WriteLine(line);
+        if (data.IndexOf('\0') < 0)
+        {
+            return data;
+        }
+
+        var bytes = Utf8NoBom.GetBytes(data);
+        if (bytes.Length >= 2 && bytes.Length % 2 == 0)
+        {
+            var text = Encoding.Unicode.GetString(bytes);
+            if (!text.Contains('\0'))
+            {
+                return text;
+            }
+        }
+
+        return data.Replace("\0", "");
+    }
+
+    public void Write(string line, bool raw = false)    {
+        if (raw)
+        {
+            _process.StandardInput.Write(line);
+        }
+        else
+        {
+            _process.StandardInput.WriteLine(line);
+        }
+
         _process.StandardInput.Flush();
     }
 

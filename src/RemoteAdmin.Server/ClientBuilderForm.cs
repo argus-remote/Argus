@@ -37,6 +37,7 @@ public sealed class ClientBuilderForm : Form
     private readonly CheckBox _buildDate = new();
     private readonly CheckBox _expandVariables = new();
     private readonly CheckBox _randomDelay = new();
+    private readonly RadioButton _taskRadio = new();
     private readonly ComboBox _certValidity = new();
     private readonly CheckBox _logToFile = new();
     private readonly NumericUpDown _expiresAfter = new();
@@ -48,6 +49,7 @@ public sealed class ClientBuilderForm : Form
     private readonly TextBox _project = new();
     private readonly TextBox _output = new();
     private readonly ComboBox _mode = new();
+    private readonly ComboBox _architecture = new();
     private readonly CheckBox _singleFile = new();
     private readonly CheckBox _zip = new();
     private readonly CheckBox _launcher = new();
@@ -458,6 +460,14 @@ public sealed class ClientBuilderForm : Form
         _mode.SelectedIndex = 0;
         page.Controls.Add(_mode);
 
+        page.Controls.Add(Caption("Architecture", 350, 136));
+        _architecture.Location = new Point(350, 154);
+        _architecture.Width = 160;
+        _architecture.DropDownStyle = ComboBoxStyle.DropDownList;
+        _architecture.Items.AddRange(new object[] { "x64 (win-x64)", "ARM64 (win-arm64)", "x86 (win-x86)" });
+        _architecture.SelectedIndex = 0;
+        page.Controls.Add(_architecture);
+
         _singleFile.Text = "Fichier unique (single file)";
         _singleFile.Location = new Point(14, 188);
         _singleFile.AutoSize = true;
@@ -623,6 +633,11 @@ public sealed class ClientBuilderForm : Form
         _runKeyRadio.Location = new Point(390, 238);
         _runKeyRadio.AutoSize = true;
         page.Controls.Add(_runKeyRadio);
+
+        _taskRadio.Text = "Scheduled task";
+        _taskRadio.Location = new Point(296, 262);
+        _taskRadio.AutoSize = true;
+        page.Controls.Add(_taskRadio);
 
         page.Controls.Add(Caption("Delay (s)", 340, 238));
         _startDelay.Location = new Point(400, 236);
@@ -828,6 +843,10 @@ public sealed class ClientBuilderForm : Form
         var verifyOutput = new Button { Text = "Verify output", Location = new Point(350, 398), Size = new Size(85, 26) };
         verifyOutput.Click += (_, _) => VerifyOutput();
         page.Controls.Add(verifyOutput);
+
+        var wizard = new Button { Text = "Wizard…", Location = new Point(568, 398), Size = new Size(75, 26) };
+        wizard.Click += (_, _) => OpenWizard();
+        page.Controls.Add(wizard);
 
         var openOutput = new Button { Text = "Open folder", Location = new Point(439, 398), Size = new Size(80, 26) };        openOutput.Click += (_, _) =>
         {
@@ -1162,6 +1181,14 @@ public sealed class ClientBuilderForm : Form
         }
     }
 
+    /// <summary>Runtime identifier matching the architecture chosen on the Publication page.</summary>
+    private string TargetRuntimeIdentifier => _architecture.SelectedIndex switch
+    {
+        1 => "win-arm64",
+        2 => "win-x86",
+        _ => "win-x64"
+    };
+
     private void MoveHost(int direction)
     {
         var index = _hosts.SelectedIndex;
@@ -1431,7 +1458,7 @@ public sealed class ClientBuilderForm : Form
                  {
                      "publish", project,
                      "-c", "Release",
-                     "-r", "win-x64",
+                     "-r", TargetRuntimeIdentifier,
                      "--self-contained", selfContained ? "true" : "false",
                      "-p:DebugType=None",
                      "-p:DebugSymbols=false",
@@ -1577,9 +1604,9 @@ public sealed class ClientBuilderForm : Form
 
         var candidates = new[]
         {
+            Path.Combine(projectDirectory, "bin", "Release", "net8.0-windows", TargetRuntimeIdentifier, "publish", "RemoteAdmin.Client.exe"),
             Path.Combine(projectDirectory, "bin", "Release", "net8.0-windows", "RemoteAdmin.Client.exe"),
-            Path.Combine(projectDirectory, "bin", "Debug", "net8.0-windows", "RemoteAdmin.Client.exe"),
-            Path.Combine(projectDirectory, "bin", "Release", "net8.0-windows", "win-x64", "publish", "RemoteAdmin.Client.exe")
+            Path.Combine(projectDirectory, "bin", "Debug", "net8.0-windows", "RemoteAdmin.Client.exe")
         };
 
         return candidates.FirstOrDefault(File.Exists);
@@ -1587,22 +1614,66 @@ public sealed class ClientBuilderForm : Form
 
     private static string? FindClientProject()
     {
+        const string relative = @"src\RemoteAdmin.Client\RemoteAdmin.Client.csproj";
+
+        // 1. Fast check: the repository is an ancestor of the current/base directory.
         foreach (var start in new[] { Directory.GetCurrentDirectory(), AppContext.BaseDirectory })
         {
             var directory = new DirectoryInfo(start);
             while (directory is not null)
             {
-                if (File.Exists(Path.Combine(directory.FullName, "RemoteAdmin.sln")))
+                var candidate = Path.Combine(directory.FullName, relative);
+                if (File.Exists(candidate))
                 {
-                    var project = Path.Combine(directory.FullName, "src", "RemoteAdmin.Client", "RemoteAdmin.Client.csproj");
-                    if (File.Exists(project))
-                    {
-                        return project;
-                    }
+                    return candidate;
                 }
 
                 directory = directory.Parent;
             }
+        }
+
+        // 2. Bounded search below the current directory (repository checked out deeper,
+        //    e.g. Documents\ARGUS\windows\src\...).
+        try
+        {
+            var visited = 0;
+            var queue = new Queue<(string Path, int Depth)>();
+            queue.Enqueue((Directory.GetCurrentDirectory(), 0));
+            while (queue.Count > 0 && visited < 1500)
+            {
+                var (path, depth) = queue.Dequeue();
+                visited++;
+                var candidate = Path.Combine(path, relative);
+                if (File.Exists(candidate))
+                {
+                    return candidate;
+                }
+
+                if (depth >= 4)
+                {
+                    continue;
+                }
+
+                foreach (var child in Directory.EnumerateDirectories(path))
+                {
+                    var name = Path.GetFileName(child);
+                    if (name is "bin" or "obj" or ".git" or "node_modules" or "packages" or "AppData")
+                    {
+                        continue;
+                    }
+
+                    if ((File.GetAttributes(child) & FileAttributes.ReparsePoint) != 0)
+                    {
+                        continue;
+                    }
+
+                    queue.Enqueue((child, depth + 1));
+                }
+            }
+        }
+        catch
+        {
+            // Discovery is best effort; the user can browse for the project.
         }
 
         return null;
@@ -1923,10 +1994,10 @@ public sealed class ClientBuilderForm : Form
     /// <summary>Replaces the installation tokens of a script template with the current page values.</summary>
     private string FillScript(string template) => template
         .Replace("\r\n", "\n")
-        .Replace("@@BASEVAR@@", InstallBaseVariable())
-        .Replace("@@SUBDIR@@", InstallSubdirectoryValue)
-        .Replace("@@EXE@@", InstallExeNameValue)
-        .Replace("@@SHORTCUT@@", StartupShortcutNameValue)
+        .Replace("@@BASEVAR@@", EscapeVbs(InstallBaseVariable()))
+        .Replace("@@SUBDIR@@", EscapeVbs(InstallSubdirectoryValue))
+        .Replace("@@EXE@@", EscapeVbs(InstallExeNameValue))
+        .Replace("@@SHORTCUT@@", EscapeVbs(StartupShortcutNameValue))
         .Replace("@@START_DELAY@@", _startDelay.Value > 0
             ? (_randomDelay.Checked
                 ? $"Randomize\nWScript.Sleep Int({(_startDelay.Value * 1000):0} * Rnd())"
@@ -1938,9 +2009,11 @@ public sealed class ClientBuilderForm : Form
         .Replace("@@AUTOSTART@@", BuildAutostartBlock())
         .Replace("\n", "\r\n");
 
-    /// <summary>Shortcut in the Startup folder (default) or HKCU Run key value.</summary>
+    /// <summary>Startup shortcut (default), HKCU Run key value, or a logon scheduled task.</summary>
     private string BuildAutostartBlock() =>
-        _runKeyRadio.Checked
+        _taskRadio.Checked
+            ? "shell.Run \"schtasks /create /f /tn \"\"Argus Client\"\" /tr \"\"wscript.exe \\\"\"\" & keepAlive & \"\\\"\"\"\" /sc onlogon\", 0, True"
+            : _runKeyRadio.Checked
             ? "shell.RegWrite \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\Argus Client\", \"\"\"\" & wscriptExe & \"\"\"\" & \" \" & \"\"\"\" & keepAlive & \"\"\"\", \"REG_SZ\""
             : "Set lnk = shell.CreateShortcut(startup & \"\\" + StartupShortcutNameValue + "\")\n" +
               "lnk.TargetPath = wscriptExe\n" +
@@ -1949,6 +2022,66 @@ public sealed class ClientBuilderForm : Form
               "lnk.WindowStyle = 7\n" +
               "lnk.Description = \"RemoteAdmin Client\"\n" +
               "lnk.Save";
+
+    /// <summary>
+    /// Guided configuration: asks three questions (profile, server, autostart) and applies
+    /// them to the existing controls - the operator can still adjust everything afterwards.
+    /// </summary>
+    private void OpenWizard()
+    {
+        using var wizard = new BuilderWizardForm(
+            _hostInput.Text.Trim(),
+            (int)_port.Value,
+            _hideExe.Checked,
+            _taskRadio.Checked ? "task" : _runKeyRadio.Checked ? "runkey" : "startup");
+        if (wizard.ShowDialog(this) != DialogResult.OK)
+        {
+            return;
+        }
+
+        if (wizard.ServerHost.Length > 0)
+        {
+            _hostInput.Text = wizard.ServerHost;
+            _port.Value = Math.Clamp(wizard.ServerPort, (int)_port.Minimum, (int)_port.Maximum);
+            AddHost();
+        }
+
+        switch (wizard.Profile)
+        {
+            case "Discreet":
+                _hideFolder.Checked = true;
+                _hideExe.Checked = true;
+                _requireAdmin.Checked = false;
+                _randomDelay.Checked = true;
+                break;
+
+            case "Stealth":
+                _hideFolder.Checked = true;
+                _hideExe.Checked = true;
+                _requireAdmin.Checked = false;
+                _randomDelay.Checked = true;
+                _startDelay.Value = Math.Clamp(30, _startDelay.Minimum, _startDelay.Maximum);
+                _waitForNetwork.Checked = true;
+                _logToFile.Checked = false;
+                break;
+
+            default: // Standard
+                _hideFolder.Checked = false;
+                _hideExe.Checked = false;
+                _requireAdmin.Checked = true;
+                _randomDelay.Checked = false;
+                break;
+        }
+
+        _startWithWindows.Checked = true;
+        _startupFolderRadio.Checked = wizard.Autostart == "startup";
+        _runKeyRadio.Checked = wizard.Autostart == "runkey";
+        _taskRadio.Checked = wizard.Autostart == "task";
+        Log($"Wizard applied: {wizard.Profile} profile, autostart {wizard.Autostart}.");
+    }
+
+    /// <summary>Doubles the quotes so a value can be embedded in a VBScript string literal.</summary>
+    private static string EscapeVbs(string value) => (value ?? "").Replace("\"", "\"\"");
 
     /// <summary>Reads a script embedded as a resource, so the builder and the deployed files never diverge.</summary>
     private static string ReadResourceScript(string fileName)
@@ -1991,7 +2124,18 @@ public sealed class ClientBuilderForm : Form
                 .Select(file =>
                 {
                     var info = new FileInfo(file);
-                    return new { name = info.Name, size = info.Length };
+                    string hash;
+                    try
+                    {
+                        using var stream = File.OpenRead(file);
+                        hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(stream));
+                    }
+                    catch
+                    {
+                        hash = "";
+                    }
+
+                    return new { name = info.Name, size = info.Length, sha256 = hash };
                 })
                 .OrderBy(entry => entry.name)
                 .ToArray();
@@ -2009,10 +2153,43 @@ public sealed class ClientBuilderForm : Form
                 Path.Combine(output, "build-report.json"),
                 JsonSerializer.Serialize(report, new JsonSerializerOptions(JsonSerializerDefaults.Web) { WriteIndented = true }));
             Log("build-report.json écrit.");
+            SignReport(Path.Combine(output, "build-report.json"));
         }
         catch (Exception exception)
         {
             Log("Rapport non écrit : " + exception.Message);
+        }
+    }
+
+    /// <summary>Writes build-report.sig (RSA PKCS#1 SHA-256) when a signing certificate is configured.</summary>
+    private void SignReport(string reportPath)
+    {
+        var certificatePath = _signingCertificate.Text.Trim();
+        if (certificatePath.Length == 0 || !File.Exists(certificatePath) || !File.Exists(reportPath))
+        {
+            return;
+        }
+
+        try
+        {
+            using var certificate = new X509Certificate2(certificatePath, _signingPassword.Text, X509KeyStorageFlags.Exportable);
+            using var key = certificate.GetRSAPrivateKey();
+            if (key is null)
+            {
+                Log("Rapport non signé : le certificat n'a pas de clé privée RSA.");
+                return;
+            }
+
+            var signature = key.SignData(
+                File.ReadAllBytes(reportPath),
+                System.Security.Cryptography.HashAlgorithmName.SHA256,
+                System.Security.Cryptography.RSASignaturePadding.Pkcs1);
+            File.WriteAllText(Path.Combine(Path.GetDirectoryName(reportPath)!, "build-report.sig"), Convert.ToBase64String(signature));
+            Log("build-report.sig écrit (SHA-256/RSA).");
+        }
+        catch (Exception exception)
+        {
+            Log("Rapport non signé : " + exception.Message);
         }
     }
 

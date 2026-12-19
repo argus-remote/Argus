@@ -221,7 +221,7 @@ internal sealed class AudioStreamer : IDisposable
                         _lastLoudTimestamp = Environment.TickCount64;
                     }
 
-                    var keep = isLoud || Environment.TickCount64 - _lastLoudTimestamp < 700;
+                    var keep = _gateThreshold <= 0 || isLoud || Environment.TickCount64 - _lastLoudTimestamp < 700;
                     if (keep)
                     {
                         if (_codec == "pcm")

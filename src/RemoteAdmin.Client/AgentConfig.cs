@@ -45,6 +45,9 @@ internal sealed class AgentConfig
     /// <summary>Write the agent console output to agent.log (rotated at 5 MB).</summary>
     public bool LogToFile { get; set; }
 
+    /// <summary>Write every protocol frame (kind, command, size) to trace.log.</summary>
+    public bool Trace { get; set; }
+
     /// <summary>Uninstall after this many days (temporary deployment, 0 = never).</summary>
     public int ExpiresAfterDays { get; set; }
 
@@ -54,6 +57,12 @@ internal sealed class AgentConfig
     /// <summary>Only accept TLS 1.3 (all agents must support it).</summary>
     public bool Tls13Only { get; set; }
 
+    /// <summary>
+    /// Trust any certificate valid for the OS trust store instead of pinning the exact
+    /// server certificate. Needed behind TLS-terminating tunnels (ngrok, Cloudflare…).
+    /// </summary>
+    public bool TrustSystemCertificates { get; set; }
+
     /// <summary>Optional process priority (Normal, BelowNormal, Idle…).</summary>
     public string? Priority { get; set; }
 
@@ -61,6 +70,26 @@ internal sealed class AgentConfig
     public string? DohServer { get; set; }
 
     private static string ConfigPath => Path.Combine(AppContext.BaseDirectory, "client.json");
+
+    /// <summary>client.json embedded at build time (AgentEmbeddedConfig MSBuild property), if any.</summary>
+    private static string? ReadEmbeddedConfig()
+    {
+        try
+        {
+            using var stream = typeof(AgentConfig).Assembly.GetManifestResourceStream("client.json");
+            if (stream is null)
+            {
+                return null;
+            }
+
+            using var reader = new StreamReader(stream);
+            return reader.ReadToEnd();
+        }
+        catch
+        {
+            return null;
+        }
+    }
 
     /// <summary>Loads the client certificate if one is deployed; null keeps the legacy PSK-only mode.</summary>
     public X509Certificate2? LoadClientCertificate()
@@ -112,11 +141,12 @@ internal sealed class AgentConfig
     public static AgentConfig Load(string[] args)
     {
         var config = new AgentConfig();
-        if (File.Exists(ConfigPath))
+        var json = File.Exists(ConfigPath) ? File.ReadAllText(ConfigPath) : ReadEmbeddedConfig();
+        if (json is not null)
         {
             try
             {
-                config = JsonSerializer.Deserialize<AgentConfig>(File.ReadAllText(ConfigPath), ProtocolJson.Options)
+                config = JsonSerializer.Deserialize<AgentConfig>(json, ProtocolJson.Options)
                          ?? new AgentConfig();
             }
             catch (Exception exception)
@@ -185,6 +215,14 @@ internal sealed class AgentConfig
                     config.ShuffleHosts = true;
                     break;
 
+                case "--trace":
+                    config.Trace = true;
+                    break;
+
+                case "--trust-system-certs":
+                    config.TrustSystemCertificates = true;
+                    break;
+
                 case "--priority" when i + 1 < args.Length:
                     config.Priority = args[++i];
                     break;
@@ -211,8 +249,23 @@ internal sealed class AgentConfig
     {
         try
         {
-            var json = JsonSerializer.Serialize(this, new JsonSerializerOptions(JsonSerializerDefaults.Web) { WriteIndented = true });
-            File.WriteAllText(ConfigPath, json);
+            // Never persist the plaintext PSK: keep only its DPAPI-protected form.
+            var plain = Psk;
+            try
+            {
+                if (!string.IsNullOrEmpty(plain))
+                {
+                    PskProtected = Protect(plain);
+                }
+
+                Psk = null;
+                var json = JsonSerializer.Serialize(this, new JsonSerializerOptions(JsonSerializerDefaults.Web) { WriteIndented = true });
+                File.WriteAllText(ConfigPath, json);
+            }
+            finally
+            {
+                Psk = plain;
+            }
         }
         catch
         {

@@ -288,7 +288,7 @@ public sealed partial class ClientTab
         }
 
         var row = _networkGrid.SelectedRows[0];
-        Clipboard.SetText(string.Join("\t", row.Cells.Cast<DataGridViewCell>().Select(cell => cell.Value?.ToString() ?? "")));
+        ClipboardHelper.SetText(string.Join("\t", row.Cells.Cast<DataGridViewCell>().Select(cell => cell.Value?.ToString() ?? "")));
     }
 
     private void AppendNetwork(string text)

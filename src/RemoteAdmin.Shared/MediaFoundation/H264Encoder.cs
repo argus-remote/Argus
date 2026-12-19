@@ -19,6 +19,7 @@ public sealed class H264Encoder : IDisposable
     private readonly MFT_OUTPUT_STREAM_INFO _outputInfo;
     private readonly byte[] _nv12;
     private readonly long _frameDuration;
+    private int _bitrate;
     private long _timestamp;
     private bool _disposed;
 
@@ -28,7 +29,7 @@ public sealed class H264Encoder : IDisposable
         Width = Math.Max(16, width & ~1);
         Height = Math.Max(16, height & ~1);
         Fps = Math.Clamp(fps, 1, 60);
-        Bitrate = Math.Clamp(bitrate, 50_000, 100_000_000);
+        _bitrate = Math.Clamp(bitrate, 50_000, 100_000_000);
         _frameDuration = 10_000_000L / Fps;
         _nv12 = new byte[Nv12Converter.FrameSize(Width, Height)];
 
@@ -60,7 +61,26 @@ public sealed class H264Encoder : IDisposable
 
     public int Fps { get; }
 
-    public int Bitrate { get; }
+    public int Bitrate => _bitrate;
+
+    /// <summary>Retunes the running encoder (adaptive bitrate); ignored when the MFT refuses.</summary>
+    public void SetBitrate(int bitrate)
+    {
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            bitrate = Math.Clamp(bitrate, 50_000, 100_000_000);
+            if (_codecApi.TrySet(MfGuids.CodecMeanBitRate, (uint)bitrate)
+                && _codecApi.TrySet(MfGuids.CodecMaxBitRate, (uint)(bitrate + bitrate / 2)))
+            {
+                _bitrate = bitrate;
+            }
+        }
+    }
 
     private bool Configure(IMFTransform transform)
     {
@@ -87,9 +107,9 @@ public sealed class H264Encoder : IDisposable
     {
         _codecApi.TrySet(MfGuids.CodecLowLatency, true);
         _codecApi.TrySet(MfGuids.CodecRateControlMode, MfGuids.RateControlCbr);
-        _codecApi.TrySet(MfGuids.CodecMeanBitRate, (uint)Bitrate);
-        _codecApi.TrySet(MfGuids.CodecMaxBitRate, (uint)(Bitrate + Bitrate / 2));
-        _codecApi.TrySet(MfGuids.CodecBufferSize, (uint)Math.Max(Bitrate / 2, 64_000));
+        _codecApi.TrySet(MfGuids.CodecMeanBitRate, (uint)_bitrate);
+        _codecApi.TrySet(MfGuids.CodecMaxBitRate, (uint)(_bitrate + _bitrate / 2));
+        _codecApi.TrySet(MfGuids.CodecBufferSize, (uint)Math.Max(_bitrate / 2, 64_000));
         _codecApi.TrySet(MfGuids.CodecGopSize, (uint)(Fps * 2));
         _codecApi.TrySet(MfGuids.CodecBPictureCount, 0u);
     }

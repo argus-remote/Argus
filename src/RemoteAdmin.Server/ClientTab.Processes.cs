@@ -25,6 +25,23 @@ public sealed partial class ClientTab
     private bool _watchdogBusy;
     private readonly Dictionary<int, long> _autoPriorityDone = new();
     private readonly Dictionary<int, List<double>> _processCpuHistory = new();
+    private readonly Dictionary<int, List<long>> _processMemoryHistory = new();
+    private readonly Dictionary<int, List<int>> _processHandleHistory = new();
+    private readonly Dictionary<int, LeakReport> _leakReports = new();
+    private readonly HashSet<int> _leakSuspects = new();
+
+    private sealed record LeakReport(
+        int Pid,
+        string Name,
+        int Samples,
+        long FirstBytes,
+        long LastBytes,
+        double SlopePerSample,
+        double R2,
+        int HandleGrowth);
+    private Dictionary<int, string>? _processSnapshot;
+    private readonly Dictionary<string, string> _priorityRules = new(LoadPriorityRules(), StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<int> _priorityRuleDone = new();
     private readonly HashSet<string> _processFavorites = LoadProcessFavorites();
 
     private static string ProcessFavoritesPath => Path.Combine(AppContext.BaseDirectory, "process-favorites.txt");
@@ -54,6 +71,119 @@ public sealed partial class ClientTab
             // Best effort.
         }
     }
+
+    private static string PriorityRulesPath => Path.Combine(AppContext.BaseDirectory, "process-priority-rules.json");
+
+    private static Dictionary<string, string> LoadPriorityRules()
+    {
+        try
+        {
+            return File.Exists(PriorityRulesPath)
+                ? System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(PriorityRulesPath))
+                  ?? new Dictionary<string, string>()
+                : new Dictionary<string, string>();
+        }
+        catch
+        {
+            return new Dictionary<string, string>();
+        }
+    }
+
+    private void SavePriorityRules()
+    {
+        try
+        {
+            File.WriteAllText(PriorityRulesPath, System.Text.Json.JsonSerializer.Serialize(
+                _priorityRules,
+                new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
+        }
+        catch
+        {
+            // Best effort.
+        }
+    }
+
+    /// <summary>Applies the user's "process name = priority" rules once per process.</summary>
+    private void ApplyPriorityRules(ProcessEntryDto[] processes)
+    {
+        if (_priorityRules.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var process in processes)
+        {
+            if (_priorityRuleDone.Contains(process.Pid))
+            {
+                continue;
+            }
+
+            var rule = _priorityRules.FirstOrDefault(pair =>
+                process.Name.Equals(pair.Key, StringComparison.OrdinalIgnoreCase)
+                || process.Name.Equals(Path.GetFileNameWithoutExtension(pair.Key), StringComparison.OrdinalIgnoreCase));
+            if (rule.Key is null)
+            {
+                continue;
+            }
+
+            _priorityRuleDone.Add(process.Pid);
+            _ = SendInputAsync(Commands.ProcessPriority, new { pid = process.Pid, priority = rule.Value });
+        }
+    }
+
+    private void EditPriorityRules()
+    {
+        using var dialog = new Form
+        {
+            Text = "Priority rules",
+            FormBorderStyle = FormBorderStyle.FixedDialog,
+            StartPosition = FormStartPosition.CenterParent,
+            ClientSize = new Size(400, 320),
+            MinimizeBox = false,
+            MaximizeBox = false,
+            ShowInTaskbar = false
+        };
+        var hint = new Label
+        {
+            Dock = DockStyle.Top,
+            Height = 40,
+            Padding = new Padding(6),
+            Text = "One rule per line: process=priority" + Environment.NewLine
+                   + "Priorities: Idle, BelowNormal, Normal, AboveNormal, High"
+        };
+        var editor = new TextBox
+        {
+            Dock = DockStyle.Fill,
+            Multiline = true,
+            ScrollBars = ScrollBars.Both,
+            Font = new Font("Consolas", 9.5f),
+            Text = string.Join(Environment.NewLine, _priorityRules.Select(pair => $"{pair.Key}={pair.Value}"))
+        };
+        var ok = new Button { Text = "OK", DialogResult = DialogResult.OK, Dock = DockStyle.Bottom, Height = 30 };
+        dialog.Controls.Add(editor);
+        dialog.Controls.Add(hint);
+        dialog.Controls.Add(ok);
+        dialog.AcceptButton = ok;
+        Theme.Apply(dialog);
+        if (dialog.ShowDialog(FindForm()) != DialogResult.OK)
+        {
+            return;
+        }
+
+        _priorityRules.Clear();
+        foreach (var line in editor.Lines)
+        {
+            var parts = line.Split('=', 2);
+            if (parts.Length == 2 && parts[0].Trim().Length > 0 && parts[1].Trim().Length > 0)
+            {
+                _priorityRules[parts[0].Trim()] = parts[1].Trim();
+            }
+        }
+
+        SavePriorityRules();
+        _priorityRuleDone.Clear();
+    }
+
     private readonly Panel _cpuGraph = new() { Dock = DockStyle.Bottom, Height = 70 };
     private readonly List<float> _cpuHistory = new();
     private long _lastCpuAlert;
@@ -100,6 +230,27 @@ public sealed partial class ClientTab
         var windowsButton = new Button { Text = "Windows…", Width = 80 };
         windowsButton.Click += (_, _) => _ = ShowWindowsAsync();
 
+        var killByName = new Button { Text = "Kill by name…", Width = 105 };
+        killByName.Click += (_, _) => _ = KillProcessesByNameAsync();
+
+        var servicesButton = new Button { Text = "Services…", Width = 80 };
+        servicesButton.Click += (_, _) => _ = ShowProcessServicesAsync();
+
+        var snapshotButton = new Button { Text = "Snapshot", Width = 80 };
+        snapshotButton.Click += (_, _) => CompareProcessSnapshot();
+
+        var suspendUser = new Button { Text = "Suspend user…", Width = 105 };
+        suspendUser.Click += (_, _) => _ = SuspendUserAsync(true);
+
+        var resumeUser = new Button { Text = "Resume user…", Width = 105 };
+        resumeUser.Click += (_, _) => _ = SuspendUserAsync(false);
+
+        var priorityRules = new Button { Text = "Rules…", Width = 70 };
+        priorityRules.Click += (_, _) => EditPriorityRules();
+
+        var leaksButton = new Button { Text = "Leaks…", Width = 70 };
+        leaksButton.Click += (_, _) => ShowLeakReport();
+
         _processAutoRefresh.Text = "Auto refresh";
         _processAutoRefresh.AutoSize = true;
         _processAutoRefresh.Padding = new Padding(8, 7, 0, 0);
@@ -107,6 +258,7 @@ public sealed partial class ClientTab
         _processTree.Text = "Tree";
         _processTree.AutoSize = true;
         _processTree.Padding = new Padding(8, 7, 0, 0);
+        _processTree.Checked = true; // parent/child tree expanded by default
         _processTree.CheckedChanged += (_, _) => _ = RefreshProcessesAsync();
 
         _autoPriority.Text = "Auto-lower > 50 %";
@@ -140,7 +292,7 @@ public sealed partial class ClientTab
 
         toolbar.Controls.AddRange(new Control[]
         {
-            _processRefresh, _processFilter, kill, killTree, suspend, resume, runAs, modules, memory, limits, windowsButton, _processAutoRefresh, _processTree, _autoPriority, _watchdog
+            _processRefresh, _processFilter, kill, killTree, suspend, resume, runAs, modules, memory, limits, windowsButton, killByName, servicesButton, snapshotButton, suspendUser, resumeUser, priorityRules, leaksButton, _processAutoRefresh, _processTree, _autoPriority, _watchdog
         });
 
         _processGrid.Dock = DockStyle.Fill;
@@ -156,6 +308,8 @@ public sealed partial class ClientTab
         _processGrid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Name", FillWeight = 16 });
         _processGrid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "CPU %", FillWeight = 8 });
         _processGrid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Memory", FillWeight = 10 });
+        _processGrid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Private", FillWeight = 10 });
+        _processGrid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Paged", FillWeight = 10 });
         _processGrid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Company", FillWeight = 16 });
         _processGrid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Path", FillWeight = 22 });
         _processGrid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Window title", FillWeight = 14 });
@@ -202,7 +356,9 @@ public sealed partial class ClientTab
         processMenu.Items.Add("Threads…", null, (_, _) => _ = ShowThreadsAsync());
         processMenu.Items.Add("Signature…", null, (_, _) => _ = ShowSignatureAsync());
         processMenu.Items.Add("Owner…", null, (_, _) => _ = ShowOwnerAsync());
+        processMenu.Items.Add("Run as SYSTEM…", null, (_, _) => _ = RunAsSystemAsync());
         processMenu.Items.Add("CPU affinity…", null, (_, _) => _ = ShowAffinityAsync());
+        processMenu.Items.Add("Cache / workspace…", null, (_, _) => _ = ShowProcessWorkspaceAsync());
         processMenu.Items.Add("Network connections…", null, (_, _) => _ = ShowProcessConnectionsAsync());
         _processGrid.ContextMenuStrip = processMenu;
 
@@ -231,6 +387,14 @@ public sealed partial class ClientTab
         var applyPriority = new Button { Text = "Apply priority", Width = 180 };
         applyPriority.Click += (_, _) => ApplyPriority();
         priorityPanel.Controls.AddRange(new Control[] { _processPriority, applyPriority });
+
+        var ioPriority = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 180 };
+        ioPriority.Items.AddRange(new object[] { "VeryLow", "Low", "Normal", "High" });
+        ioPriority.SelectedIndex = 2;
+        var applyIo = new Button { Text = "Apply I/O priority", Width = 180 };
+        applyIo.Click += (_, _) => _ = ApplyIoPriorityAsync(ioPriority.SelectedItem?.ToString() ?? "Normal");
+        priorityPanel.Controls.Add(new Label { Text = "I/O priority", AutoSize = true });
+        priorityPanel.Controls.AddRange(new Control[] { ioPriority, applyIo });
 
         detailsPanel.Controls.Add(_processDetails);
         detailsPanel.Controls.Add(priorityPanel);
@@ -407,12 +571,15 @@ public sealed partial class ClientTab
         {
             var name = (depth == 0 ? "" : new string(' ', depth * 2) + "└ ")
                        + (_processFavorites.Contains(process.Name) ? "★ " : "")
+                       + (_leakSuspects.Contains(process.Pid) ? "⚠ " : "")
                        + process.Name;
             var index = _processGrid.Rows.Add(
                 process.Pid,
                 name,
                 process.CpuPercent.ToString("0.0"),
                 FormatSize(process.WorkingSetBytes),
+                FormatSize(process.PrivateBytes),
+                FormatSize(process.PagedBytes),
                 process.Company,
                 process.Path,
                 process.Title,
@@ -453,12 +620,52 @@ public sealed partial class ClientTab
                 {
                     history.RemoveAt(0);
                 }
+
+                if (!_processMemoryHistory.TryGetValue(process.Pid, out var memoryHistory))
+                {
+                    memoryHistory = new List<long>();
+                    _processMemoryHistory[process.Pid] = memoryHistory;
+                }
+
+                // Private bytes track committed memory (what actually leaks); fall back to the
+                // working set when the OS refuses the private counter (protected process).
+                memoryHistory.Add(process.PrivateBytes > 0 ? process.PrivateBytes : process.WorkingSetBytes);
+                if (memoryHistory.Count > 24)
+                {
+                    memoryHistory.RemoveAt(0);
+                }
+
+                if (!_processHandleHistory.TryGetValue(process.Pid, out var handleHistory))
+                {
+                    handleHistory = new List<int>();
+                    _processHandleHistory[process.Pid] = handleHistory;
+                }
+
+                handleHistory.Add(process.Handles);
+                if (handleHistory.Count > 24)
+                {
+                    handleHistory.RemoveAt(0);
+                }
             }
+
+            DetectMemoryLeaks();
 
             var alive = list.Processes.Select(process => process.Pid).ToHashSet();
             foreach (var pid in _processCpuHistory.Keys.Where(pid => !alive.Contains(pid)).ToArray())
             {
                 _processCpuHistory.Remove(pid);
+            }
+
+            foreach (var pid in _processMemoryHistory.Keys.Where(pid => !alive.Contains(pid)).ToArray())
+            {
+                _processMemoryHistory.Remove(pid);
+                _processHandleHistory.Remove(pid);
+                _leakReports.Remove(pid);
+            }
+
+            foreach (var pid in _priorityRuleDone.Where(pid => !alive.Contains(pid)).ToArray())
+            {
+                _priorityRuleDone.Remove(pid);
             }
 
             RenderProcesses(selectedPid ?? -1);
@@ -473,6 +680,7 @@ public sealed partial class ClientTab
             _cpuGraph.Invalidate();
             CheckResourceAlerts(list.Processes);
             ApplyAutoPriority(list.Processes);
+            ApplyPriorityRules(list.Processes);
         }
         catch (Exception exception)
         {
@@ -577,11 +785,23 @@ public sealed partial class ClientTab
         {
             var response = await RequestAsync(Commands.ProcessMemoryMap, new { pid = process.Pid }, 60);
             var regions = response.As<MemoryMapDto>()?.Regions ?? Array.Empty<MemoryRegionDto>();
+            static bool IsSuspicious(MemoryRegionDto region) =>
+                !region.Type.Contains("IMAGE", StringComparison.OrdinalIgnoreCase)
+                && region.Protect.Contains("EXEC", StringComparison.OrdinalIgnoreCase);
             long total = regions.Sum(region => region.Size);
+            var suspicious = regions.Count(IsSuspicious);
             using var dialog = new TextListForm(
-                $"Memory map - {process.Name} (PID {process.Pid}) - {FormatSize(total)}",
+                $"Memory map - {process.Name} (PID {process.Pid}) - {FormatSize(total)}"
+                + (suspicious > 0 ? $" - ⚠ {suspicious} executable non-image region(s)" : ""),
                 new[] { "Base", "Size", "State", "Type", "Protect" },
-                regions.Select(region => new[] { region.BaseAddress, FormatSize(region.Size), region.State, region.Type, region.Protect }).ToArray());
+                regions.Select(region => new[]
+                {
+                    (IsSuspicious(region) ? "⚠ " : "") + region.BaseAddress,
+                    FormatSize(region.Size),
+                    region.State,
+                    region.Type,
+                    region.Protect
+                }).ToArray());
             dialog.ShowDialog(FindForm());
         }
         catch (Exception exception)
@@ -609,6 +829,50 @@ public sealed partial class ClientTab
                 {
                     thread.Id.ToString(), thread.State, thread.WaitReason, thread.Priority, thread.CpuMs.ToString()
                 }).ToArray());
+            dialog.ShowDialog(FindForm());
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    /// <summary>Cache and workspace figures of the selected process: memory, handles, I/O and modules.</summary>
+    private async Task ShowProcessWorkspaceAsync()
+    {
+        var process = SelectedProcess();
+        if (process is null)
+        {
+            return;
+        }
+
+        var rows = new List<string[]>
+        {
+            new[] { "Working set", FormatSize(process.WorkingSetBytes), "physical memory in use" },
+            new[] { "Private bytes", FormatSize(process.PrivateBytes), "not shared with others" },
+            new[] { "Paged bytes", FormatSize(process.PagedBytes), "pagefile-backed (cache)" },
+            new[] { "Virtual size", FormatSize(process.VirtualBytes), "reserved address space" },
+            new[] { "Handles", process.Handles.ToString(), "" },
+            new[] { "Threads", process.Threads.ToString(), "" }
+        };
+
+        try
+        {
+            var ioResponse = await RequestAsync(Commands.AdminProcessIo, timeoutSeconds: 60);
+            if (ioResponse.As<ProcessIoListDto>()?.Processes.FirstOrDefault(entry => entry.Pid == process.Pid) is { } io)
+            {
+                rows.Add(new[] { "I/O read", FormatSize(io.ReadBytes), $"{io.ReadOperations} operation(s)" });
+                rows.Add(new[] { "I/O written", FormatSize(io.WriteBytes), $"{io.WriteOperations} operation(s)" });
+            }
+
+            var modulesResponse = await RequestAsync(Commands.ProcessModules, new { pid = process.Pid }, 60);
+            var modules = modulesResponse.As<ProcessModuleListDto>()?.Modules ?? Array.Empty<ProcessModuleDto>();
+            rows.Add(new[] { "Modules", modules.Length.ToString(), FormatSize(modules.Sum(module => module.Size)) });
+
+            using var dialog = new TextListForm(
+                $"Cache / workspace - {process.Name} (PID {process.Pid})",
+                new[] { "Metric", "Value", "Detail" },
+                rows.ToArray());
             dialog.ShowDialog(FindForm());
         }
         catch (Exception exception)
@@ -703,6 +967,32 @@ public sealed partial class ClientTab
                     }
                 });
             dialog.ShowDialog(FindForm());
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private async Task RunAsSystemAsync()
+    {
+        var process = SelectedProcess();
+        var program = PromptForm.Show(FindForm(), "Run as SYSTEM", "Program:", process?.Path ?? "");
+        if (string.IsNullOrWhiteSpace(program))
+        {
+            return;
+        }
+
+        var arguments = PromptForm.Show(FindForm(), "Run as SYSTEM", "Arguments:", "");
+        if (arguments is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await RequestAsync(Commands.AdminRunAsSystem, new { path = program.Trim(), arguments }, 60);
+            _processDetails.Text = $"Started {program.Trim()} as SYSTEM.";
         }
         catch (Exception exception)
         {
@@ -848,6 +1138,7 @@ public sealed partial class ClientTab
             var startResponse = await RequestAsync(Commands.AdminStartProcess, new { path = _watchdogPath, arguments = "" }, 30);
             var started = startResponse.As<ProcessRunDto>();
             _processDetails.Text = $"Watchdog restarted {_watchdogName} (PID {started?.Pid}).";
+            WatchdogAlert?.Invoke($"{_watchdogName} disappeared - restarted (PID {started?.Pid}).");
             AuditLog.Write("watchdog.restart", $"{_watchdogName} {_watchdogPath}");
         }
         catch
@@ -997,8 +1288,216 @@ public sealed partial class ClientTab
         }
     }
 
-    private async void ToggleSelectedProcess(bool suspend)
+    /// <summary>
+    /// Flags processes whose committed memory grows steadily (least-squares trend with a
+    /// good fit) or whose handle count keeps climbing - both typical leak signatures.
+    /// </summary>
+    private void DetectMemoryLeaks()
     {
+        _leakSuspects.Clear();
+        _leakReports.Clear();
+        var names = _processEntries.ToDictionary(process => process.Pid, process => process.Name);
+        foreach (var (pid, history) in _processMemoryHistory)
+        {
+            if (history.Count < 8 || history.All(value => value == 0))
+            {
+                continue;
+            }
+
+            var first = history[0];
+            var last = history[^1];
+            var netGrowth = last - first;
+            var (slope, r2) = LeakTrend.Linear(history);
+            var handleGrowth = _processHandleHistory.TryGetValue(pid, out var handles) && handles.Count >= 8
+                ? handles[^1] - handles[0]
+                : 0;
+
+            var memoryLeak = netGrowth >= 16L * 1024 * 1024 && slope > 0 && r2 >= 0.6;
+            var handleLeak = handleGrowth >= 150;
+            if (!memoryLeak && !handleLeak)
+            {
+                continue;
+            }
+
+            _leakSuspects.Add(pid);
+            _leakReports[pid] = new LeakReport(
+                pid,
+                names.TryGetValue(pid, out var name) ? name : $"PID {pid}",
+                history.Count,
+                first,
+                last,
+                slope,
+                r2,
+                handleGrowth);
+        }
+    }
+
+    private void ShowLeakReport()
+    {
+        if (_leakReports.Count == 0)
+        {
+            MessageBox.Show(
+                FindForm(),
+                "No leak suspect yet.\n\nThe detector needs at least 8 refreshes with auto refresh enabled for a process.\n"
+                + "A process is flagged when its private memory keeps growing (trend ≥ 16 MB with a good fit)\n"
+                + "or when its handle count climbs by 150+.",
+                "Memory leaks",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+            return;
+        }
+
+        var form = new Form
+        {
+            Text = "Memory leak suspects",
+            Width = 720,
+            Height = 380,
+            StartPosition = FormStartPosition.CenterParent
+        };
+        var list = new ListView
+        {
+            Dock = DockStyle.Fill,
+            View = View.Details,
+            FullRowSelect = true
+        };
+        list.Columns.Add("PID", 60);
+        list.Columns.Add("Process", 160);
+        list.Columns.Add("Samples", 70);
+        list.Columns.Add("Growth", 100);
+        list.Columns.Add("Per refresh", 100);
+        list.Columns.Add("Fit R²", 70);
+        list.Columns.Add("Handles Δ", 80);
+        foreach (var report in _leakReports.Values.OrderByDescending(entry => entry.SlopePerSample))
+        {
+            var item = new ListViewItem(new[]
+            {
+                report.Pid.ToString(),
+                report.Name,
+                report.Samples.ToString(),
+                FormatSize(report.LastBytes - report.FirstBytes),
+                FormatSize((long)Math.Max(0, report.SlopePerSample)),
+                report.R2.ToString("0.00"),
+                report.HandleGrowth.ToString("+0;-0;0")
+            });
+            list.Items.Add(item);
+        }
+
+        var buttons = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 36, FlowDirection = FlowDirection.RightToLeft };
+        var close = new Button { Text = "Close", Width = 80, DialogResult = DialogResult.OK };
+        var copy = new Button { Text = "Copy", Width = 80 };
+        copy.Click += (_, _) =>
+        {
+            var text = string.Join(Environment.NewLine, _leakReports.Values.Select(report =>
+                $"{report.Pid}\t{report.Name}\t{report.Samples}\t{report.LastBytes - report.FirstBytes}\t{report.HandleGrowth}"));
+            if (text.Length > 0)
+            {
+                ClipboardHelper.SetText("PID\tProcess\tSamples\tGrowth\tHandles\n" + text);
+            }
+        };
+        buttons.Controls.Add(close);
+        buttons.Controls.Add(copy);
+        form.Controls.Add(list);
+        form.Controls.Add(buttons);
+        form.ShowDialog(FindForm());
+    }
+
+    private async Task KillProcessesByNameAsync()
+    {
+        var name = PromptForm.Show(FindForm(), "Kill by name", "Process name:", _processFilter.Text.Trim());
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return;
+        }
+
+        var matches = _processEntries
+            .Where(process => process.Name.Equals(name.Trim(), StringComparison.OrdinalIgnoreCase))
+            .ToArray();
+        if (matches.Length == 0)
+        {
+            _processDetails.Text = $"No process named '{name.Trim()}'.";
+            return;
+        }
+
+        if (MessageBox.Show(
+                FindForm(),
+                $"End {matches.Length} process(es) named '{name.Trim()}'?\n\nPIDs: {string.Join(", ", matches.Select(match => match.Pid))}",
+                "Confirm",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        var errors = new List<string>();
+        foreach (var process in matches)
+        {
+            try
+            {
+                await RequestAsync(Commands.ProcessKill, new { pid = process.Pid, tree = false });
+            }
+            catch (Exception exception)
+            {
+                errors.Add($"PID {process.Pid}: {exception.Message}");
+            }
+        }
+
+        await RefreshProcessesAsync();
+        if (errors.Count > 0)
+        {
+            ShowError(new InvalidOperationException(string.Join(Environment.NewLine, errors)));
+        }
+    }
+
+    private async Task ShowProcessServicesAsync()
+    {
+        var process = SelectedProcess();
+        if (process is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var response = await RequestAsync(Commands.ServicesList, timeoutSeconds: 60);
+            var services = response.As<ServiceListDto>()?.Services ?? Array.Empty<ServiceEntryDto>();
+            var matching = services.Where(service => service.ProcessId == process.Pid).ToArray();
+            using var dialog = new TextListForm(
+                $"Services of {process.Name} ({process.Pid})",
+                new[] { "Service", "Display name", "Status", "Startup" },
+                matching.Select(service => new[] { service.Name, service.DisplayName, service.Status, service.StartupType }).ToArray());
+            dialog.ShowDialog(FindForm());
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    /// <summary>First click stores the current process list, second click shows what started or exited.</summary>
+    private void CompareProcessSnapshot()
+    {
+        var current = _processEntries.ToDictionary(process => process.Pid, process => process.Name);
+        if (_processSnapshot is null)
+        {
+            _processSnapshot = current;
+            _processDetails.Text = $"Snapshot taken ({current.Count} processes). Click Snapshot again to compare.";
+            return;
+        }
+
+        var previous = _processSnapshot;
+        _processSnapshot = null;
+        var rows = current.Where(pair => !previous.ContainsKey(pair.Key))
+            .Select(pair => new[] { "started", pair.Value, pair.Key.ToString() })
+            .Concat(previous.Where(pair => !current.ContainsKey(pair.Key))
+                .Select(pair => new[] { "exited", pair.Value, pair.Key.ToString() }))
+            .OrderBy(row => row[0])
+            .ThenBy(row => row[1], StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        using var dialog = new TextListForm($"Process changes ({rows.Length})", new[] { "Change", "Process", "PID" }, rows);
+        dialog.ShowDialog(FindForm());
+    }
+
+    private async void ToggleSelectedProcess(bool suspend)    {
         var process = SelectedProcess();
         if (process is null)
         {
@@ -1039,6 +1538,58 @@ public sealed partial class ClientTab
         {
             await RequestAsync(Commands.ProcessPriority, new { pid = process.Pid, priority });
             _processDetails.Text += Environment.NewLine + $"Priority set to {priority}.";
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private async Task SuspendUserAsync(bool suspend)
+    {
+        var user = PromptForm.Show(
+            FindForm(),
+            suspend ? "Suspend a user's processes" : "Resume a user's processes",
+            "User name (e.g. alice or DOMAIN\\alice):",
+            Environment.UserName);
+        if (string.IsNullOrWhiteSpace(user))
+        {
+            return;
+        }
+
+        if (suspend && MessageBox.Show(
+                FindForm(),
+                $"Suspend every process of '{user.Trim()}'?\n\nThat user's session freezes until you use Resume user.",
+                "Suspend user",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        try
+        {
+            var response = await RequestAsync(Commands.ProcessSuspendUser, new { user = user.Trim(), suspend }, 120);
+            var result = response.As<AdminShellResultDto>();
+            MessageBox.Show(FindForm(), result?.Output ?? "Done.", "Suspend user", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    private async Task ApplyIoPriorityAsync(string priority)    {
+        var process = SelectedProcess();
+        if (process is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await RequestAsync(Commands.ProcessIoPriority, new { pid = process.Pid, priority }, 15);
+            _processDetails.Text += Environment.NewLine + $"I/O priority set to {priority}.";
         }
         catch (Exception exception)
         {

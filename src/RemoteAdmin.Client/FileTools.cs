@@ -3,6 +3,8 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using RemoteAdmin.Shared;
 
+using System.Drawing.Imaging;
+
 namespace RemoteAdmin.Client;
 
 /// <summary>File system operations exposed to the dashboard.</summary>
@@ -26,8 +28,48 @@ internal static class FileTools
         })
         .ToArray();
 
+    /// <summary>
+    /// Splits "C:\dir\archive.zip\inner\file" into the archive path and the entry prefix,
+    /// so a zip can be browsed like a read-only folder. Returns false for normal paths.
+    /// </summary>
+    public static bool TrySplitArchivePath(string path, out string archivePath, out string entryPrefix)
+    {
+        archivePath = "";
+        entryPrefix = "";
+        var index = path.IndexOf(".zip", StringComparison.OrdinalIgnoreCase);
+        while (index >= 0)
+        {
+            var after = index + 4;
+            if ((after == path.Length || path[after] is '\\' or '/') && File.Exists(path[..after]))
+            {
+                archivePath = path[..after];
+                entryPrefix = after >= path.Length
+                    ? ""
+                    : path[(after + 1)..].Replace('/', '\\').Trim('\\');
+                return true;
+            }
+
+            index = path.IndexOf(".zip", index + 1, StringComparison.OrdinalIgnoreCase);
+        }
+
+        return false;
+    }
+
+    /// <summary>Finds an entry by its slash-separated name (case-insensitive).</summary>
+    public static ZipArchiveEntry? FindArchiveEntry(ZipArchive archive, string entryName)
+    {
+        var name = entryName.Replace('\\', '/').Trim('/');
+        return archive.Entries.FirstOrDefault(candidate =>
+            candidate.FullName.TrimEnd('/').Equals(name, StringComparison.OrdinalIgnoreCase));
+    }
+
     public static FileListDto List(string path)
     {
+        if (TrySplitArchivePath(path, out var archivePath, out var entryPrefix))
+        {
+            return ListArchive(archivePath, entryPrefix);
+        }
+
         var directory = new DirectoryInfo(path);
         if (!directory.Exists)
         {
@@ -61,6 +103,49 @@ internal static class FileTools
 
         return new FileListDto(
             directory.FullName,
+            entries.OrderByDescending(entry => entry.IsDirectory)
+                .ThenBy(entry => entry.Name, StringComparer.OrdinalIgnoreCase)
+                .ToArray());
+    }
+
+    /// <summary>Lists the entries of a zip under one prefix as virtual folders and files.</summary>
+    private static FileListDto ListArchive(string archivePath, string entryPrefix)
+    {
+        using var archive = ZipFile.OpenRead(archivePath);
+        var prefix = entryPrefix.Length == 0 ? "" : entryPrefix.Replace('\\', '/').Trim('/') + "/";
+        var entries = new List<FileEntryDto>();
+        var folders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var entry in archive.Entries)
+        {
+            var name = entry.FullName.Replace('\\', '/');
+            if (!name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var rest = name[prefix.Length..].Trim('/');
+            if (rest.Length == 0)
+            {
+                continue;
+            }
+
+            var slash = rest.IndexOf('/');
+            if (slash >= 0)
+            {
+                var folder = rest[..slash];
+                if (folder.Length > 0 && folders.Add(folder))
+                {
+                    entries.Add(new FileEntryDto(folder, true, 0, DateTimeOffset.MinValue, ""));
+                }
+            }
+            else if (!name.EndsWith('/'))
+            {
+                entries.Add(new FileEntryDto(rest, false, entry.Length, entry.LastWriteTime, ""));
+            }
+        }
+
+        return new FileListDto(
+            entryPrefix.Length == 0 ? archivePath : archivePath + "\\" + entryPrefix,
             entries.OrderByDescending(entry => entry.IsDirectory)
                 .ThenBy(entry => entry.Name, StringComparer.OrdinalIgnoreCase)
                 .ToArray());
@@ -197,6 +282,363 @@ internal static class FileTools
         }
 
         return new GrepResultDto(matches.ToArray(), false);
+    }
+
+    /// <summary>Lists the entries of a remote .zip archive without extracting it.</summary>
+    public static ZipEntryListDto ZipEntries(string path)
+    {
+        using var archive = ZipFile.OpenRead(path);
+        return new ZipEntryListDto(
+            path,
+            archive.Entries
+                .OrderBy(entry => entry.FullName, StringComparer.OrdinalIgnoreCase)
+                .Select(entry => new ZipEntryDto(
+                    entry.FullName,
+                    entry.Length,
+                    entry.CompressedLength,
+                    entry.LastWriteTime.ToString("yyyy-MM-dd HH:mm")))
+                .ToArray());
+    }
+
+    /// <summary>Finds files containing a binary signature (hex, e.g. "50 4B 03 04").</summary>
+    public static FileSearchDto SignatureSearch(string path, string signatureText, int maxResults)
+    {
+        var root = new DirectoryInfo(path);
+        if (!root.Exists)
+        {
+            throw new DirectoryNotFoundException($"Directory not found: {path}");
+        }
+
+        var cleaned = new string(signatureText.Where(Uri.IsHexDigit).ToArray());
+        if (cleaned.Length == 0 || cleaned.Length % 2 != 0)
+        {
+            throw new ArgumentException("The signature must be an even number of hex digits (e.g. 504B0304).");
+        }
+
+        var signature = Convert.FromHexString(cleaned);
+        maxResults = Math.Clamp(maxResults, 1, 1000);
+        var results = new List<SearchEntryDto>();
+        var options = new EnumerationOptions
+        {
+            IgnoreInaccessible = true,
+            RecurseSubdirectories = true,
+            AttributesToSkip = FileAttributes.System
+        };
+        foreach (var file in root.EnumerateFiles("*", options))
+        {
+            try
+            {
+                if (!ContainsSignature(file.FullName, signature))
+                {
+                    continue;
+                }
+
+                results.Add(new SearchEntryDto(file.FullName, false, file.Length, file.LastWriteTimeUtc));
+                if (results.Count >= maxResults)
+                {
+                    break;
+                }
+            }
+            catch
+            {
+                // Unreadable file.
+            }
+        }
+
+        return new FileSearchDto(path, signatureText, results.ToArray());
+    }
+
+    private static bool ContainsSignature(string path, byte[] signature)
+    {
+        using var stream = File.OpenRead(path);
+        var buffer = new byte[64 * 1024];
+        var overlap = signature.Length - 1;
+        var carried = 0;
+        while (true)
+        {
+            var read = stream.Read(buffer, carried, buffer.Length - carried);
+            if (read <= 0)
+            {
+                return false;
+            }
+
+            var available = carried + read;
+            if (buffer.AsSpan(0, available).IndexOf(signature) >= 0)
+            {
+                return true;
+            }
+
+            if (overlap > 0 && available > overlap)
+            {
+                Array.Copy(buffer, available - overlap, buffer, 0, overlap);
+                carried = overlap;
+            }
+            else
+            {
+                carried = 0;
+            }
+        }
+    }
+
+    /// <summary>Re-encodes images to another format (same folder, "-converted" suffix when the name would not change).</summary>
+    public static ImageConvertResultDto ConvertImages(ImageConvertRequest request)
+    {
+        var normalized = request.Format.Trim().ToUpperInvariant();
+        var format = normalized switch
+        {
+            "PNG" => ImageFormat.Png,
+            "BMP" => ImageFormat.Bmp,
+            "GIF" => ImageFormat.Gif,
+            "JPEG" or "JPG" => ImageFormat.Jpeg,
+            _ => throw new ArgumentException($"Unsupported format '{request.Format}'")
+        };
+        var extension = normalized is "JPEG" or "JPG" ? ".jpg" : "." + normalized.ToLowerInvariant();
+        var outputs = new List<string>();
+        var errors = new List<string>();
+        foreach (var path in request.Paths)
+        {
+            try
+            {
+                using var image = Image.FromFile(path);
+                var target = Path.ChangeExtension(path, extension);
+                if (string.Equals(target, path, StringComparison.OrdinalIgnoreCase))
+                {
+                    target = Path.Combine(
+                        Path.GetDirectoryName(path) ?? ".",
+                        Path.GetFileNameWithoutExtension(path) + "-converted" + extension);
+                }
+
+                if (format == ImageFormat.Jpeg)
+                {
+                    using var parameters = new EncoderParameters(1);
+                    parameters.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)Math.Clamp(request.Quality, 10, 100));
+                    var codec = ImageCodecInfo.GetImageEncoders().First(candidate => candidate.FormatID == ImageFormat.Jpeg.Guid);
+                    image.Save(target, codec, parameters);
+                }
+                else
+                {
+                    image.Save(target, format);
+                }
+
+                outputs.Add(target);
+            }
+            catch (Exception exception)
+            {
+                errors.Add($"{Path.GetFileName(path)}: {exception.Message}");
+            }
+        }
+
+        return new ImageConvertResultDto(outputs.Count, outputs.ToArray(), errors.ToArray());
+    }
+
+    /// <summary>EXIF, PE version and PDF metadata of one file (best effort per type).</summary>
+    public static FileMetadataDto Metadata(string path)
+    {
+        var info = new FileInfo(path);
+        if (!info.Exists)
+        {
+            throw new FileNotFoundException($"File not found: {path}");
+        }
+
+        var fields = new List<MetadataFieldDto>
+        {
+            new("Size", info.Length.ToString()),
+            new("Modified", info.LastWriteTime.ToString("yyyy-MM-dd HH:mm:ss")),
+            new("Attributes", info.Attributes.ToString())
+        };
+        void Add(string name, string? value)
+        {
+            if (!string.IsNullOrWhiteSpace(value))
+            {
+                fields.Add(new MetadataFieldDto(name, value));
+            }
+        }
+
+        var extension = info.Extension.ToLowerInvariant();
+        if (extension is ".exe" or ".dll")
+        {
+            try
+            {
+                var version = System.Diagnostics.FileVersionInfo.GetVersionInfo(path);
+                Add("Product", version.ProductName);
+                Add("Description", version.FileDescription);
+                Add("Company", version.CompanyName);
+                Add("File version", version.FileVersion);
+                Add("Product version", version.ProductVersion);
+            }
+            catch
+            {
+                // No version resource.
+            }
+        }
+        else if (extension is ".png" or ".jpg" or ".jpeg" or ".gif" or ".bmp")
+        {
+            try
+            {
+                using var image = Image.FromFile(path);
+                fields.Add(new MetadataFieldDto("Dimensions", $"{image.Width}x{image.Height}"));
+                foreach (var property in image.PropertyItems.Take(200))
+                {
+                    var value = property.Type == 2 && property.Value is { } bytes
+                        ? System.Text.Encoding.ASCII.GetString(bytes).TrimEnd('\0')
+                        : $"{property.Len} bytes";
+                    Add($"EXIF 0x{property.Id:X4}", value);
+                }
+            }
+            catch
+            {
+                // Not a decodable image.
+            }
+        }
+        else if (extension is ".pdf" or ".txt" or ".xml" or ".json")
+        {
+            try
+            {
+                using var stream = File.OpenRead(path);
+                var buffer = new byte[Math.Min(64 * 1024, (int)Math.Min(stream.Length, int.MaxValue))];
+                var read = stream.Read(buffer, 0, buffer.Length);
+                var text = System.Text.Encoding.UTF8.GetString(buffer, 0, read);
+                foreach (var name in new[] { "Title", "Author", "Creator", "Producer", "CreationDate" })
+                {
+                    var match = System.Text.RegularExpressions.Regex.Match(text, $"/{name}\\s*\\((.*?)\\)");
+                    if (match.Success)
+                    {
+                        Add("PDF " + name, match.Groups[1].Value);
+                    }
+                }
+            }
+            catch
+            {
+                // Unreadable header.
+            }
+        }
+
+        return new FileMetadataDto(path, fields.ToArray());
+    }
+
+    /// <summary>Groups files with identical content (size pre-filter, then SHA-256).</summary>
+    public static DuplicateListDto Duplicates(string path)
+    {
+        var root = new DirectoryInfo(path);
+        if (!root.Exists)
+        {
+            throw new DirectoryNotFoundException($"Directory not found: {path}");
+        }
+
+        var options = new EnumerationOptions
+        {
+            IgnoreInaccessible = true,
+            RecurseSubdirectories = true,
+            AttributesToSkip = FileAttributes.System
+        };
+        var bySize = new Dictionary<long, List<FileInfo>>();
+        foreach (var file in root.EnumerateFiles("*", options))
+        {
+            try
+            {
+                if (file.Length == 0)
+                {
+                    continue;
+                }
+
+                if (!bySize.TryGetValue(file.Length, out var list))
+                {
+                    list = new List<FileInfo>();
+                    bySize[file.Length] = list;
+                }
+
+                list.Add(file);
+            }
+            catch
+            {
+                // Inaccessible file.
+            }
+        }
+
+        var groups = new List<DuplicateGroupDto>();
+        long wasted = 0;
+        foreach (var (size, files) in bySize.Where(pair => pair.Value.Count > 1).OrderByDescending(pair => pair.Key))
+        {
+            var byHash = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var file in files)
+            {
+                try
+                {
+                    using var stream = file.OpenRead();
+                    var hash = Convert.ToHexString(SHA256.HashData(stream));
+                    if (!byHash.TryGetValue(hash, out var paths))
+                    {
+                        paths = new List<string>();
+                        byHash[hash] = paths;
+                    }
+
+                    paths.Add(file.FullName);
+                }
+                catch
+                {
+                    // Unreadable file.
+                }
+            }
+
+            foreach (var (hash, paths) in byHash.Where(pair => pair.Value.Count > 1))
+            {
+                groups.Add(new DuplicateGroupDto(hash, size, paths.ToArray()));
+                wasted += size * (paths.Count - 1);
+            }
+        }
+
+        return new DuplicateListDto(groups.ToArray(), wasted);
+    }
+
+    /// <summary>Byte-by-byte comparison of two files with a hex dump of the first difference.</summary>
+    public static BinaryCompareDto Compare(string path, string otherPath)
+    {
+        using var left = File.OpenRead(path);
+        using var right = File.OpenRead(otherPath);
+        var leftBuffer = new byte[64 * 1024];
+        var rightBuffer = new byte[64 * 1024];
+        long position = 0;
+        while (true)
+        {
+            var leftRead = left.Read(leftBuffer, 0, leftBuffer.Length);
+            var rightRead = right.Read(rightBuffer, 0, rightBuffer.Length);
+            var common = Math.Min(leftRead, rightRead);
+            for (var index = 0; index < common; index++)
+            {
+                if (leftBuffer[index] != rightBuffer[index])
+                {
+                    return new BinaryCompareDto(
+                        false,
+                        position + index,
+                        Math.Max(left.Length, right.Length),
+                        HexDump(leftBuffer, index, 32),
+                        HexDump(rightBuffer, index, 32));
+                }
+            }
+
+            if (leftRead != rightRead)
+            {
+                return new BinaryCompareDto(
+                    false,
+                    position + common,
+                    Math.Max(left.Length, right.Length),
+                    HexDump(leftBuffer, common, 32),
+                    HexDump(rightBuffer, common, 32));
+            }
+
+            if (leftRead == 0)
+            {
+                return new BinaryCompareDto(true, -1, left.Length, "", "");
+            }
+
+            position += leftRead;
+        }
+    }
+
+    private static string HexDump(byte[] buffer, int offset, int count)
+    {
+        var end = Math.Min(buffer.Length, offset + count);
+        return end <= offset ? "" : string.Join(" ", buffer[offset..end].Select(value => value.ToString("X2")));
     }
 
     public static void Extract(string path, string destination)    {
@@ -561,7 +1003,7 @@ internal static class FileTools
         }
     }
 
-    public static void Copy(string source, string destination, bool overwrite)
+    public static void Copy(string source, string destination, bool overwrite, bool preserveMetadata = false)
     {
         if (Directory.Exists(source))
         {
@@ -570,6 +1012,21 @@ internal static class FileTools
         else if (File.Exists(source))
         {
             File.Copy(source, destination, overwrite);
+            if (preserveMetadata)
+            {
+                try
+                {
+                    var sourceInfo = new FileInfo(source);
+                    var destinationInfo = new FileInfo(destination);
+                    destinationInfo.SetAccessControl(sourceInfo.GetAccessControl());
+                    File.SetCreationTimeUtc(destination, File.GetCreationTimeUtc(source));
+                    File.SetLastWriteTimeUtc(destination, File.GetLastWriteTimeUtc(source));
+                }
+                catch
+                {
+                    // Metadata copy is best effort (the destination format may not support ACLs).
+                }
+            }
         }
         else
         {
@@ -591,7 +1048,7 @@ internal static class FileTools
         }
     }
 
-    public static FileSearchDto Search(string path, string pattern, int maxResults)
+    public static FileSearchDto Search(string path, string pattern, int maxResults, long minSize = 0, int modifiedWithinDays = 0, string attributes = "")
     {
         var root = new DirectoryInfo(path);
         if (!root.Exists)
@@ -601,6 +1058,12 @@ internal static class FileTools
 
         pattern = string.IsNullOrWhiteSpace(pattern) ? "*" : pattern.Trim();
         maxResults = Math.Clamp(maxResults, 1, 5000);
+        var modifiedSince = modifiedWithinDays > 0
+            ? DateTime.UtcNow.AddDays(-modifiedWithinDays)
+            : (DateTime?)null;
+        var wantedAttributes = attributes
+            .Split(new[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries)
+            .ToArray();
         var results = new List<SearchEntryDto>();
         var options = new EnumerationOptions
         {
@@ -620,6 +1083,17 @@ internal static class FileTools
                 {
                     try
                     {
+                        if (file.Length < minSize || (modifiedSince is { } since && file.LastWriteTimeUtc < since))
+                        {
+                            continue;
+                        }
+
+                        if (wantedAttributes.Length > 0
+                            && !wantedAttributes.All(wanted => file.Attributes.ToString().Contains(wanted, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            continue;
+                        }
+
                         results.Add(new SearchEntryDto(file.FullName, false, file.Length, file.LastWriteTimeUtc));
                     }
                     catch
@@ -661,6 +1135,11 @@ internal static class FileTools
 
     public static FilePropertiesDto Properties(string path)
     {
+        if (TrySplitArchivePath(path, out var archivePath, out var entryPrefix) && entryPrefix.Length > 0)
+        {
+            return ArchiveProperties(archivePath, entryPrefix);
+        }
+
         if (Directory.Exists(path))
         {
             var directory = new DirectoryInfo(path);
@@ -684,6 +1163,11 @@ internal static class FileTools
 
     public static TextFileDto ReadText(string path, int maxBytes, long offset)
     {
+        if (TrySplitArchivePath(path, out var archivePath, out var entryPrefix) && entryPrefix.Length > 0)
+        {
+            return ReadArchiveText(archivePath, entryPrefix, maxBytes, offset);
+        }
+
         var file = new FileInfo(path);
         if (!file.Exists)
         {
@@ -732,6 +1216,70 @@ internal static class FileTools
         }
 
         return new TextFileDto(file.FullName, file.Length, offset + buffer.Length < file.Length, isBinary, text);
+    }
+
+    private static FilePropertiesDto ArchiveProperties(string archivePath, string entryPrefix)
+    {
+        using var archive = ZipFile.OpenRead(archivePath);
+        var name = entryPrefix.Replace('\\', '/').Trim('/');
+        if (name.Length == 0)
+        {
+            var info = new FileInfo(archivePath);
+            return new FilePropertiesDto(info.Name, archivePath, true, 0, info.CreationTimeUtc, info.LastWriteTimeUtc, info.LastAccessTimeUtc, "Archive");
+        }
+
+        if (FindArchiveEntry(archive, name) is { } entry)
+        {
+            // Directory entries end with a slash: report them as folders, not empty files.
+            var isDirectory = entry.FullName.EndsWith('/');
+            return new FilePropertiesDto(
+                Path.GetFileName(entry.FullName.TrimEnd('/')),
+                archivePath + "\\" + entry.FullName.Replace('/', '\\').TrimEnd('\\'),
+                isDirectory,
+                isDirectory ? 0 : entry.Length,
+                entry.LastWriteTime,
+                entry.LastWriteTime,
+                entry.LastWriteTime,
+                isDirectory ? "Archive folder" : "Archive entry");
+        }
+
+        var hasChildren = archive.Entries.Any(candidate =>
+            candidate.FullName.StartsWith(name + "/", StringComparison.OrdinalIgnoreCase));
+        if (hasChildren)
+        {
+            return new FilePropertiesDto(
+                Path.GetFileName(name),
+                archivePath + "\\" + name.Replace('/', '\\'),
+                true,
+                0,
+                DateTimeOffset.MinValue,
+                DateTimeOffset.MinValue,
+                DateTimeOffset.MinValue,
+                "Archive folder");
+        }
+
+        throw new FileNotFoundException($"Archive entry not found: '{entryPrefix}' in {archivePath}");
+    }
+
+    private static TextFileDto ReadArchiveText(string archivePath, string entryPrefix, int maxBytes, long offset)
+    {
+        using var archive = ZipFile.OpenRead(archivePath);
+        var entry = FindArchiveEntry(archive, entryPrefix)
+                    ?? throw new FileNotFoundException($"Archive entry not found: '{entryPrefix}' in {archivePath}");
+        using var stream = entry.Open();
+        using var memory = new MemoryStream();
+        stream.CopyTo(memory);
+        var bytes = memory.ToArray();
+        maxBytes = Math.Clamp(maxBytes <= 0 ? 2 * 1024 * 1024 : maxBytes, 1024, 16 * 1024 * 1024);
+        offset = Math.Clamp(offset, 0, bytes.Length);
+        var length = Math.Min(maxBytes, bytes.Length - (int)offset);
+        var buffer = bytes.AsSpan((int)offset, length).ToArray();
+        return new TextFileDto(
+            archivePath + "\\" + entry.FullName.Replace('/', '\\'),
+            bytes.Length,
+            offset + length < bytes.Length,
+            buffer.AsSpan().IndexOf((byte)0) >= 0,
+            System.Text.Encoding.UTF8.GetString(buffer));
     }
 
     public static void WriteText(string path, string text)

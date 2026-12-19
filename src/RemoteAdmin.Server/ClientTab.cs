@@ -7,6 +7,13 @@ namespace RemoteAdmin.Server;
 public sealed partial class ClientTab : UserControl
 {
     private readonly AgentConnection _connection;
+
+    /// <summary>Other connected agents (cross-mount), provided by the main window.</summary>
+    public static Func<IEnumerable<AgentConnection>>? PeersProvider { get; set; }
+
+    /// <summary>The agent connection this tab administrates.</summary>
+    public AgentConnection Connection => _connection;
+
     private readonly TabControl _tabs = new() { Dock = DockStyle.Fill };
     private readonly Label _connectionStatus = new();
     private readonly Button _disconnectButton = new();
@@ -15,10 +22,24 @@ public sealed partial class ClientTab : UserControl
     private readonly Button _globalSearchFind = new();
     private readonly Label _globalSearchStatus = new();
     private readonly Panel _trafficGraph = new() { Dock = DockStyle.Right, Width = 140 };
+    private readonly ProgressBar _busyBar = new() { Style = ProgressBarStyle.Marquee, Dock = DockStyle.Right, Width = 110, Visible = false };
+    private readonly System.Windows.Forms.Timer _busyTimer = new() { Interval = 200 };
+    private int _pendingRequests;
+    private long _busySince;
     private readonly List<long> _trafficHistory = new();
     private long _lastTrafficSample;    private readonly System.Windows.Forms.Timer _latencyTimer = new() { Interval = 5000 };
     private bool _latencyBusy;
     private bool _cleanedUp;
+    private TabPage? _filesPage;
+
+    /// <summary>Raised on the UI thread when a file transfer finishes (the main window notifies the operator).</summary>
+    public event Action<string>? TransferCompleted;
+
+    /// <summary>Raised on the UI thread when the watchdog notices a critical process disappeared.</summary>
+    public event Action<string>? WatchdogAlert;
+
+    /// <summary>Raised on the UI thread with the latest round-trip time in milliseconds.</summary>
+    public event Action<int>? LatencyMeasured;
 
     public ClientTab(AgentConnection connection)
     {
@@ -45,20 +66,33 @@ public sealed partial class ClientTab : UserControl
         var statsButton = new Button { Text = "Stats", AutoSize = true };
         statsButton.Click += (_, _) => ShowChannelStats();
 
+        var commandLogButton = new Button { Text = "Commands", AutoSize = true };
+        commandLogButton.Click += (_, _) => ShowCommandLog();
+
+        var tourButton = new Button { Text = "Tour", AutoSize = true };
+        tourButton.Click += (_, _) => StartTour();
+
         var bottomButtons = new FlowLayoutPanel
         {
             Dock = DockStyle.Right,
-            Width = 260,
+            Width = 410,
             FlowDirection = FlowDirection.LeftToRight,
             WrapContents = false
         };
         bottomButtons.Controls.Add(statsButton);
+        bottomButtons.Controls.Add(commandLogButton);
+        bottomButtons.Controls.Add(tourButton);
         bottomButtons.Controls.Add(_disconnectButton);
         bottomButtons.Controls.Add(_closeTabButton);
 
         bottomBar.Controls.Add(_connectionStatus);
         bottomBar.Controls.Add(bottomButtons);
+        bottomBar.Controls.Add(_busyBar);
         bottomBar.Controls.Add(_trafficGraph);
+
+        // Indeterminate progress bar shown while a long agent request is running.
+        _busyTimer.Tick += (_, _) =>
+            _busyBar.Visible = _pendingRequests > 0 && Environment.TickCount64 - _busySince >= 500;
 
         _trafficGraph.Paint += (_, eventArgs) =>
         {
@@ -85,7 +119,8 @@ public sealed partial class ClientTab : UserControl
         };
 
         _tabs.TabPages.Add(CreateDesktopTab());
-        _tabs.TabPages.Add(CreateFilesTab());
+        _filesPage = CreateFilesTab();
+        _tabs.TabPages.Add(_filesPage);
         _tabs.TabPages.Add(CreateProcessesTab());
         _tabs.TabPages.Add(CreateServicesTab());
         _tabs.TabPages.Add(CreateStartupTab());
@@ -127,6 +162,23 @@ public sealed partial class ClientTab : UserControl
         Disposed += (_, _) => Cleanup();
         Theme.Apply(this);
         Localization.Translate(this);
+        if (UiSettings.Touch)
+        {
+            UiSettings.ApplyTouch(this);
+        }
+    }
+
+    /// <summary>Selects a dashboard tab by title (guided tour); unknown names are ignored.</summary>
+    public void ShowSection(string title)
+    {
+        foreach (TabPage page in _tabs.TabPages)
+        {
+            if (page.Text.Equals(title, StringComparison.OrdinalIgnoreCase))
+            {
+                _tabs.SelectedTab = page;
+                return;
+            }
+        }
     }
 
     private void SampleTraffic()
@@ -289,6 +341,7 @@ public sealed partial class ClientTab : UserControl
         {
             await _connection.RequestAsync(Commands.SystemPing, null, TimeSpan.FromSeconds(5));
             var milliseconds = (Stopwatch.GetTimestamp() - started) * 1000.0 / Stopwatch.Frequency;
+            LatencyMeasured?.Invoke((int)Math.Round(milliseconds));
             _connectionStatus.Text =
                 $"Connected to {_connection.Hello?.Name} ({_connection.RemoteAddress}) · {milliseconds:0} ms"
                 + $" · ↑ {FormatSize(_connection.BytesSent)} ↓ {FormatSize(_connection.BytesReceived)}";
@@ -311,7 +364,164 @@ public sealed partial class ClientTab : UserControl
             throw new InvalidOperationException("Read-only mode: this action is blocked.");
         }
 
-        return await _connection.RequestAsync(command, payload, TimeSpan.FromSeconds(timeoutSeconds));
+        var started = Stopwatch.GetTimestamp();
+        BeginRequest();
+        try
+        {
+            var response = await _connection.RequestAsync(command, payload, TimeSpan.FromSeconds(timeoutSeconds));
+            RecordCommand(command, (long)((Stopwatch.GetTimestamp() - started) * 1000.0 / Stopwatch.Frequency), "ok");
+            return response;
+        }
+        catch
+        {
+            RecordCommand(command, (long)((Stopwatch.GetTimestamp() - started) * 1000.0 / Stopwatch.Frequency), "error");
+            throw;
+        }
+        finally
+        {
+            EndRequest();
+        }
+    }
+
+    private void BeginRequest()
+    {
+        if (Interlocked.Increment(ref _pendingRequests) == 1)
+        {
+            _busySince = Environment.TickCount64;
+            if (IsHandleCreated)
+            {
+                try
+                {
+                    BeginInvoke(() => _busyTimer.Start());
+                }
+                catch (InvalidOperationException)
+                {
+                    // The tab is closing.
+                }
+            }
+        }
+    }
+
+    private void EndRequest()
+    {
+        if (Interlocked.Decrement(ref _pendingRequests) == 0 && IsHandleCreated)
+        {
+            try
+            {
+                BeginInvoke(() =>
+                {
+                    _busyTimer.Stop();
+                    _busyBar.Visible = false;
+                });
+            }
+            catch (InvalidOperationException)
+            {
+                // The tab is closing.
+            }
+        }
+    }
+
+    private readonly object _commandLogLock = new();
+    private readonly List<(string Command, long Milliseconds, string Status)> _commandLog = new();
+
+    /// <summary>Snapshot of the command log (command, duration, status) for statistics.</summary>
+    public (string Command, long Milliseconds, string Status)[] CommandLogSnapshot
+    {
+        get
+        {
+            lock (_commandLogLock)
+            {
+                return _commandLog.ToArray();
+            }
+        }
+    }
+
+    private void RecordCommand(string command, long elapsedMilliseconds, string status)
+    {
+        lock (_commandLogLock)
+        {
+            _commandLog.Add((command, elapsedMilliseconds, status));
+            if (_commandLog.Count > 200)
+            {
+                _commandLog.RemoveAt(0);
+            }
+        }
+    }
+
+    /// <summary>Guided tour: opens each tab with a short explanation (training mode).</summary>
+    private async void StartTour()
+    {
+        var steps = new (string Tab, string Text)[]
+        {
+            ("Desktop", "Streams the target screen (H.264 or JPEG), forwards mouse/keyboard, plays system sound and microphone, and records sessions."),
+            ("Files", "Browses the remote file system, transfers files (resume, dedup, compression), edits text, previews images and mounts WebDAV."),
+            ("Processes", "Lists processes with their tree, CPU and memory; lets you kill, suspend, set priorities, inspect modules and handle leaks."),
+            ("Services", "Starts, stops or restarts services (optionally with their dependents) and changes their startup type."),
+            ("Startup", "Shows and removes what starts with Windows."),
+            ("Software", "Inventories installed programs, filters them and uninstalls one or many at once."),
+            ("Shell", "Runs one or more remote cmd/PowerShell shells with history, aliases, snippets, macros and watch mode."),
+            ("Registry", "Browses and edits the remote registry with a recursive search."),
+            ("Network", "Shows connections, runs ping/DNS/traceroute/port tests and opens a SOCKS5 proxy."),
+            ("System", "Hardware, environment, sessions, power actions, latency and the 'why slow' report."),
+            ("Admin", "Elevated tools: users, tasks, event log, drivers, firewall, printers, disks, devices, jobs and diagnostics.")
+        };
+        foreach (var (tab, text) in steps)
+        {
+            var page = _tabs.TabPages.Cast<TabPage>().FirstOrDefault(candidate => candidate.Text == tab);
+            if (page is null || _connection.IsClosed)
+            {
+                continue;
+            }
+
+            _tabs.SelectedTab = page;
+            if (MessageBox.Show(
+                    FindForm(),
+                    text + "\n\nNext step?",
+                    $"Tour - {tab}",
+                    MessageBoxButtons.OKCancel,
+                    MessageBoxIcon.Information) == DialogResult.Cancel)
+            {
+                break;
+            }
+
+            await Task.Delay(100);
+        }
+    }
+
+    /// <summary>Last 200 commands with their round-trip time, plus per-command statistics.</summary>
+    private void ShowCommandLog()
+    {
+        (string Command, long Milliseconds, string Status)[] entries;
+        lock (_commandLogLock)
+        {
+            entries = _commandLog.ToArray();
+        }
+
+        var rows = new List<string[]>();
+        if (entries.Length > 0)
+        {
+            var slowest = entries.MaxBy(entry => entry.Milliseconds);
+            rows.Add(new[] { "SUMMARY", $"{entries.Length} command(s)", $"{entries.Average(entry => entry.Milliseconds):0} ms average" });
+            rows.Add(new[] { "SLOWEST", slowest.Command, $"{slowest.Milliseconds} ms" });
+            rows.Add(new[] { "-- per command --", "", "" });
+            rows.AddRange(entries
+                .GroupBy(entry => entry.Command)
+                .OrderByDescending(group => group.Count())
+                .Select(group => new[]
+                {
+                    group.Key,
+                    $"{group.Count()}x",
+                    $"{group.Average(entry => entry.Milliseconds):0} ms avg, {group.Max(entry => entry.Milliseconds)} ms max"
+                }));
+            rows.Add(new[] { "-- last commands --", "", "" });
+            rows.AddRange(entries.Reverse().Select(entry => new[] { entry.Command, $"{entry.Milliseconds} ms", entry.Status }));
+        }
+
+        using var dialog = new TextListForm(
+            $"Command log ({entries.Length})",
+            new[] { "Command", "Count / Duration", "Status / Detail" },
+            rows.ToArray());
+        dialog.ShowDialog(FindForm());
     }
 
     private void ShowError(Exception exception)
@@ -356,6 +566,8 @@ public sealed partial class ClientTab : UserControl
         _cleanedUp = true;
         _latencyTimer.Stop();
         _latencyTimer.Dispose();
+        _busyTimer.Stop();
+        _busyTimer.Dispose();
         _connection.BinaryReceived -= OnBinaryReceived;
         _connection.Closed -= OnConnectionClosed;
         CleanupDesktop();

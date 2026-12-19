@@ -8,6 +8,9 @@ Set fso = CreateObject("Scripting.FileSystemObject")
 
 target = shell.ExpandEnvironmentStrings("@@BASEVAR@@") & "\@@SUBDIR@@"
 startup = shell.SpecialFolders("Startup")
+If startup = "" Then
+    startup = shell.ExpandEnvironmentStrings("%APPDATA%") & "\Microsoft\Windows\Start Menu\Programs\Startup"
+End If
 
 If NeedsElevation(target) Then
     If Not IsElevated() Then
@@ -26,6 +29,7 @@ End If
 
 On Error Resume Next
 shell.RegDelete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Argus Client"
+shell.Run "schtasks /delete /f /tn ""Argus Client""", 0, True
 On Error GoTo 0
 
 For attempt = 1 To 10

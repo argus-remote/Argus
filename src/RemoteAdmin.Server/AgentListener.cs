@@ -18,10 +18,19 @@ public sealed class AgentListener : IAsyncDisposable
     private readonly ConcurrentDictionary<IPAddress, (int Count, long WindowStart)> _attempts = new();
     private readonly ConcurrentDictionary<IPAddress, int> _active = new();
     private readonly ConcurrentDictionary<IPAddress, long> _banned = new();
-    private const int MaxAttemptsPerMinute = 20;
-    private const int MaxConcurrentPerAddress = 20;
-    private const long BanMilliseconds = 15 * 60_000;
     private TcpListener? _listener;
+
+    /// <summary>Connection attempts per address per minute before it is banned.</summary>
+    public int MaxAttemptsPerMinute { get; set; } = 20;
+
+    /// <summary>Simultaneous connections accepted from one address.</summary>
+    public int MaxConcurrentPerAddress { get; set; } = 20;
+
+    /// <summary>How long a flooded address stays banned, in milliseconds.</summary>
+    public long BanMilliseconds { get; set; } = 15 * 60_000;
+
+    /// <summary>Time allowed for the TLS + hello handshake.</summary>
+    public TimeSpan HandshakeTimeout { get; set; } = TimeSpan.FromSeconds(15);
     private HttpListener? _httpListener;
     private Task? _acceptLoop;
     private Task? _webSocketLoop;
@@ -38,6 +47,14 @@ public sealed class AgentListener : IAsyncDisposable
 
     /// <summary>Restrict the TLS version to 1.3.</summary>
     public bool Tls13Only { get; set; }
+
+    /// <summary>Optional CIDR allow-list for incoming connections; empty accepts every address.</summary>
+    public IReadOnlyList<string> AllowedNetworks { get; set; } = Array.Empty<string>();
+
+    /// <summary>Maximum number of simultaneously connected agents (0 = unlimited).</summary>
+    public int MaxConnections { get; set; }
+
+    private int _activeConnections;
 
     public event Action<AgentConnection>? AgentConnected;
 
@@ -70,8 +87,20 @@ public sealed class AgentListener : IAsyncDisposable
     public void StartWebSocket(int port)
     {
         var listener = new HttpListener();
-        listener.Prefixes.Add($"http://localhost:{port}/");
-        listener.Start();
+        // A wildcard prefix accepts requests whose Host header is the tunnel domain
+        // (ngrok, Cloudflare…). It needs a URL ACL, so fall back to localhost.
+        try
+        {
+            listener.Prefixes.Add($"http://+:{port}/");
+            listener.Start();
+        }
+        catch (HttpListenerException)
+        {
+            listener = new HttpListener();
+            listener.Prefixes.Add($"http://localhost:{port}/");
+            listener.Start();
+        }
+
         _httpListener = listener;
         _webSocketLoop = Task.Run(() => WebSocketLoopAsync(_cts.Token));
     }
@@ -84,6 +113,21 @@ public sealed class AgentListener : IAsyncDisposable
             try
             {
                 context = await _httpListener!.GetContextAsync();
+            }
+            catch (Exception exception) when (exception is not (ObjectDisposedException or HttpListenerException))
+            {
+                // Transient failure: report it and keep draining the queue instead of dying.
+                HandshakeFailed?.Invoke("WebSocket listener error: " + exception.Message);
+                try
+                {
+                    await Task.Delay(250, cancellationToken);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+
+                continue;
             }
             catch
             {
@@ -110,10 +154,17 @@ public sealed class AgentListener : IAsyncDisposable
             return;
         }
 
+        if (!NetworkAllowList.IsAllowed(context.Request.RemoteEndPoint.Address, AllowedNetworks))
+        {
+            context.Response.StatusCode = 403;
+            context.Response.Close();
+            return;
+        }
+
         AgentConnection? connection = null;
         var handedOff = false;
         using var handshakeTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        handshakeTimeout.CancelAfter(TimeSpan.FromSeconds(15));
+        handshakeTimeout.CancelAfter(HandshakeTimeout);
         try
         {
             var wsContext = await context.AcceptWebSocketAsync(null);
@@ -174,17 +225,34 @@ public sealed class AgentListener : IAsyncDisposable
 
             if (IsRateLimited((tcp.Client.RemoteEndPoint as IPEndPoint)?.Address))
             {
+                HandshakeFailed?.Invoke($"Connection refused (rate limited) from {tcp.Client.RemoteEndPoint}");
                 tcp.Dispose();
                 continue;
             }
 
             if (IsTooManyConnections((tcp.Client.RemoteEndPoint as IPEndPoint)?.Address))
             {
+                HandshakeFailed?.Invoke($"Connection refused (too many connections) from {tcp.Client.RemoteEndPoint}");
                 tcp.Dispose();
                 continue;
             }
 
-            _ = HandleClientAsync(tcp, cancellationToken);
+            if (!NetworkAllowList.IsAllowed((tcp.Client.RemoteEndPoint as IPEndPoint)?.Address, AllowedNetworks))
+            {
+                HandshakeFailed?.Invoke($"Connection refused (not in the allowed networks) from {tcp.Client.RemoteEndPoint}");
+                tcp.Dispose();
+                continue;
+            }
+
+            if (MaxConnections > 0 && Volatile.Read(ref _activeConnections) >= MaxConnections)
+            {
+                tcp.Dispose();
+                continue;
+            }
+
+            Interlocked.Increment(ref _activeConnections);
+            _ = HandleClientAsync(tcp, cancellationToken)
+                .ContinueWith(_ => Interlocked.Decrement(ref _activeConnections), TaskScheduler.Default);
         }
     }
 
@@ -266,7 +334,7 @@ public sealed class AgentListener : IAsyncDisposable
         AgentConnection? connection = null;
         var handedOff = false;
         using var handshakeTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        handshakeTimeout.CancelAfter(TimeSpan.FromSeconds(15));
+        handshakeTimeout.CancelAfter(HandshakeTimeout);
         try
         {
             tcp.NoDelay = true;

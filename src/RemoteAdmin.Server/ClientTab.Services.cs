@@ -27,6 +27,9 @@ public sealed partial class ClientTab
         var restart = new Button { Text = "Restart", Width = 70 };
         restart.Click += (_, _) => _ = ControlServiceAsync("restart");
 
+        var restartTree = new Button { Text = "Restart tree", Width = 90 };
+        restartTree.Click += (_, _) => _ = RestartServiceTreeAsync();
+
         var details = new Button { Text = "Details…", Width = 75 };
         details.Click += ShowServiceDetails;
 
@@ -51,7 +54,7 @@ public sealed partial class ClientTab
         var scheduleRestart = new Button { Text = "Restart at…", Width = 90 };
         scheduleRestart.Click += (_, _) => _ = ScheduleRestartAsync();
 
-        toolbar.Controls.AddRange(new Control[] { refresh, start, stop, restart, details, createService, deleteService, scheduleRestart, _serviceFilter, _serviceStartup, applyStartup });
+        toolbar.Controls.AddRange(new Control[] { refresh, start, stop, restart, restartTree, details, createService, deleteService, scheduleRestart, _serviceFilter, _serviceStartup, applyStartup });
 
         _serviceGrid.Dock = DockStyle.Fill;
         _serviceGrid.ReadOnly = true;
@@ -82,8 +85,98 @@ public sealed partial class ClientTab
         return page;
     }
 
-    private async Task LoadServicesAsync()
+    /// <summary>
+    /// Restarts a service and its dependents in order: stop the dependents, restart the
+    /// service, then start the dependents again (they are always attempted).
+    /// </summary>
+    private async Task RestartServiceTreeAsync()
     {
+        if (_serviceGrid.SelectedRows.Count == 0 || _serviceGrid.SelectedRows[0].Tag is not ServiceEntryDto service)
+        {
+            return;
+        }
+
+        if (MessageBox.Show(
+                FindForm(),
+                $"Restart {service.Name} and every dependent service?\n\nDependents are stopped first and started again afterwards.",
+                "Restart service tree",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        var log = new List<string>();
+        var dependents = new List<string>();
+        try
+        {
+            var response = await RequestAsync(
+                Commands.AdminShell,
+                new { command = $"sc.exe enumdepend {service.Name}" },
+                60);
+            var output = response.As<AdminShellResultDto>()?.Output ?? "";
+            foreach (var line in output.Split('\n'))
+            {
+                var trimmed = line.Trim();
+                if (!trimmed.StartsWith("SERVICE_NAME:", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                var name = trimmed["SERVICE_NAME:".Length..].Trim();
+                if (name.Length > 0 && !dependents.Contains(name, StringComparer.OrdinalIgnoreCase))
+                {
+                    dependents.Add(name);
+                }
+            }
+        }
+        catch (Exception exception)
+        {
+            log.Add("Could not list dependents: " + exception.Message);
+        }
+
+        foreach (var dependent in dependents)
+        {
+            try
+            {
+                await RequestAsync(Commands.ServicesControl, new { name = dependent, action = "stop", startupType = (string?)null }, 120);
+                log.Add($"stopped {dependent}");
+            }
+            catch (Exception exception)
+            {
+                log.Add($"{dependent}: stop failed - {exception.Message}");
+            }
+        }
+
+        try
+        {
+            await RequestAsync(Commands.ServicesControl, new { name = service.Name, action = "restart", startupType = (string?)null }, 180);
+            log.Add($"restarted {service.Name}");
+        }
+        catch (Exception exception)
+        {
+            log.Add($"{service.Name}: restart failed - {exception.Message}");
+        }
+
+        for (var index = dependents.Count - 1; index >= 0; index--)
+        {
+            try
+            {
+                await RequestAsync(Commands.ServicesControl, new { name = dependents[index], action = "start", startupType = (string?)null }, 120);
+                log.Add($"started {dependents[index]}");
+            }
+            catch (Exception exception)
+            {
+                log.Add($"{dependents[index]}: start failed - {exception.Message}");
+            }
+        }
+
+        await LoadServicesAsync();
+        using var dialog = new TextListForm("Restart service tree", new[] { "Result" }, log.Select(line => new[] { line }).ToArray());
+        dialog.ShowDialog(FindForm());
+    }
+
+    private async Task LoadServicesAsync()    {
         if (_servicesBusy || _connection.IsClosed)
         {
             return;

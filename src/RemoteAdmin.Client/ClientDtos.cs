@@ -9,15 +9,17 @@ internal sealed record KeyInputRequest(int Vk, bool Down);
 
 internal sealed record TouchInputRequest(double X, double Y, string Action);
 
+internal sealed record ControlStateRequest(bool Active);
+
 internal sealed record TextInputRequest(string Text);
 
 internal sealed record PathRequest(string Path);
 
 internal sealed record RenameRequest(string Path, string NewPath);
 
-internal sealed record CopyRequest(string Path, string NewPath, bool Overwrite);
+internal sealed record CopyRequest(string Path, string NewPath, bool Overwrite, bool PreserveMetadata = false);
 
-internal sealed record SearchRequest(string Path, string Pattern, int MaxResults);
+internal sealed record SearchRequest(string Path, string Pattern, int MaxResults, long MinSize = 0, int ModifiedWithinDays = 0, string Attributes = "");
 
 internal sealed record KillRequest(int Pid, bool Tree);
 
@@ -25,9 +27,17 @@ internal sealed record PriorityRequest(int Pid, string Priority);
 
 internal sealed record PidRequest(int Pid);
 
-internal sealed record ShellStartRequest(string ShellType);
+internal sealed record IoPriorityRequest(int Pid, string Priority);
 
-internal sealed record ShellWriteRequest(int ShellId, string Line);
+internal sealed record SuspendUserRequest(string User, bool Suspend);
+
+internal sealed record SignatureSearchRequest(string Path, string Signature, int MaxResults);
+
+internal sealed record CompareRequest(string Path, string OtherPath);
+
+internal sealed record ShellStartRequest(string ShellType, Dictionary<string, string>? Environment = null);
+
+internal sealed record ShellWriteRequest(int ShellId, string Line, bool Raw = false);
 
 internal sealed record ShellStopRequest(int ShellId);
 
@@ -39,7 +49,9 @@ internal sealed record RegistryWriteRequest(string Hive, string Path, string Nam
 
 internal sealed record RegistryValueRequest(string Hive, string Path, string Name);
 
-internal sealed record DownloadRequest(string Path, int Channel, bool Compress = false);
+internal sealed record DownloadRequest(string Path, int Channel, bool Compress = false, long Offset = 0, long Length = 0);
+
+internal sealed record ChannelRequest(int Channel);
 
 internal sealed record ReadTextRequest(string Path, int MaxBytes, long Offset = 0);
 
@@ -67,4 +79,4 @@ internal sealed record TestPortRequest(string Host, int Port, int TimeoutMs);
 
 internal sealed record MessageRequest(string? Title, string? Text);
 
-internal sealed record ClipboardSetRequest(string? Text);
+internal sealed record ClipboardSetRequest(string? Text, string? Image = null);
