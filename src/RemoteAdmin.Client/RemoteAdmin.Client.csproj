@@ -11,7 +11,7 @@
     <RootNamespace>RemoteAdmin.Client</RootNamespace>
     <ApplicationIcon>..\..\assets\argus.ico</ApplicationIcon>
     <Product>Argus</Product>
-    <Version>2.1.0</Version>
+    <Version>2.2.0</Version>
     <AssemblyTitle>Argus</AssemblyTitle>
     <!-- Hardening: no hot-reload metadata, no ETW/EventSource surface. -->
     <MetadataUpdaterSupport>false</MetadataUpdaterSupport>
