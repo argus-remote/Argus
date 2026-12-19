@@ -1,0 +1,23 @@
+name: ArgusMobile
+options:
+  bundleIdPrefix: net.argus
+  deploymentTarget:
+    iOS: "15.0"
+settings:
+  base:
+    MARKETING_VERSION: "2.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  ArgusMobile:
+    type: application
+    platform: iOS
+    sources:
+      - path: ArgusMobile
+    settings:
+      base:
+        INFOPLIST_FILE: ArgusMobile/Info.plist
+        PRODUCT_BUNDLE_IDENTIFIER: net.argus.mobile
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_VERSION: "5.0"
+        GENERATE_INFOPLIST_FILE: NO

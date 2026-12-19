@@ -1,0 +1,42 @@
+name: release
+
+on:
+  push:
+    tags: [ 'v*' ]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Publish server
+        run: dotnet publish src\RemoteAdmin.Server\RemoteAdmin.Server.csproj -c Release -o out\server
+
+      - name: Publish client
+        run: >
+          dotnet publish src\RemoteAdmin.Client\RemoteAdmin.Client.csproj -c Release -r win-x64
+          --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true
+          -p:DebugType=None -p:DebugSymbols=false -o out\client
+
+      - name: Package
+        shell: pwsh
+        run: |
+          Compress-Archive -Path out\server\* -DestinationPath Argus.Server.zip -Force
+          Compress-Archive -Path out\client\* -DestinationPath Argus.Client.zip -Force
+          Get-FileHash Argus.Server.zip, Argus.Client.zip -Algorithm SHA256 | Format-List
+
+      - name: Create the GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            Argus.Server.zip
+            Argus.Client.zip
+          generate_release_notes: true

@@ -1,0 +1,557 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b1220" />
+  <title>Argus</title>
+  <link rel="manifest" href="manifest.webmanifest" />
+  <link rel="icon" href="icon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="styles.css?v=43" />
+</head>
+<body>
+  <header class="topbar">
+    <button class="icon-btn" id="backBtn" title="Back" hidden>&#8592;</button>
+    <div class="brand">
+      <svg viewBox="0 0 32 32" class="logo" aria-hidden="true">
+        <circle cx="16" cy="16" r="13" fill="none" stroke="currentColor" stroke-width="2"/>
+        <circle cx="16" cy="16" r="5.5" fill="currentColor"/>
+        <circle cx="23" cy="9" r="1.6" fill="currentColor"/>
+      </svg>
+      <span>Argus</span>
+      <span class="machine-title" id="machineTitle"></span>
+    </div>
+    <div class="topbar-actions">
+      <button class="icon-btn" id="installBtn" title="Install as an app" hidden>&#128241;</button>
+      <span class="badge warn" id="readOnlyBadge" hidden>read-only</span>
+      <span class="badge ok" id="liveBadge" hidden>live</span>
+      <span class="badge" id="onlineBadge" hidden></span>
+      <button class="icon-btn" id="themeBtn" title="Theme">&#9788;</button>
+      <button class="icon-btn" id="langBtn" title="Language (EN/FR)">&#127760;</button>
+      <button class="icon-btn" id="serverBtn" title="Server">&#9881;</button>
+      <button class="icon-btn" id="logoutBtn" title="Log out" hidden>&#9099;</button>
+    </div>
+  </header>
+
+  <main id="view-machines" class="view">
+    <section class="machines-head">
+      <h1>Machines</h1>
+      <div id="authFailures" class="auth-warning" hidden></div>
+      <div class="row">
+        <input id="machineFilter" class="input" placeholder="Filter: tag:web, online:yes, or « windows hors ligne »…" />
+        <span class="muted" id="machineFilterHint"></span>
+        <label class="inline"><input type="checkbox" id="favoritesOnly" /> Favorites</label>
+        <button class="btn" id="refreshMachinesBtn">Refresh</button>
+        <button class="btn" id="screensWallBtn">Screens wall</button>
+        <button class="btn primary" id="buildAgentBtn">Build agent…</button>
+      </div>
+    </section>
+    <div id="machineCards" class="machine-grid"></div>
+    <div id="machinesEmpty" class="empty" hidden>
+      <p>No agent connected.</p>
+      <p class="muted">Start <code>argus-agent</code> on a machine pointed at this server, or install the service with <code>install-agent.sh</code>.</p>
+    </div>
+  </main>
+
+  <main id="view-machine" class="view" hidden>
+    <nav class="tabs" id="tabs">
+      <button data-tab="overview" class="tab active">Overview</button>
+      <button data-tab="screen" class="tab">Screen</button>
+      <button data-tab="files" class="tab">Files</button>
+      <button data-tab="shell" class="tab">Shell</button>
+      <button data-tab="processes" class="tab">Processes</button>
+      <button data-tab="services" class="tab">Services</button>
+      <button data-tab="startup" class="tab">Startup</button>
+      <button data-tab="software" class="tab">Software</button>
+      <button data-tab="network" class="tab">Network</button>
+      <button data-tab="registry" class="tab">Registry</button>
+      <button data-tab="admin" class="tab">Admin</button>
+    </nav>
+
+    <section class="panel" id="tab-overview">
+      <div class="grid-2">
+        <div class="card" id="overviewInfo"><h3>System</h3><div class="kv" id="overviewInfoBody"></div></div>
+        <div class="card" id="overviewHardware"><h3>Hardware</h3><div class="kv" id="overviewHardwareBody"></div></div>
+      </div>
+      <div class="card">
+        <h3>Actions</h3>
+        <div class="row wrap">
+          <button class="btn" id="actMessage">Send message…</button>
+          <button class="btn" id="actClipboard">Clipboard…</button>
+          <button class="btn" id="actSessions">Sessions</button>
+          <button class="btn" id="actEnv">Environment</button>
+          <button class="btn" id="actReportPdf">PDF report</button>
+          <span class="spacer"></span>
+          <button class="btn" id="actLock">Lock</button>
+          <button class="btn" id="actRestart">Restart</button>
+          <button class="btn danger" id="actShutdown">Shut down</button>
+          <button class="btn" id="actUpdateAgent">Update agent…</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel" id="tab-screen" hidden>
+      <div class="card screen-card">
+        <div class="row wrap screen-toolbar">
+          <button class="btn primary" id="screenToggle">Start</button>
+          <label class="inline">Monitor
+            <select id="screenMonitor" class="input compact"><option value="-1">All</option></select>
+          </label>
+          <label class="inline">Quality
+            <input type="range" id="screenQuality" min="20" max="90" value="55" />
+            <span id="screenQualityValue">55</span>
+          </label>
+          <label class="inline">FPS
+            <input type="range" id="screenFps" min="1" max="20" value="10" />
+            <span id="screenFpsValue">10</span>
+          </label>
+          <label class="inline">Width
+            <input type="range" id="screenWidth" min="640" max="2560" step="160" value="1280" />
+            <span id="screenWidthValue">1280</span>
+          </label>
+          <label class="inline">Zoom
+            <select id="screenZoom" class="input compact">
+              <option value="fit">Fit</option>
+              <option value="100">100%</option>
+              <option value="stretch">Stretch</option>
+            </select>
+          </label>
+          <label class="inline"><input type="checkbox" id="screenControl" checked /> Control</label>
+          <button class="btn" id="screenScreenshot">Screenshot</button>
+          <button class="btn" id="screenFullscreen">Fullscreen</button>
+          <button class="btn" id="screenRecord">Record</button>
+          <button class="btn" id="screenAudio">PC sound</button>
+          <select id="screenAudioDevice" class="input compact" title="Output to capture"><option value="-1">default output</option></select>
+          <button class="btn" id="screenMic">Microphone</button>
+          <select id="screenMicDevice" class="input compact" title="Microphone device"><option value="-1">default mic</option></select>
+          <span class="muted" id="screenHint"></span>
+        </div>
+        <div class="screen-wrap" id="screenWrap">
+          <canvas id="screenCanvas" width="1280" height="720" tabindex="0"></canvas>
+          <div class="screen-placeholder" id="screenPlaceholder">Press Start to stream the screen.</div>
+          <button class="icon-btn screen-exit" id="screenExit" hidden title="Exit fullscreen">&#10005;</button>
+        </div>
+        <div class="keyboard-bar" id="screenKeyboard" hidden>
+          <div class="row">
+            <input class="input grow" id="screenText" placeholder="Type here - sent to the remote machine on Enter" autocomplete="off" autocapitalize="off" spellcheck="false" />
+            <button class="btn primary" id="screenSend">Send</button>
+          </div>
+          <div class="row wrap keys">
+            <button class="btn small mod" data-mod="17">Ctrl</button>
+            <button class="btn small mod" data-mod="18">Alt</button>
+            <button class="btn small mod" data-mod="16">Maj</button>
+            <button class="btn small" data-combo="copy">Ctrl+C</button>
+            <button class="btn small" data-combo="paste">Ctrl+V</button>
+            <button class="btn small" data-combo="undo">Ctrl+Z</button>
+            <button class="btn small" data-combo="alttab">Alt+Tab</button>
+            <button class="btn small" data-vk="27">Esc</button>
+            <button class="btn small" data-vk="9">Tab</button>
+            <button class="btn small" data-vk="13">Entrée</button>
+            <button class="btn small" data-vk="8">&#9003;</button>
+            <button class="btn small" data-vk="37">&#8592;</button>
+            <button class="btn small" data-vk="38">&#8593;</button>
+            <button class="btn small" data-vk="39">&#8594;</button>
+            <button class="btn small" data-vk="40">&#8595;</button>
+            <button class="btn small" data-vk="36">Home</button>
+            <button class="btn small" data-vk="35">End</button>
+            <button class="btn small" data-vk="33">PgUp</button>
+            <button class="btn small" data-vk="34">PgDn</button>
+            <button class="btn small" data-vk="46">Suppr</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel" id="tab-files" hidden>
+      <div class="card">
+        <div class="row wrap">
+          <button class="btn" id="filesUp">Up</button>
+          <input class="input grow" id="filesPath" />
+          <button class="btn" id="filesGo">Go</button>
+          <button class="btn" id="filesRefresh">Refresh</button>
+          <button class="btn" id="filesSizes">Folder sizes</button>
+        </div>
+        <div class="row wrap">
+          <button class="btn" id="filesMkdir">New folder</button>
+          <button class="btn" id="filesUploadBtn">Upload…</button>
+          <button class="btn" id="filesUploadDirBtn">Upload folder…</button>
+          <button class="btn" id="filesZip">Download folder (ZIP)</button>
+          <button class="btn" id="filesMount">Mount (WebDAV)</button>
+          <button class="btn" id="filesUnmount">Unmount</button>
+          <input type="file" id="filesUpload" multiple hidden />
+          <input type="file" id="filesUploadDir" webkitdirectory hidden />
+          <input class="input grow" id="filesSearch" placeholder="Search pattern (e.g. *.log)" />
+          <button class="btn" id="filesSearchBtn">Search</button>
+          <input class="input grow" id="filesGrep" placeholder="Search inside files (text)…" />
+          <button class="btn" id="filesGrepBtn">Grep</button>
+        </div>
+        <div class="table-wrap">
+          <table class="table" id="filesTable">
+            <thead><tr><th class="check-col"><input type="checkbox" id="filesSelectAll" title="Select all" /></th><th>Name</th><th>Size</th><th>Modified</th><th></th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <div class="row wrap" id="filesBulkBar" hidden>
+          <span class="muted" id="filesBulkCount"></span>
+          <button class="btn small" id="filesBulkDownload">Download selected</button>
+          <button class="btn small danger" id="filesBulkDelete">Delete selected</button>
+          <button class="btn small" id="filesBulkClear">Clear</button>
+        </div>
+        <div class="muted" id="filesStatus"></div>
+      </div>
+    </section>
+
+    <section class="panel" id="tab-shell" hidden>
+      <div class="card shell-card">
+        <div class="row wrap">
+          <select id="shellType" class="input">
+            <option value="bash">bash</option>
+            <option value="sh">sh</option>
+            <option value="zsh">zsh</option>
+            <option value="pwsh">pwsh</option>
+            <option value="python">python3</option>
+          </select>
+          <button class="btn primary" id="shellNew">New shell</button>
+          <select id="shellSelect" class="input"></select>
+          <button class="btn" id="shellStop">Close</button>
+        </div>
+        <pre class="console" id="shellOutput"></pre>
+        <div class="row shell-input-row">
+          <span class="prompt">$</span>
+          <input class="input grow mono" id="shellInput" autocomplete="off" spellcheck="false" placeholder="Type a command and press Enter" />
+        </div>
+      </div>
+    </section>
+
+    <section class="panel" id="tab-processes" hidden>
+      <div class="card">
+        <div class="row wrap">
+          <button class="btn" id="procRefresh">Refresh</button>
+          <button class="btn" id="procWindows">Windows…</button>
+          <button class="btn" id="procLeaks">Leaks…</button>
+          <label class="inline"><input type="checkbox" id="procAuto" checked /> Auto (5 s)</label>
+          <input class="input grow" id="procFilter" placeholder="Filter by name, user or PID…" />
+          <span class="muted" id="procCount"></span>
+        </div>
+        <div class="table-wrap">
+          <table class="table" id="procTable">
+            <thead><tr><th>PID</th><th>Name</th><th>CPU %</th><th>Memory</th><th>Title</th><th></th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel" id="tab-services" hidden>
+      <div class="card">
+        <div class="row wrap">
+          <button class="btn" id="svcRefresh">Refresh</button>
+          <button class="btn" id="svcCreate">Create service…</button>
+          <input class="input grow" id="svcFilter" placeholder="Filter services…" />
+          <span class="muted" id="svcCount"></span>
+        </div>
+        <div class="table-wrap">
+          <table class="table" id="svcTable">
+            <thead><tr><th>Service</th><th>Description</th><th>Status</th><th>Startup</th><th></th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel" id="tab-startup" hidden>
+      <div class="card">
+        <div class="row wrap">
+          <button class="btn" id="startupRefresh">Refresh</button>
+          <span class="muted" id="startupCount"></span>
+        </div>
+        <div class="table-wrap">
+          <table class="table" id="startupTable">
+            <thead><tr><th>Name</th><th>Location</th><th>Command</th><th></th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel" id="tab-software" hidden>
+      <div class="card">
+        <div class="row wrap">
+          <button class="btn" id="softwareRefresh">Refresh</button>
+          <input class="input grow" id="softwareFilter" placeholder="Filter…" />
+          <span class="muted" id="softwareCount"></span>
+        </div>
+        <div class="table-wrap">
+          <table class="table" id="softwareTable">
+            <thead><tr><th>Name</th><th>Version</th><th>Publisher</th><th>Installed</th><th></th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel" id="tab-network" hidden>
+      <div class="grid-2">
+        <div class="card">
+          <h3>Diagnostics</h3>
+          <div class="row wrap">
+            <input class="input" id="netHost" placeholder="host or IP" value="1.1.1.1" />
+            <button class="btn" id="netPing">Ping</button>
+            <button class="btn" id="netTrace">Traceroute</button>
+            <button class="btn" id="netResolve">Resolve</button>
+          </div>
+          <div class="row wrap">
+            <input class="input" id="netPort" type="number" placeholder="port" value="443" />
+            <button class="btn" id="netPortTest">Test port</button>
+            <button class="btn" id="netRenew">Renew DHCP</button>
+          </div>
+          <pre class="console small" id="netOutput"></pre>
+        </div>
+        <div class="card">
+          <div class="row"><h3>Connections</h3><span class="spacer"></span><button class="btn" id="netRefresh">Refresh</button></div>
+          <div class="table-wrap short">
+            <table class="table" id="netTable">
+              <thead><tr><th>Proto</th><th>Local</th><th>Remote</th><th>State</th><th>Process</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel" id="tab-registry" hidden>
+      <div class="card">
+        <div class="row wrap">
+          <select class="input" id="regHive">
+            <option value="HKLM">HKEY_LOCAL_MACHINE</option>
+            <option value="HKCU">HKEY_CURRENT_USER</option>
+            <option value="HKCR">HKEY_CLASSES_ROOT</option>
+            <option value="HKU">HKEY_USERS</option>
+            <option value="HKCC">HKEY_CURRENT_CONFIG</option>
+          </select>
+          <input class="input grow mono" id="regPath" placeholder="Path (empty = hive root)" />
+          <button class="btn" id="regGo">Go</button>
+          <button class="btn" id="regRefresh">Refresh</button>
+        </div>
+        <div class="row wrap">
+          <input class="input grow" id="regSearch" placeholder="Search under this path…" />
+          <button class="btn" id="regSearchBtn">Search</button>
+          <button class="btn" id="regNewKey">New key…</button>
+          <button class="btn" id="regNewValue">New value…</button>
+        </div>
+        <div class="table-wrap">
+          <table class="table" id="regTable">
+            <thead><tr><th>Name</th><th>Type</th><th>Data</th><th></th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <div class="muted" id="regStatus"></div>
+      </div>
+    </section>
+
+    <section class="panel" id="tab-admin" hidden>
+      <div class="card">
+        <div class="row wrap">
+          <button class="btn admin-sub active" data-sub="users">Users</button>
+          <button class="btn admin-sub" data-sub="groups">Groups</button>
+          <button class="btn admin-sub" data-sub="firewall">Firewall</button>
+          <button class="btn admin-sub" data-sub="disks">Disks</button>
+          <button class="btn admin-sub" data-sub="drivers">Drivers</button>
+          <button class="btn admin-sub" data-sub="devices">Devices</button>
+          <button class="btn admin-sub" data-sub="updates">Updates</button>
+          <button class="btn admin-sub" data-sub="events">Journal</button>
+          <button class="btn admin-sub" data-sub="tasks">Tasks (cron)</button>
+          <button class="btn admin-sub" data-sub="printers">Printers</button>
+          <button class="btn admin-sub" data-sub="rdp">RDP</button>
+          <button class="btn admin-sub" data-sub="pagefile">Swap</button>
+          <button class="btn admin-sub" data-sub="restore">Restore</button>
+          <button class="btn admin-sub" data-sub="license">License</button>
+          <button class="btn admin-sub" data-sub="power">Power</button>
+          <button class="btn admin-sub" data-sub="jobs">Jobs</button>
+          <button class="btn admin-sub" data-sub="console">Admin shell</button>
+        </div>
+      </div>
+
+      <div class="card admin-pane" id="admin-users">
+        <div class="row wrap"><button class="btn" id="usersRefresh">Refresh</button><button class="btn" id="usersCreate">Create user…</button></div>
+        <div class="table-wrap"><table class="table" id="usersTable">
+          <thead><tr><th>User</th><th>Description</th><th>Admin</th><th>Enabled</th><th></th></tr></thead><tbody></tbody>
+        </table></div>
+      </div>
+
+      <div class="card admin-pane" id="admin-groups" hidden>
+        <div class="row wrap"><button class="btn" id="groupsRefresh">Refresh</button></div>
+        <div class="table-wrap"><table class="table" id="groupsTable">
+          <thead><tr><th>Group</th><th>Description</th><th>Members</th><th></th></tr></thead><tbody></tbody>
+        </table></div>
+      </div>
+
+      <div class="card admin-pane" id="admin-drivers" hidden>
+        <div class="row wrap"><button class="btn" id="driversRefresh">Refresh</button></div>
+        <div class="table-wrap"><table class="table" id="driversTable">
+          <thead><tr><th>Driver</th><th>Display name</th><th>Start mode</th><th>Image</th><th></th></tr></thead><tbody></tbody>
+        </table></div>
+      </div>
+
+      <div class="card admin-pane" id="admin-devices" hidden>
+        <div class="row wrap"><button class="btn" id="devicesRefresh">Refresh</button></div>
+        <div class="table-wrap"><table class="table" id="devicesTable">
+          <thead><tr><th>Device</th><th>Manufacturer</th><th>Status</th><th>Class</th></tr></thead><tbody></tbody>
+        </table></div>
+      </div>
+
+      <div class="card admin-pane" id="admin-firewall" hidden>
+        <div class="row wrap">
+          <button class="btn" id="fwRefresh">Refresh</button>
+          <button class="btn" id="fwEnable">Enable</button>
+          <button class="btn" id="fwDisable">Disable</button>
+        </div>
+        <div class="table-wrap"><table class="table" id="fwTable">
+          <thead><tr><th>Rule</th><th>Action</th><th></th></tr></thead><tbody></tbody>
+        </table></div>
+      </div>
+
+      <div class="card admin-pane" id="admin-disks" hidden>
+        <div class="row wrap"><button class="btn" id="disksRefresh">Refresh</button><button class="btn" id="disksSpeed">Speed test</button></div>
+        <div class="table-wrap"><table class="table" id="disksTable">
+          <thead><tr><th>Disk</th><th>Model</th><th>Type</th><th>Size</th><th>Status</th></tr></thead><tbody></tbody>
+        </table></div>
+        <div class="table-wrap short"><table class="table" id="volumesTable">
+          <thead><tr><th>Volume</th><th>Mount point</th></tr></thead><tbody></tbody>
+        </table></div>
+      </div>
+
+      <div class="card admin-pane" id="admin-updates" hidden>
+        <div class="row wrap"><button class="btn" id="updatesRefresh">Available updates</button><button class="btn" id="updatesHistory">History</button></div>
+        <div class="table-wrap"><table class="table" id="updatesTable">
+          <thead><tr><th>Package</th><th>Details</th></tr></thead><tbody></tbody>
+        </table></div>
+      </div>
+
+      <div class="card admin-pane" id="admin-events" hidden>
+        <div class="row wrap">
+          <input class="input" id="eventsUnit" placeholder="unit (optional, e.g. ssh.service)" />
+          <input class="input narrow" id="eventsCount" type="number" value="200" />
+          <label class="inline"><input type="checkbox" id="eventsErrors" /> Errors only</label>
+          <button class="btn" id="eventsRefresh">Load</button>
+          <button class="btn" id="eventsExport">Download</button>
+        </div>
+        <pre class="console" id="eventsOutput"></pre>
+      </div>
+
+      <div class="card admin-pane" id="admin-tasks" hidden>
+        <div class="row wrap">
+          <button class="btn" id="tasksRefresh">Refresh</button>
+          <button class="btn" id="tasksCreate">Create task…</button>
+        </div>
+        <div class="table-wrap"><table class="table" id="tasksTable">
+          <thead><tr><th>Name</th><th>Status</th><th>Run as</th><th>Action</th><th></th></tr></thead><tbody></tbody>
+        </table></div>
+      </div>
+
+      <div class="card admin-pane" id="admin-printers" hidden>
+        <div class="row wrap">
+          <button class="btn" id="printersRefresh">Refresh</button>
+          <button class="btn" id="printQueueRefresh">Print queue</button>
+        </div>
+        <div class="table-wrap short"><table class="table" id="printersTable">
+          <thead><tr><th>Printer</th><th>Driver</th><th>Port</th><th>Share</th><th></th></tr></thead><tbody></tbody>
+        </table></div>
+        <div class="table-wrap short"><table class="table" id="printQueueTable">
+          <thead><tr><th>Job</th><th>Document</th><th>Owner</th><th>Status</th><th></th></tr></thead><tbody></tbody>
+        </table></div>
+      </div>
+
+      <div class="card admin-pane" id="admin-rdp" hidden>
+        <div class="row wrap">
+          <button class="btn" id="rdpRefresh">Refresh</button>
+          <span class="muted" id="rdpState"></span>
+          <button class="btn" id="rdpEnable">Enable RDP</button>
+          <button class="btn danger" id="rdpDisable">Disable RDP</button>
+        </div>
+      </div>
+
+      <div class="card admin-pane" id="admin-pagefile" hidden>
+        <div class="row wrap">
+          <button class="btn" id="pagefileRefresh">Refresh</button>
+          <input class="input mono" id="pagefilePath" placeholder="swap file path (e.g. /swapfile)" />
+          <input class="input narrow" id="pagefileSize" type="number" min="16" placeholder="MB" />
+          <button class="btn" id="pagefileSet">Create / resize…</button>
+        </div>
+        <div class="table-wrap short"><table class="table" id="pagefileTable">
+          <thead><tr><th>Path</th><th>Initial MB</th><th>Max MB</th></tr></thead><tbody></tbody>
+        </table></div>
+      </div>
+
+      <div class="card admin-pane" id="admin-restore" hidden>
+        <div class="row wrap">
+          <input class="input grow" id="restoreDescription" placeholder="Snapshot description" />
+          <button class="btn" id="restoreCreate">Create restore point…</button>
+        </div>
+        <p class="muted">Uses timeshift (or the equivalent snapshot tool) when installed on the target.</p>
+      </div>
+
+      <div class="card admin-pane" id="admin-license" hidden>
+        <div class="row wrap">
+          <button class="btn" id="licenseShow">Show license</button>
+          <button class="btn" id="licenseKeyShow">Show product key</button>
+          <button class="btn" id="licenseKeySet">Set key…</button>
+          <button class="btn danger" id="licenseKeyClear">Remove key…</button>
+          <button class="btn" id="licenseKeySave">Save key…</button>
+        </div>
+        <p class="muted">Linux agents report their distribution license; product-key tools apply to Windows agents.</p>
+        <pre class="console small" id="licenseOutput">Choose an action.</pre>
+      </div>
+
+      <div class="card admin-pane" id="admin-power" hidden>
+        <div class="row wrap">
+          <button class="btn" id="powerRefresh">Refresh</button>
+          <span class="muted" id="powerSummary"></span>
+        </div>
+        <div class="table-wrap short"><table class="table" id="powerTable">
+          <thead><tr><th>Name</th><th>Kind</th><th>Status</th><th>Charge</th><th>Time left</th><th>Chemistry</th><th>Voltage</th></tr></thead>
+          <tbody></tbody>
+        </table></div>
+        <pre class="console small" id="powerNotes"></pre>
+      </div>
+
+      <div class="card admin-pane" id="admin-jobs" hidden>
+        <div class="row wrap">
+          <button class="btn" id="jobsRefresh">Refresh</button>
+          <input class="input grow mono" id="jobsCommand" placeholder="command to run in the background" />
+          <button class="btn" id="jobsStart">Start job</button>
+        </div>
+        <div class="table-wrap short"><table class="table" id="jobsTable">
+          <thead><tr><th>ID</th><th>PID</th><th>Command</th><th>Running</th><th></th></tr></thead><tbody></tbody>
+        </table></div>
+        <pre class="console small" id="jobsOutput"></pre>
+      </div>
+
+      <div class="card admin-pane" id="admin-console" hidden>
+        <div class="muted">Runs a command through /bin/bash on the target (root when the agent runs elevated).</div>
+        <pre class="console" id="adminConsoleOutput"></pre>
+        <div class="row"><span class="prompt">#</span><input class="input grow mono" id="adminConsoleInput" placeholder="command" /></div>
+      </div>
+    </section>
+  </main>
+
+  <div class="modal-backdrop" id="palette" hidden>
+    <div class="modal palette">
+      <input class="input palette-input" id="paletteInput" placeholder="Jump to a machine, a tab or an action…" autocomplete="off" />
+      <div class="palette-list" id="paletteList"></div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="modal" hidden>
+    <div class="modal">
+      <div class="modal-header"><h2 id="modalTitle"></h2><button class="icon-btn" id="modalClose">&#10005;</button></div>
+      <div class="modal-body" id="modalBody"></div>
+      <div class="modal-footer" id="modalFooter"></div>
+    </div>
+  </div>
+
+  <div class="toast-stack" id="toasts"></div>
+
+  <script src="app.js?v=43"></script>
+</body>
+</html>

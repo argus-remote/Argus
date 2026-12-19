@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b1220" />
+  <title>Argus Mobile</title>
+  <link rel="manifest" href="manifest.webmanifest" />
+  <link rel="icon" href="icon.svg" type="image/svg+xml" />
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; min-height: 100vh; background: radial-gradient(900px 500px at 80% -10%, rgba(77,163,255,.15), transparent 60%), #0b1220;
+      color: #e6edf8; font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      display: flex; flex-direction: column; padding: max(20px, env(safe-area-inset-top)) 16px calc(20px + env(safe-area-inset-bottom));
+    }
+    header { display: flex; align-items: center; gap: 10px; margin-bottom: 20px; }
+    header svg { width: 34px; height: 34px; color: #4da3ff; }
+    h1 { font-size: 20px; margin: 0; }
+    .muted { color: #8fa2c4; font-size: 13px; }
+    .server {
+      display: flex; align-items: center; gap: 10px; padding: 14px;
+      background: #16213a; border: 1px solid #26365a; border-radius: 12px; margin-bottom: 10px;
+      cursor: pointer;
+    }
+    .server:active { border-color: #4da3ff; }
+    .server a { color: #e6edf8; text-decoration: none; flex: 1; min-width: 0; }
+    .server .name { font-weight: 600; }
+    .server .url { color: #8fa2c4; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .status { font-size: 12px; color: #8fa2c4; white-space: nowrap; align-self: center; }
+    .status.ok { color: #3ddc97; }
+    .status.bad { color: #ff6b6b; }
+    button {
+      background: #1b2947; color: #e6edf8; border: 1px solid #26365a; border-radius: 8px;
+      padding: 9px 12px; font: inherit; cursor: pointer;
+    }
+    button.primary { background: #4da3ff; border-color: #4da3ff; color: #fff; }
+    button.danger { color: #ff6b6b; border-color: rgba(255,107,107,.4); }
+    .add-row { display: flex; flex-direction: column; gap: 8px; margin-top: 18px; padding: 14px; background: #16213a; border: 1px solid #26365a; border-radius: 12px; }
+    input {
+      background: #0b1220; color: #e6edf8; border: 1px solid #26365a; border-radius: 8px;
+      padding: 10px 12px; font: inherit; width: 100%;
+    }
+    input:focus { outline: none; border-color: #4da3ff; }
+    .empty { text-align: center; color: #8fa2c4; padding: 24px 8px; }
+    footer { margin-top: auto; padding-top: 20px; text-align: center; }
+  </style>
+</head>
+<body>
+  <header>
+    <svg viewBox="0 0 32 32" aria-hidden="true">
+      <circle cx="16" cy="16" r="13" fill="none" stroke="currentColor" stroke-width="2"/>
+      <circle cx="16" cy="16" r="5.5" fill="currentColor"/>
+      <circle cx="23" cy="9" r="1.6" fill="currentColor"/>
+    </svg>
+    <div>
+      <h1>Argus Mobile</h1>
+      <div class="muted" data-en="Remote administration dashboard" data-fr="Dashboard d'administration à distance">Remote administration dashboard</div>
+    </div>
+  </header>
+
+  <main>
+    <div id="serverList"></div>
+    <div class="empty" id="emptyHint" data-en="No server yet - add the address of your Argus server below." data-fr="Aucun serveur - ajoutez l'adresse de votre serveur Argus ci-dessous.">No server yet - add the address of your Argus server below.</div>
+
+    <div class="add-row">
+      <input id="serverName" placeholder="Name (e.g. Home server)" autocomplete="off" />
+      <input id="serverUrl" placeholder="https://mybox.example.net:8080" inputmode="url" autocapitalize="off" autocorrect="off" />
+      <button class="primary" id="addServer" data-en="Add server" data-fr="Ajouter le serveur">Add server</button>
+      <div class="muted" data-en="The dashboard is the responsive web UI served by argus-server. HTTPS is recommended outside your local network." data-fr="Le dashboard est l'interface web servie par argus-server. HTTPS est recommandé hors de votre réseau local.">The dashboard is the responsive web UI served by argus-server. HTTPS is recommended outside your local network.</div>
+    </div>
+  </main>
+
+  <footer class="muted" data-en="Argus - self-hosted remote administration" data-fr="Argus - administration à distance auto-hébergée">Argus - self-hosted remote administration</footer>
+
+  <script>
+    'use strict';
+    // Small bilingual layer: French when the browser is French.
+    const FR = (navigator.language || '').toLowerCase().startsWith('fr');
+    const T = (en, fr) => (FR ? fr : en);
+    for (const element of document.querySelectorAll('[data-en]')) {
+      element.textContent = T(element.dataset.en, element.dataset.fr);
+    }
+    document.querySelector('#serverName').placeholder = T('Name (e.g. Home server)', 'Nom (ex. Serveur maison)');
+    document.querySelector('#serverUrl').placeholder = 'https://mybox.example.net:8080';
+    document.title = T('Argus Mobile', 'Argus Mobile');
+
+    const KEY = 'argus-mobile-servers';
+    const load = () => { try { return JSON.parse(localStorage.getItem(KEY)) || []; } catch { return []; } };
+    const save = (servers) => localStorage.setItem(KEY, JSON.stringify(servers));
+
+    function normalize(url) {
+      url = (url || '').trim();
+      if (!url) return '';
+      if (!/^https?:\/\//i.test(url)) url = 'http://' + url;
+      return url.replace(/\/+$/, '');
+    }
+
+    // Reachability probe without CORS: load the server icon and time it.
+    function probeServer(url, element) {
+      const started = performance.now();
+      const image = new Image();
+      let done = false;
+      const finish = reachable => {
+        if (done) return;
+        done = true;
+        image.onload = image.onerror = null;
+        image.src = '';
+        if (reachable) {
+          element.textContent = Math.round(performance.now() - started) + ' ms';
+          element.className = 'status ok';
+        } else {
+          element.textContent = T('offline', 'hors ligne');
+          element.className = 'status bad';
+        }
+      };
+      image.onload = () => finish(true);
+      image.onerror = () => finish(false);
+      setTimeout(() => finish(false), 5000);
+      image.src = url + '/icon.svg?t=' + Date.now();
+    }
+
+    function render() {
+      const servers = load();
+      document.getElementById('serverList').innerHTML = servers.map((server, index) => `
+        <div class="server" data-open="${index}" role="link" tabindex="0">
+          <a href="${server.url.replace(/"/g, '&quot;')}">
+            <div class="name">${server.name.replace(/</g, '&lt;')}</div>
+            <div class="url">${server.url.replace(/</g, '&lt;')}</div>
+          </a>
+          <span class="status" data-status="${index}">${T('checking…', 'vérification…')}</span>
+          <button class="danger" data-remove="${index}">${T('Remove', 'Retirer')}</button>
+        </div>`).join('');
+      document.querySelectorAll('[data-status]').forEach(element => {
+        const server = servers[Number(element.dataset.status)];
+        if (server) probeServer(server.url, element);
+      });
+      document.getElementById('emptyHint').hidden = servers.length > 0;
+      for (const card of document.querySelectorAll('[data-open]')) {
+        card.onclick = (event) => {
+          if (event.target.closest('[data-remove]')) return;
+          location.href = servers[Number(card.dataset.open)].url;
+        };
+      }
+      for (const button of document.querySelectorAll('[data-remove]')) {
+        button.onclick = (event) => {
+          event.stopPropagation();
+          const list = load();
+          list.splice(Number(button.dataset.remove), 1);
+          save(list);
+          render();
+        };
+      }
+    }
+
+    document.getElementById('addServer').onclick = () => {
+      const url = normalize(document.getElementById('serverUrl').value);
+      if (!url) { document.getElementById('serverUrl').focus(); return; }
+      const name = document.getElementById('serverName').value.trim() || new URL(url).hostname;
+      const servers = load();
+      servers.push({ name, url });
+      save(servers);
+      document.getElementById('serverName').value = '';
+      document.getElementById('serverUrl').value = '';
+      render();
+    };
+
+    if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+    render();
+  </script>
+</body>
+</html>

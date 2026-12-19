@@ -1,0 +1,9 @@
+# rathole - cote VPS Oracle (relais public)
+# A installer sur la VM : /etc/rathole/server.toml
+
+[server]
+bind_addr = "0.0.0.0:2333"
+
+[server.services.remoteadmin]
+token = "j7ITItZeRfW1mA5MpywqfGto9jLuCoBnz5pP/ffFIEs="
+bind_addr = "0.0.0.0:4444"

@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Argus Server"
+           Manufacturer="Argus"
+           Version="2.0.0.0"
+           UpgradeCode="57320706-7E4F-480D-92E8-A259BE5371E2"
+           Scope="perMachine"
+           Compressed="yes">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Argus Server is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="ProgramFiles6432Folder">
+      <Directory Id="INSTALLFOLDER" Name="Argus Server" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="Argus" />
+    </StandardDirectory>
+
+    <Feature Id="Main" Title="Argus Server" Level="1">
+      <ComponentGroupRef Id="ServerFiles" />
+      <ComponentRef Id="ApplicationShortcut" />
+    </Feature>
+  </Package>
+
+  <Fragment>
+    <ComponentGroup Id="ServerFiles" Directory="INSTALLFOLDER">
+      <Files Include="$(ServerFiles)\**" />
+    </ComponentGroup>
+  </Fragment>
+
+  <Fragment>
+    <Icon Id="ArgusIcon" SourceFile="$(IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="ArgusIcon" />
+  </Fragment>
+
+  <Fragment>
+    <Component Id="ApplicationShortcut" Directory="ApplicationProgramsFolder" Guid="AD2979E2-3964-4D94-B86B-5A8E1B08D65F">
+      <Shortcut Id="ServerStartMenuShortcut"
+                Name="Argus Server"
+                Description="Remote administration dashboard"
+                Icon="ArgusIcon"
+                Target="[INSTALLFOLDER]RemoteAdmin.Server.exe"
+                WorkingDirectory="INSTALLFOLDER" />
+      <RemoveFolder Id="RemoveApplicationProgramsFolder" On="uninstall" />
+      <RegistryValue Root="HKLM" Key="Software\Argus\Server" Name="Shortcut" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+  </Fragment>
+</Wix>

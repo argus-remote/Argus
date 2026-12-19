@@ -1,0 +1,39 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <DisableWinExeOutputInference>true</DisableWinExeOutputInference>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>RemoteAdmin.Client</AssemblyName>
+    <RootNamespace>RemoteAdmin.Client</RootNamespace>
+    <ApplicationIcon>..\..\assets\argus.ico</ApplicationIcon>
+    <Product>Argus</Product>
+    <Version>2.0.0</Version>
+    <AssemblyTitle>Argus</AssemblyTitle>
+    <!-- Hardening: no hot-reload metadata, no ETW/EventSource surface. -->
+    <MetadataUpdaterSupport>false</MetadataUpdaterSupport>
+    <EventSourceSupport>false</EventSourceSupport>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\RemoteAdmin.Shared\RemoteAdmin.Shared.csproj" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(AgentEmbeddedConfig)' != ''">
+    <EmbeddedResource Include="$(AgentEmbeddedConfig)" LogicalName="client.json" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Concentus" Version="2.2.3" />
+    <PackageReference Include="NAudio" Version="2.2.1" />
+    <PackageReference Include="System.Diagnostics.EventLog" Version="8.0.0" />
+    <PackageReference Include="System.DirectoryServices" Version="8.0.0" />
+    <PackageReference Include="System.IO.FileSystem.AccessControl" Version="5.0.0" />
+    <PackageReference Include="System.Management" Version="8.0.0" />
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
+  </ItemGroup>
+
+</Project>

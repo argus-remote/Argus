@@ -1,0 +1,23 @@
+PackageIdentifier: Argus.Argus
+PackageVersion: 2.0.0
+PackageLocale: en-US
+Publisher: Argus
+PackageName: Argus
+License: Proprietary
+ShortDescription: Self-hosted remote administration for Windows.
+Moniker: argus
+Tags:
+  - remote-administration
+  - admin
+  - remote-desktop
+InstallerType: zip
+NestedInstallerType: portable
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/OWNER/Argus/releases/download/v2.0.0/Argus.Server-2.0.0.zip
+    InstallerSha256: REMPLACER-PAR-LE-SHA256
+    NestedInstallerFiles:
+      - RelativeFilePath: RemoteAdmin.Server.exe
+        PortableCommandAlias: argus
+ManifestType: singleton
+ManifestVersion: 1.6.0

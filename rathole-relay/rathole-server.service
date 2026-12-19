@@ -1,0 +1,13 @@
+[Unit]
+Description=rathole relay for RemoteAdmin
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/rathole /etc/rathole/server.toml
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

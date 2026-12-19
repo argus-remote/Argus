@@ -1,0 +1,35 @@
+# All-in-one Argus stack for the Linux edition.
+#   docker compose up -d --build              # server only
+#   docker compose --profile relay up -d     # server + public relay
+# The relay profile is for a VPS: it forwards public TCP to the server's 4444.
+services:
+  argus-server:
+    build:
+      context: ../..
+      dockerfile: packaging/docker/Dockerfile
+    container_name: argus-server
+    restart: unless-stopped
+    ports:
+      - "4444:4444"   # agents + HTTPS dashboard
+      - "8080:8080"   # web dashboard
+    volumes:
+      - argus-data:/data
+    environment:
+      - ARGUS_CONFIG_DIR=/data
+
+  # Optional rathole relay (public VPS scenario). Agents then point at
+  # <vps>:14444; the relay forwards to argus-server:4444 over the compose network.
+  relay:
+    build:
+      context: ../../../windows/relay
+    container_name: argus-relay
+    restart: unless-stopped
+    profiles: ["relay"]
+    ports:
+      - "2333:2333"    # rathole control channel
+      - "14444:4444"   # public agent entry
+    depends_on:
+      - argus-server
+
+volumes:
+  argus-data:

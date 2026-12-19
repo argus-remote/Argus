@@ -1,0 +1,21 @@
+[Unit]
+Description=Argus agent (remote administration)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/opt/argus/agent/argus-agent
+WorkingDirectory=/opt/argus/agent
+Restart=always
+RestartSec=10
+# The agent only needs to read its own folder; uncomment for more privileges:
+# User=root
+# AmbientCapabilities=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
+
+# Hardening (the agent needs /proc and the ability to run commands):
+NoNewPrivileges=false
+ProtectSystem=false
+
+[Install]
+WantedBy=multi-user.target

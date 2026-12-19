@@ -1,0 +1,25 @@
+# Build output
+bin/
+obj/
+dist/
+publish/
+release-*/
+.vs/
+
+# Local state, secrets and certificates
+server.json
+client.json
+*.pfx
+*.p12
+*.key
+*.pem
+server*.log
+audit.log*
+
+# Packages and deployment artifacts
+packages/
+*.zip
+*.rar
+*.lnk
+*.user
+*.suo

@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>argus-selftest</AssemblyName>
+    <RootNamespace>RemoteAdmin.SelfTest</RootNamespace>
+    <NoWarn>CA1416</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\RemoteAdmin.Shared\RemoteAdmin.Shared.csproj" />
+    <ProjectReference Include="..\RemoteAdmin.Agent.Linux\RemoteAdmin.Agent.Linux.csproj" />
+    <ProjectReference Include="..\RemoteAdmin.Server.Linux\RemoteAdmin.Server.Linux.csproj" />
+  </ItemGroup>
+
+</Project>

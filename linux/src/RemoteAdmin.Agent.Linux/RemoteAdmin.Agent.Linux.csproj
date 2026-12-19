@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>argus-agent</AssemblyName>
+    <RootNamespace>RemoteAdmin.Client</RootNamespace>
+    <Product>Argus</Product>
+    <Version>2.0.0</Version>
+    <AssemblyTitle>Argus Agent (Linux)</AssemblyTitle>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <PublishSingleFile>true</PublishSingleFile>
+    <SelfContained>false</SelfContained>
+    <RuntimeIdentifiers>linux-x64;linux-arm64;osx-x64;osx-arm64</RuntimeIdentifiers>
+    <!-- Unix-only APIs are guarded at runtime: the agent targets Linux (macOS best effort). -->
+    <NoWarn>CA1416</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\RemoteAdmin.Shared\RemoteAdmin.Shared.csproj" />
+    <!-- Windows-only audio capture for development builds; the Linux path uses parec. -->
+    <PackageReference Include="NAudio" Version="2.2.1" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The self-test project checks internal helpers (builder, DTO plumbing…). -->
+    <InternalsVisibleTo Include="argus-selftest" />
+  </ItemGroup>
+
+</Project>

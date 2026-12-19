@@ -1,0 +1,20 @@
+[Unit]
+Description=Argus server (remote administration dashboard)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/opt/argus/server/argus-server
+WorkingDirectory=/opt/argus/server
+Environment=ARGUS_CONFIG_DIR=/var/lib/argus
+Restart=always
+RestartSec=5
+User=argus
+Group=argus
+
+# The agent listener and the web dashboard both bind network ports:
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target

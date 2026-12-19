@@ -1,0 +1,9 @@
+# rathole - cote PC serveur RemoteAdmin
+# Remplacer IP_DU_VPS par l'adresse publique de la VM Oracle.
+
+[client]
+remote_addr = "IP_DU_VPS:2333"
+
+[client.services.remoteadmin]
+token = "j7ITItZeRfW1mA5MpywqfGto9jLuCoBnz5pP/ffFIEs="
+local_addr = "127.0.0.1:4444"
