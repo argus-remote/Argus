@@ -139,6 +139,10 @@ The dashboard is `src\RemoteAdmin.Server\bin\Release\net8.0-windows\RemoteAdmin.
    - note the **certificate fingerprint** (it is pre-filled in the builder),
    - press **Generate** for the **PSK** and save - the agent will have to present it,
    - optionally enable "start with Windows" for the dashboard.
+5. Optional - desktop shortcut: run `Creer-raccourci-serveur.bat`
+   (repository root, for example `C:\Users\Miran\Documents\Argus-Update\Creer-raccourci-serveur.bat`)
+   to put a **Serveur RemoteAdmin** shortcut on your Desktop. It works on any PC: the script
+   looks for `RemoteAdmin.Server.exe` next to it, or in the Release/Debug build folders of the repo.
 
 ### 4. Build the agent package
 
