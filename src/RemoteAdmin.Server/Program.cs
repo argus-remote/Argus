@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -28,6 +30,17 @@ internal static class Program
         }
 
         var config = ServerConfig.Load();
+
+        // RunAsAdmin option: restart through UAC so remote administrative actions have full rights.
+        // "--no-elevate" keeps the current process as-is (useful for scheduled or headless runs).
+        if (config.RunAsAdmin
+            && !IsElevated()
+            && !args.Any(argument => string.Equals(argument, "--no-elevate", StringComparison.OrdinalIgnoreCase))
+            && TryRelaunchAsAdmin(args))
+        {
+            return;
+        }
+
         Application.SetDefaultFont(new Font("Segoe UI", (float)Math.Clamp(9.5 * config.UiScale, 7, 20)));
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
         Application.EnableVisualStyles();
@@ -138,6 +151,55 @@ internal static class Program
 
         Application.Run(new MainForm());
     }
+
+    /// <summary>True when the current process already runs with administrator rights.</summary>
+    private static bool IsElevated()
+    {
+        using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+        return new System.Security.Principal.WindowsPrincipal(identity)
+            .IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+    }
+
+    /// <summary>
+    /// Restarts the server elevated through UAC (RunAsAdmin option), forwarding the command line.
+    /// Returns false when elevation was refused or is unavailable, so the caller keeps running.
+    /// </summary>
+    private static bool TryRelaunchAsAdmin(string[] args)
+    {
+        try
+        {
+            var executable = Environment.ProcessPath ?? Application.ExecutablePath;
+            var arguments = new List<string>();
+
+            // Hosted by dotnet.exe: the entry assembly has to be passed explicitly.
+            if (string.Equals(Path.GetFileNameWithoutExtension(executable), "dotnet", StringComparison.OrdinalIgnoreCase)
+                && Assembly.GetEntryAssembly()?.Location is { Length: > 0 } entryAssembly)
+            {
+                arguments.Add(QuoteArgument(entryAssembly));
+            }
+
+            arguments.AddRange(args.Select(QuoteArgument));
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = executable,
+                Arguments = string.Join(' ', arguments),
+                WorkingDirectory = AppContext.BaseDirectory,
+                UseShellExecute = true,
+                Verb = "runas"
+            });
+            return true;
+        }
+        catch
+        {
+            // UAC refused (1223) or not available: keep running without elevation.
+            return false;
+        }
+    }
+
+    private static string QuoteArgument(string argument) =>
+        argument.Length > 0 && (argument.Contains(' ') || argument.Contains('"'))
+            ? '"' + argument.Replace("\"", "\\\"") + '"'
+            : argument;
 
     /// <summary>Shows a message as a dialog, or on the console in headless mode.</summary>
     private static void Report(string message, MessageBoxIcon icon = MessageBoxIcon.Information)

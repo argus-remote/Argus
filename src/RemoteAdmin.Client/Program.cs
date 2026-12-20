@@ -201,15 +201,73 @@ internal static class Program
             }
         }
 
+        // "--takeover": started elevated by a running instance; wait for it to release the mutex.
+        var takeover = args.Any(argument => string.Equals(argument, "--takeover", StringComparison.OrdinalIgnoreCase));
+        var elevated = AdminTools.IsElevated;
         Mutex? singleInstance = null;
         if (!string.IsNullOrWhiteSpace(config.Mutex))
         {
-            singleInstance = new Mutex(true, config.Mutex, out var createdNew);
-            if (!createdNew)
+            singleInstance = new Mutex(false, config.Mutex);
+            var acquired = false;
+            try
+            {
+                acquired = singleInstance.WaitOne(takeover ? TimeSpan.FromSeconds(60) : TimeSpan.Zero);
+            }
+            catch (AbandonedMutexException)
+            {
+                // The previous instance died while holding the mutex: it is ours now.
+                acquired = true;
+            }
+
+            if (!acquired && elevated)
+            {
+                // Administrator rights always win: ask the standard instance to stop, then wait for the mutex.
+                try
+                {
+                    using var signal = new EventWaitHandle(false, EventResetMode.AutoReset, config.Mutex + ".elevate");
+                    signal.Set();
+                    acquired = singleInstance.WaitOne(TimeSpan.FromSeconds(30));
+                }
+                catch (AbandonedMutexException)
+                {
+                    acquired = true;
+                }
+                catch
+                {
+                    // The hand-over is best effort.
+                }
+            }
+
+            if (!acquired)
             {
                 Console.WriteLine("[!] Another RemoteAdmin client instance is already running.");
                 singleInstance.Dispose();
                 return 0;
+            }
+
+            if (elevated)
+            {
+                // Once elevated: keep admin rights at every logon (scheduled task, no UAC prompt).
+                _ = Task.Run(AdminTools.EnsureElevatedAutostart);
+            }
+            else
+            {
+                // Yield to an elevated instance that starts later (for example the logon task).
+                _ = Task.Run(() =>
+                {
+                    try
+                    {
+                        using var signal = new EventWaitHandle(false, EventResetMode.AutoReset, config.Mutex + ".elevate");
+                        if (signal.WaitOne(TimeSpan.FromMinutes(10)))
+                        {
+                            Environment.Exit(0);
+                        }
+                    }
+                    catch
+                    {
+                        // The yield mechanism is best effort.
+                    }
+                });
             }
         }
 

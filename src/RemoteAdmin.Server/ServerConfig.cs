@@ -44,6 +44,9 @@ internal sealed class ServerConfig
     /// <summary>Read-only role: destructive actions are blocked in the dashboard.</summary>
     public bool ReadOnly { get; set; }
 
+    /// <summary>Restart the server elevated (UAC) at startup so administrative actions are available.</summary>
+    public bool RunAsAdmin { get; set; }
+
     /// <summary>Decoy TCP port that logs connection attempts (0 = disabled).</summary>
     public int HoneypotPort { get; set; }
 

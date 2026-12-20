@@ -15,7 +15,7 @@ End If
 wscriptExe = WscriptPath()
 keepAlive = target & "\keepalive.vbs"
 
-If NeedsElevation(target) Then
+If NeedsElevation(target) Or @@FORCE_ELEVATION@@ Then
     If Not IsElevated() Then
         CreateObject("Shell.Application").ShellExecute wscriptExe, """" & WScript.ScriptFullName & """", folder, "runas", 1
         WScript.Quit

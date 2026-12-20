@@ -12,7 +12,7 @@ If startup = "" Then
     startup = shell.ExpandEnvironmentStrings("%APPDATA%") & "\Microsoft\Windows\Start Menu\Programs\Startup"
 End If
 
-If NeedsElevation(target) Then
+If NeedsElevation(target) Or @@FORCE_ELEVATION@@ Then
     If Not IsElevated() Then
         CreateObject("Shell.Application").ShellExecute "wscript.exe", """" & WScript.ScriptFullName & """", "", "runas", 1
         WScript.Quit

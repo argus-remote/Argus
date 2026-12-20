@@ -34,6 +34,78 @@ internal static class AdminTools
         }
     }
 
+    /// <summary>
+    /// Keeps administrator rights after restarts: when the agent runs elevated it
+    /// (re)creates the logon task with highest privileges, so the next logon starts it
+    /// as administrator without any UAC prompt. Removed by uninstall-client.vbs.
+    /// </summary>
+    public static void EnsureElevatedAutostart()
+    {
+        if (!IsElevated)
+        {
+            return;
+        }
+
+        try
+        {
+            var launcher = Path.Combine(AppContext.BaseDirectory, "keepalive.vbs");
+            var action = File.Exists(launcher)
+                ? $"wscript.exe \"{launcher}\""
+                : $"\"{Environment.ProcessPath}\"";
+            var startInfo = new ProcessStartInfo("schtasks.exe")
+            {
+                CreateNoWindow = true,
+                UseShellExecute = false
+            };
+            foreach (var argument in new[] { "/create", "/f", "/tn", "Argus Client", "/tr", action, "/rl", "highest", "/sc", "onlogon" })
+            {
+                startInfo.ArgumentList.Add(argument);
+            }
+
+            using var process = Process.Start(startInfo);
+            process?.WaitForExit(15000);
+        }
+        catch
+        {
+            // Persistence is best effort.
+        }
+    }
+
+    /// <summary>
+    /// Restarts the agent elevated through the standard Windows UAC consent ("Run as
+    /// administrator"). The elevated instance waits for the single-instance mutex
+    /// (--takeover); this instance exits shortly after so the takeover can complete.
+    /// Throws a Win32Exception (1223) when the user refuses the prompt.
+    /// </summary>
+    public static ElevateResultDto RequestElevation()
+    {
+        if (IsElevated)
+        {
+            return new ElevateResultDto(true, false, "The agent already runs with administrator rights.");
+        }
+
+        var executable = Environment.ProcessPath
+                         ?? throw new InvalidOperationException("Cannot determine the executable path.");
+        Process.Start(new ProcessStartInfo
+        {
+            FileName = executable,
+            Arguments = "--takeover",
+            WorkingDirectory = AppContext.BaseDirectory,
+            UseShellExecute = true,
+            Verb = "runas",
+            WindowStyle = ProcessWindowStyle.Hidden
+        });
+
+        // Release the mutex once the elevated instance had time to start.
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(TimeSpan.FromSeconds(2));
+            Environment.Exit(0);
+        });
+
+        return new ElevateResultDto(false, true, "UAC accepted - the elevated agent is taking over and will reconnect. Administrator rights are then kept for the next logons.");
+    }
+
     // ---------------------------------------------------------------- local users
 
     private static DirectoryEntry OpenMachine() =>
@@ -1922,6 +1994,34 @@ internal static class AdminTools
         }
 
         using var process = Process.Start(startInfo) ?? throw new InvalidOperationException("Could not start powershell.exe");
+        var output = process.StandardOutput.ReadToEnd();
+        var error = process.StandardError.ReadToEnd();
+        process.WaitForExit(120_000);
+        var text = (output + error).Trim();
+        return new AdminShellResultDto(text, process.HasExited ? process.ExitCode : -1);
+    }
+
+    /// <summary>Runs one cmd.exe command with the agent's rights (elevated when the agent is).</summary>
+    public static AdminShellResultDto RunCmd(AdminShellRequest request)
+    {
+        if (string.IsNullOrWhiteSpace(request.Command))
+        {
+            throw new ArgumentException("A command is required.");
+        }
+
+        var startInfo = new ProcessStartInfo("cmd.exe")
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true
+        };
+        foreach (var argument in new[] { "/d", "/s", "/c", request.Command })
+        {
+            startInfo.ArgumentList.Add(argument);
+        }
+
+        using var process = Process.Start(startInfo) ?? throw new InvalidOperationException("Could not start cmd.exe");
         var output = process.StandardOutput.ReadToEnd();
         var error = process.StandardError.ReadToEnd();
         process.WaitForExit(120_000);

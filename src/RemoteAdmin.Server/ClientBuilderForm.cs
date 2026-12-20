@@ -588,6 +588,16 @@ public sealed class ClientBuilderForm : Form
         _requireAdmin.Text = "Run as administrator (UAC)";
         _requireAdmin.Location = new Point(310, 146);
         _requireAdmin.AutoSize = true;
+        _requireAdmin.CheckedChanged += (_, _) =>
+        {
+            // A Startup shortcut or the Run key cannot elevate without a UAC prompt:
+            // the scheduled task does it silently with /rl highest.
+            if (_requireAdmin.Checked && !_taskRadio.Checked)
+            {
+                _taskRadio.Checked = true;
+                Log("Autostart : tâche planifiée sélectionnée (admin silencieux via /rl highest).");
+            }
+        };
         page.Controls.Add(_requireAdmin);
 
         var previewManifest = new Button { Text = "Manifest…", Location = new Point(430, 144), Size = new Size(80, 24) };
@@ -2007,13 +2017,20 @@ public sealed class ClientBuilderForm : Form
             ? "Dim netTries\nnetTries = 0\nDo While netTries < 30\n    If shell.Run(\"ping -n 1 -w 1000 8.8.8.8\", 0, True) = 0 Then Exit Do\n    WScript.Sleep 2000\n    netTries = netTries + 1\nLoop"
             : "")
         .Replace("@@AUTOSTART@@", BuildAutostartBlock())
+        .Replace("@@FORCE_ELEVATION@@", _requireAdmin.Checked ? "True" : "False")
         .Replace("\n", "\r\n");
 
     /// <summary>Startup shortcut (default), HKCU Run key value, or a logon scheduled task.</summary>
-    private string BuildAutostartBlock() =>
-        _taskRadio.Checked
-            ? "shell.Run \"schtasks /create /f /tn \"\"Argus Client\"\" /tr \"\"wscript.exe \\\"\"\" & keepAlive & \"\\\"\"\"\" /sc onlogon\", 0, True"
-            : _runKeyRadio.Checked
+    private string BuildAutostartBlock()
+    {
+        if (_taskRadio.Checked)
+        {
+            // "/rl highest": the task runs at logon with administrator rights, without a UAC prompt.
+            var highest = _requireAdmin.Checked ? " /rl highest" : "";
+            return "shell.Run \"schtasks /create /f /tn \"\"Argus Client\"\" /tr \"\"wscript.exe \\\"\"\" & keepAlive & \"\\\"\"\"" + highest + " /sc onlogon\", 0, True";
+        }
+
+        return _runKeyRadio.Checked
             ? "shell.RegWrite \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\Argus Client\", \"\"\"\" & wscriptExe & \"\"\"\" & \" \" & \"\"\"\" & keepAlive & \"\"\"\", \"REG_SZ\""
             : "Set lnk = shell.CreateShortcut(startup & \"\\" + StartupShortcutNameValue + "\")\n" +
               "lnk.TargetPath = wscriptExe\n" +
@@ -2022,6 +2039,7 @@ public sealed class ClientBuilderForm : Form
               "lnk.WindowStyle = 7\n" +
               "lnk.Description = \"RemoteAdmin Client\"\n" +
               "lnk.Save";
+    }
 
     /// <summary>
     /// Guided configuration: asks three questions (profile, server, autostart) and applies

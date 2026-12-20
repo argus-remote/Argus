@@ -178,6 +178,12 @@ public static class Commands
 
     /// <summary>Runs one PowerShell command elevated through a UAC prompt on the target.</summary>
     public const string AdminElevatedCommand = "admin.elevatedCommand";
+
+    /// <summary>Restarts the agent elevated through the standard Windows UAC consent on the target.</summary>
+    public const string AdminElevate = "admin.elevate";
+
+    /// <summary>Runs one cmd.exe command with the agent's rights.</summary>
+    public const string AdminCmd = "admin.cmd";
     public const string AdminGroupsList = "admin.groups.list";
     public const string AdminGroupMember = "admin.groups.member";
     public const string AdminDriversList = "admin.drivers.list";

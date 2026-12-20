@@ -39,6 +39,9 @@ public sealed partial class ClientTab
     private readonly TextBox _adminCommand = new();
     private readonly TextBox _adminOutput = new();
     private readonly Button _adminRun = new();
+    private readonly TextBox _adminCmdCommand = new();
+    private readonly TextBox _adminCmdOutput = new();
+    private readonly Button _adminCmdRun = new();
     private bool _adminLoaded;
 
     private bool AdminElevated => _connection.Hello?.Elevated == true;
@@ -52,9 +55,14 @@ public sealed partial class ClientTab
         _adminBanner.TextAlign = ContentAlignment.MiddleLeft;
         _adminBanner.Padding = new Padding(8, 0, 0, 0);
         _adminBanner.Text = AdminElevated
-            ? "Agent elevated: user management, scheduled tasks, security log and admin shell are available."
-            : "Agent NOT elevated: admin actions are disabled - restart the client as administrator.";
+            ? "Elevated permissions: YES (kept at logon) - user management, scheduled tasks, security log and admin shell are available."
+            : "Elevated permissions: NO - admin actions are disabled. Click here to request administrator rights (UAC on the target).";
         _adminBanner.ForeColor = AdminElevated ? Color.DarkGreen : Color.DarkOrange;
+        if (!AdminElevated)
+        {
+            _adminBanner.Cursor = Cursors.Hand;
+            _adminBanner.Click += (_, _) => _ = ElevateAgentAsync();
+        }
         page.Controls.Add(_adminBanner);
 
         var subTabs = new TabControl { Dock = DockStyle.Fill };
@@ -74,7 +82,12 @@ public sealed partial class ClientTab
         subTabs.TabPages.Add(CreateJobsSubTab());
         subTabs.TabPages.Add(CreateTimelineSubTab());
         subTabs.TabPages.Add(CreateAdminShellSubTab());
+        subTabs.TabPages.Add(CreateAdminCmdSubTab());
+
+        // Docking: the Fill control must come first in the Controls collection
+        // (it is laid out last), otherwise the banner hides the sub-tab headers.
         page.Controls.Add(subTabs);
+        page.Controls.SetChildIndex(subTabs, 0);
 
         page.Enter += (_, _) =>
         {
@@ -150,6 +163,73 @@ public sealed partial class ClientTab
         return tab;
     }
 
+    private TabPage CreateAdminCmdSubTab()
+    {
+        var tab = new TabPage("CMD (admin)");
+        var panel = new Panel { Dock = DockStyle.Fill };
+
+        var bar = new Panel { Dock = DockStyle.Top, Height = 34 };
+        _adminCmdRun.Text = "Run";
+        _adminCmdRun.Width = 90;
+        _adminCmdRun.Location = new Point(0, 3);
+        _adminCmdRun.Click += (_, _) => _ = RunAdminCmdAsync();
+        bar.Controls.Add(_adminCmdRun);
+        bar.Controls.Add(new Label
+        {
+            Text = "Runs cmd.exe on the target with the agent's rights (elevated if the agent is).",
+            AutoSize = true,
+            Location = new Point(100, 9),
+            Tag = "muted"
+        });
+
+        _adminCmdCommand.Multiline = true;
+        _adminCmdCommand.Dock = DockStyle.Top;
+        _adminCmdCommand.Height = 64;
+        _adminCmdCommand.Font = new Font("Consolas", 9f);
+        _adminCmdCommand.PlaceholderText = "ipconfig /all";
+
+        _adminCmdOutput.Multiline = true;
+        _adminCmdOutput.ReadOnly = true;
+        _adminCmdOutput.ScrollBars = ScrollBars.Both;
+        _adminCmdOutput.WordWrap = false;
+        _adminCmdOutput.Dock = DockStyle.Fill;
+        _adminCmdOutput.Font = new Font("Consolas", 9f);
+
+        panel.Controls.Add(_adminCmdOutput);
+        panel.Controls.Add(_adminCmdCommand);
+        panel.Controls.Add(bar);
+        tab.Controls.Add(panel);
+        return tab;
+    }
+
+    private async Task RunAdminCmdAsync()
+    {
+        var command = _adminCmdCommand.Text.Trim();
+        if (command.Length == 0)
+        {
+            return;
+        }
+
+        _adminCmdRun.Enabled = false;
+        _adminCmdOutput.Text = "Running…";
+        try
+        {
+            var response = await RequestAsync(Commands.AdminCmd, new { command }, 180);
+            var result = response.As<AdminShellResultDto>();
+            _adminCmdOutput.Text = (result?.Output ?? "")
+                                   + Environment.NewLine + Environment.NewLine
+                                   + $"[exit code {result?.ExitCode}]";
+        }
+        catch (Exception exception)
+        {
+            _adminCmdOutput.Text = exception.Message;
+        }
+        finally
+        {
+            _adminCmdRun.Enabled = true;
+        }
+    }
+
     private async Task RunAdminShellAsync()
     {
         var command = _adminCommand.Text.Trim();
@@ -194,6 +274,42 @@ public sealed partial class ClientTab
         {
             await RequestAsync(Commands.AdminElevatedCommand, new { command }, 120);
             _adminOutput.Text = "Elevated process started on the target - UAC must be accepted there.";
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+    }
+
+    /// <summary>Asks the agent to restart itself elevated through the Windows UAC prompt.</summary>
+    private async Task ElevateAgentAsync()
+    {
+        if (AdminElevated)
+        {
+            return;
+        }
+
+        var confirm = MessageBox.Show(
+            FindForm(),
+            "The agent will request administrator rights on the target machine: a Windows UAC prompt will appear there. Accept it on the target to restart the agent elevated. Continue?",
+            "Elevated permissions",
+            MessageBoxButtons.YesNo,
+            MessageBoxIcon.Question);
+        if (confirm != DialogResult.Yes)
+        {
+            return;
+        }
+
+        try
+        {
+            var response = await RequestAsync(Commands.AdminElevate, null, 60);
+            var result = response.As<ElevateResultDto>();
+            MessageBox.Show(
+                FindForm(),
+                result?.Message ?? "Elevation requested.",
+                "Elevated permissions",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
         }
         catch (Exception exception)
         {

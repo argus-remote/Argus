@@ -133,6 +133,7 @@ internal sealed class SettingsForm : Form
     private readonly CheckBox _strictVersions = new();
     private readonly CheckBox _useClientCa = new();
     private readonly CheckBox _readOnly = new();
+    private readonly CheckBox _runAsAdmin = new();
     private readonly ListBox _revokedClients = new();
     private readonly TextBox _totpSecret = new();
     private readonly CheckBox _removeTotp = new();
@@ -251,6 +252,11 @@ internal sealed class SettingsForm : Form
         _readOnly.Location = new Point(12, 202);
         _readOnly.AutoSize = true;
         _readOnly.Checked = config.ReadOnly;
+
+        _runAsAdmin.Text = "Run as admin (UAC)";
+        _runAsAdmin.Location = new Point(305, 202);
+        _runAsAdmin.AutoSize = true;
+        _runAsAdmin.Checked = config.RunAsAdmin;
 
         var certificateGroup = new GroupBox
         {
@@ -428,7 +434,7 @@ internal sealed class SettingsForm : Form
         _syslogServer.Width = 180;
         _syslogServer.Text = config.SyslogServer ?? "";
         _syslogServer.PlaceholderText = "host or host:514";
-        Controls.AddRange(new Control[] { portLabel, _port, httpPortLabel, _httpPort, languageLabel, _language, honeypotLabel, _honeypotPort, _accentButton, pskLabel, _psk, generatePsk, _autoStart, _openOnConnect, _startWithWindows, _strictVersions, _readOnly, certificateGroup, clientsGroup, passwordLabel, _newPassword, _removePassword, totpLabel, _totpSecret, generateTotp, _removeTotp, backupCodes, temporaryCode, _followSystemTheme, _tls13Only, _compactUi, _tabPosition, _syslogServer, ok, cancel });
+        Controls.AddRange(new Control[] { portLabel, _port, httpPortLabel, _httpPort, languageLabel, _language, honeypotLabel, _honeypotPort, _accentButton, pskLabel, _psk, generatePsk, _autoStart, _openOnConnect, _startWithWindows, _strictVersions, _readOnly, _runAsAdmin, certificateGroup, clientsGroup, passwordLabel, _newPassword, _removePassword, totpLabel, _totpSecret, generateTotp, _removeTotp, backupCodes, temporaryCode, _followSystemTheme, _tls13Only, _compactUi, _tabPosition, _syslogServer, ok, cancel });
         AcceptButton = ok;
         CancelButton = cancel;
         Theme.Apply(this);
@@ -490,6 +496,8 @@ internal sealed class SettingsForm : Form
     public bool UseClientCa => _useClientCa.Checked;
 
     public bool ReadOnly => _readOnly.Checked;
+
+    public bool RunAsAdmin => _runAsAdmin.Checked;
 
     public string? Psk => string.IsNullOrWhiteSpace(_psk.Text) ? null : _psk.Text.Trim();
 }

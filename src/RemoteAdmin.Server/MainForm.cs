@@ -1107,6 +1107,7 @@ public sealed class MainForm : Form
         var previousHttpPort = _config.HttpPort;
         var previousHoneypotPort = _config.HoneypotPort;
         var previousRevoked = _config.RevokedClientFingerprints.ToArray();
+        var previousRunAsAdmin = _config.RunAsAdmin;
 
         _config.Port = dialog.Port;
         _config.HttpPort = dialog.HttpPort;
@@ -1130,6 +1131,7 @@ public sealed class MainForm : Form
         _config.StrictVersions = dialog.StrictVersions;
         _config.ReadOnly = dialog.ReadOnly;
         RoleContext.ReadOnly = _config.ReadOnly;
+        _config.RunAsAdmin = dialog.RunAsAdmin;
         _config.UseClientCa = dialog.UseClientCa;
         if (_config.UseClientCa && _clientAuthority is null)
         {
@@ -1200,6 +1202,18 @@ public sealed class MainForm : Form
         if (!string.Equals(previousLanguage, _config.Language, StringComparison.OrdinalIgnoreCase))
         {
             MessageBox.Show(this, "Language change applies after restarting the dashboard.", "Language", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+
+        if (previousRunAsAdmin != _config.RunAsAdmin)
+        {
+            MessageBox.Show(
+                this,
+                _config.RunAsAdmin
+                    ? "Administrator rights will be requested (UAC) the next time the server starts."
+                    : "The server will start without requesting administrator rights next time.",
+                "Run as admin",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
         }
     }
 

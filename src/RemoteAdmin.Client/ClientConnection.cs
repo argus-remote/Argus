@@ -613,6 +613,8 @@ internal sealed class ClientConnection : IAsyncDisposable
         Commands.AdminEventsList => AdminTools.ListEvents(request.As<EventLogRequest>() ?? new EventLogRequest("System", 100)),
         Commands.AdminShell => AdminTools.RunPowerShell(request.As<AdminShellRequest>() ?? throw new InvalidDataException("Invalid shell payload")),
         Commands.AdminElevatedCommand => AdminTools.StartElevated(request.As<AdminShellRequest>() ?? throw new InvalidDataException("Invalid shell payload")),
+        Commands.AdminElevate => AdminTools.RequestElevation(),
+        Commands.AdminCmd => AdminTools.RunCmd(request.As<AdminShellRequest>() ?? throw new InvalidDataException("Invalid shell payload")),
         Commands.AdminGroupsList => AdminTools.ListGroups(),
         Commands.AdminGroupMember => AdminTools.ChangeGroupMember(request.As<GroupMemberRequest>() ?? throw new InvalidDataException("Invalid group payload")),
         Commands.AdminDriversList => AdminTools.ListDrivers(),

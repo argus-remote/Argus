@@ -273,6 +273,9 @@ public sealed record AdminShellRequest(string Command);
 
 public sealed record AdminShellResultDto(string Output, int ExitCode);
 
+/// <summary>Answer to an elevation request: current admin state and whether a takeover was started.</summary>
+public sealed record ElevateResultDto(bool Elevated, bool Started, string Message);
+
 public sealed record LocalGroupDto(string Name, string Description, string[] Members);
 
 public sealed record LocalGroupListDto(LocalGroupDto[] Groups);
