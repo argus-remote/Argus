@@ -38,7 +38,7 @@ internal sealed class ScreenStreamer : IDisposable
         _connection = connection;
         _monitor = monitor;
         _maxWidth = Math.Clamp(maxWidth <= 0 ? 1600 : maxWidth, 320, 3840);
-        _quality = Math.Clamp(quality <= 0 ? 55 : quality, 20, 90);
+        _quality = Math.Clamp(quality <= 0 ? 75 : quality, 20, 95);
         _interval = TimeSpan.FromMilliseconds(1000.0 / Math.Clamp(fps <= 0 ? 10 : fps, 1, 60));
         _maxBytesPerSecond = maxKbps <= 0 ? 0 : maxKbps * 1024L;
 

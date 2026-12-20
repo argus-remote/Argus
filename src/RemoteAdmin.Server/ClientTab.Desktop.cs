@@ -546,19 +546,19 @@ public sealed partial class ClientTab
         _desktopMonitor.Width = 150;
 
         _desktopQuality.Minimum = 20;
-        _desktopQuality.Maximum = 90;
-        _desktopQuality.Value = 55;
+        _desktopQuality.Maximum = 95;
+        _desktopQuality.Value = 75;
         _desktopQuality.TickFrequency = 10;
         _desktopQuality.Width = 120;
 
         _desktopFps.Minimum = 1;
         _desktopFps.Maximum = 60;
-        _desktopFps.Value = 10;
+        _desktopFps.Value = 15;
         _desktopFps.Width = 50;
 
         _desktopWidth.DropDownStyle = ComboBoxStyle.DropDownList;
         _desktopWidth.Items.AddRange(new object[] { "640", "800", "1024", "1280", "1600", "1920", "2560", "3840" });
-        _desktopWidth.SelectedIndex = 2;
+        _desktopWidth.SelectedIndex = 4;
         _desktopWidth.Width = 70;
 
         _desktopMode.DropDownStyle = ComboBoxStyle.DropDownList;
@@ -998,6 +998,17 @@ public sealed partial class ClientTab
             _desktopStatus.Text = "2G preset set (640 px, quality 20, 2 fps, 128 KB/s) - (re)start the stream to apply.";
         };
 
+        var highQuality = new Button { Text = "High quality", Width = 95 };
+        highQuality.Click += (_, _) =>
+        {
+            _desktopWidth.SelectedItem = "1920";
+            _desktopQuality.Value = 90;
+            _desktopFps.Value = 20;
+            _desktopLimit.SelectedIndex = 0; // No limit
+            _codecCombo.SelectedIndex = 0;   // Auto (H.264 when available)
+            _desktopStatus.Text = "High quality preset set (1920 px, quality 90, 20 fps, no limit) - (re)start the stream to apply.";
+        };
+
         _audioRecord.Text = "Rec audio";
         _audioRecord.Width = 80;
         _audioRecord.Click += (_, _) => ToggleAudioRecording();
@@ -1012,7 +1023,7 @@ public sealed partial class ClientTab
             new Label { Text = "View", AutoSize = true, Padding = new Padding(8, 7, 2, 0) }, _desktopMode,
             new Label { Text = "Limit", AutoSize = true, Padding = new Padding(8, 7, 2, 0) }, _desktopLimit,
             _desktopControl, _keyCombo, _desktopSendKeys, chat, _desktopSave, _desktopRecord, _recordPause, _segmentMinutes, _autoCapture,
-            _audioSystem, _audioMicrophone, audioDevices, audioTest, _systemVolume, _systemGain, _micVolume, _micGain, _audioBuffer, _bassBoost, _gate, _desktopClipboard, _desktopPtt, _pttKey, _desktopTouch, _annotate, _captureArea, _followCursor, _freeze, _snapshotButton, _compareToggle, latency, visualLatency, rotate, autoCrop, annotationColor, annotationHistory, _annotationWidth, _annotationTool, _normalize, _sharpen, _audioRecord, lowBandwidth, mobile2G, _vuMeter, _streamQuality, _desktopStatus
+            _audioSystem, _audioMicrophone, audioDevices, audioTest, _systemVolume, _systemGain, _micVolume, _micGain, _audioBuffer, _bassBoost, _gate, _desktopClipboard, _desktopPtt, _pttKey, _desktopTouch, _annotate, _captureArea, _followCursor, _freeze, _snapshotButton, _compareToggle, latency, visualLatency, rotate, autoCrop, annotationColor, annotationHistory, _annotationWidth, _annotationTool, _normalize, _sharpen, _audioRecord, lowBandwidth, mobile2G, highQuality, _vuMeter, _streamQuality, _desktopStatus
         });
 
         _desktopHost.Dock = DockStyle.Fill;
