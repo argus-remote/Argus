@@ -36,6 +36,9 @@ internal sealed class AgentConfig
     /// <summary>Guest mode: only read-only system information commands are accepted.</summary>
     public bool GuestMode { get; set; }
 
+    /// <summary>Skips the on-screen authorization prompt before remote control (unattended mode).</summary>
+    public bool AutoConsentControl { get; set; }
+
     /// <summary>Try the server addresses in random order instead of the configured order.</summary>
     public bool ShuffleHosts { get; set; }
 

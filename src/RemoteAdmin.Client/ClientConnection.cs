@@ -1277,8 +1277,14 @@ internal sealed class ClientConnection : IAsyncDisposable
     }
 
     /// <summary>Asks the user in front of the target machine to accept remote control.</summary>
-    private static object RequestConsent()
+    private object RequestConsent()
     {
+        if (_config.AutoConsentControl)
+        {
+            // Unattended mode: the operator already owns the machine, no prompt on the target.
+            return new ConsentResultDto(true);
+        }
+
         var answer = Task.Run(() => MessageBox.Show(
             "An administrator is asking for remote control of this computer.\n\nAllow mouse and keyboard control?",
             "Argus - remote control request",
